@@ -123,6 +123,9 @@ type messageModel struct {
 	markdownImages  map[string]tuiimage.Inline
 	loadingImages   map[string]bool
 	markdownImageID int
+
+	workingDir   string
+	showLinkURLs bool
 }
 
 type assistantStreamLines struct {
@@ -178,6 +181,31 @@ type Option func(*messageModel)
 // WithMarkdownDisplay rewrites assistant Markdown before rendering.
 func WithMarkdownDisplay(display *markdowntransform.Display) Option {
 	return func(m *messageModel) { m.markdown = display }
+}
+
+// WithWorkingDir sets the base directory used to resolve relative Markdown file links.
+func WithWorkingDir(dir string) Option {
+	return func(m *messageModel) { m.workingDir = dir }
+}
+
+// WithShowLinkURLs controls whether Markdown link targets are printed next to
+// clickable links.
+func WithShowLinkURLs(show bool) Option {
+	return func(m *messageModel) { m.showLinkURLs = show }
+}
+
+// SetShowLinkURLs updates whether link targets are printed next to clickable
+// Markdown links, invalidating cached renders when the value changes.
+func (mv *messageModel) SetShowLinkURLs(show bool) {
+	if mv.showLinkURLs == show {
+		return
+	}
+	mv.showLinkURLs = show
+	mv.renderCache = renderCache{}
+	mv.streamLines = assistantStreamLines{}
+	if mv.mdRenderer != nil {
+		mv.mdRenderer.WithShowLinkURLs(show)
+	}
 }
 
 // New creates a new message view.
@@ -676,7 +704,10 @@ func (mv *messageModel) render(width int) string {
 		// This preserves line breaks from YAML multiline syntax (|) while still
 		// allowing markdown formatting like **bold** and *italic*
 		content := preserveLineBreaks(msg.Content)
-		rendered, blocks, err := markdown.NewFastRenderer(width - messageStyle.GetHorizontalFrameSize()).RenderWithCodeBlocks(content)
+		rendered, blocks, err := markdown.NewFastRenderer(width - messageStyle.GetHorizontalFrameSize()).
+			WithWorkingDir(mv.workingDir).
+			WithShowLinkURLs(mv.showLinkURLs).
+			RenderWithCodeBlocks(content)
 		if err != nil {
 			rendered = msg.Content
 			blocks = nil
@@ -870,7 +901,9 @@ func (mv *messageModel) renderAssistantMarkdown(content string, width int) (stri
 // styling and without code-block copy targets, because rewritten fences
 // cannot be mapped back to the source code.
 func (mv *messageModel) newMarkdownRenderer(width int) *markdown.IncrementalRenderer {
-	r := markdown.NewIncrementalRenderer(width)
+	r := markdown.NewIncrementalRenderer(width).
+		WithWorkingDir(mv.workingDir).
+		WithShowLinkURLs(mv.showLinkURLs)
 	if mv.markdown != nil {
 		r.HideCopyIcon().AllowSGR()
 	}

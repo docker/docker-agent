@@ -49,10 +49,11 @@ type IncrementalRenderer struct {
 	// so its parser pool (and chroma caches) stay warm.
 	fallback *FastRenderer
 
-	// hideCopyIcon and allowSGR are reapplied when width changes rebuild
-	// the fallback.
+	// Options reapplied when width changes rebuild the fallback.
 	hideCopyIcon bool
 	allowSGR     bool
+	workingDir   string
+	showLinkURLs bool
 }
 
 func blankLineForWidth(width int) string {
@@ -217,6 +218,7 @@ func (r *IncrementalRenderer) SetWidth(width int) {
 	r.blankLine = blankLineForWidth(width)
 	r.fallback = NewFastRenderer(width)
 	r.fallback.hideCopyIcon, r.fallback.allowSGR = r.hideCopyIcon, r.allowSGR
+	r.fallback.workingDir, r.fallback.showLinkURLs = r.workingDir, r.showLinkURLs
 	r.Reset()
 }
 
@@ -232,6 +234,30 @@ func (r *IncrementalRenderer) HideCopyIcon() *IncrementalRenderer {
 func (r *IncrementalRenderer) AllowSGR() *IncrementalRenderer {
 	r.allowSGR = true
 	r.fallback.AllowSGR()
+	r.Reset()
+	return r
+}
+
+// WithWorkingDir sets the base directory used to resolve relative file links
+// into file:// OSC 8 hyperlinks and returns r.
+func (r *IncrementalRenderer) WithWorkingDir(dir string) *IncrementalRenderer {
+	if r.workingDir == dir {
+		return r
+	}
+	r.workingDir = dir
+	r.fallback.WithWorkingDir(dir)
+	r.Reset()
+	return r
+}
+
+// WithShowLinkURLs controls whether link targets are printed next to clickable
+// Markdown links and returns r.
+func (r *IncrementalRenderer) WithShowLinkURLs(show bool) *IncrementalRenderer {
+	if r.showLinkURLs == show {
+		return r
+	}
+	r.showLinkURLs = show
+	r.fallback.WithShowLinkURLs(show)
 	r.Reset()
 	return r
 }

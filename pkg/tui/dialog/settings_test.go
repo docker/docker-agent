@@ -84,10 +84,23 @@ func TestSettingsDialogNavigation(t *testing.T) {
 	for range 20 {
 		d.Update(down)
 	}
-	require.Equal(t, rowStickyUserMessage, d.selected[tabAppearance], "down must stop at the last row")
+	require.Equal(t, rowShowLinkURLs, d.selected[tabAppearance], "down must stop at the last row")
 
 	d.Update(up)
-	require.Equal(t, rowTopMargin, d.selected[tabAppearance])
+	require.Equal(t, rowStickyUserMessage, d.selected[tabAppearance])
+}
+
+func TestSettingsDialogShowLinkURLs(t *testing.T) {
+	t.Parallel()
+
+	d := newTestSettingsDialog(t, messages.LayoutSettings{})
+	d.tab = tabAppearance
+	d.selected[tabAppearance] = rowShowLinkURLs
+	assert.False(t, d.current.ShowLinkURLs)
+	d.Update(tea.KeyPressMsg{Code: tea.KeyRight})
+	assert.True(t, d.current.ShowLinkURLs)
+	d.Update(tea.KeyPressMsg{Code: tea.KeyLeft})
+	assert.False(t, d.current.ShowLinkURLs)
 }
 
 func TestSettingsDialogTabSwitching(t *testing.T) {

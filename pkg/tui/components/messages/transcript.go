@@ -285,6 +285,9 @@ func (m *model) LoadFromSession(sess *session.Session, generatedMedia map[int][]
 	m.views = nil
 	m.ordinaryOnly = nil
 	m.activeSegments = nil
+	if sess.WorkingDir != "" {
+		m.workingDir = sess.WorkingDir
+	}
 	m.invalidateAllItems()
 	m.scrollOffset = 0
 	m.slack.reset()
@@ -754,7 +757,13 @@ func (m *model) createMessageView(msg *types.Message) layout.Model {
 	if msg.Type == types.MessageTypeToolCall {
 		return m.createToolCallView(msg)
 	}
-	view := message.New(m.ar, msg, message.WithMarkdownDisplay(m.markdown))
+	view := message.New(
+		m.ar,
+		msg,
+		message.WithMarkdownDisplay(m.markdown),
+		message.WithWorkingDir(m.workingDir),
+		message.WithShowLinkURLs(m.showLinkURLs),
+	)
 	view.SetSize(m.contentWidth(), 0)
 	return view
 }
