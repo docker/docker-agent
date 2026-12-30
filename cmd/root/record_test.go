@@ -16,6 +16,7 @@ import (
 	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/model/provider/providers"
+	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/teamloader"
 )
 
@@ -97,7 +98,10 @@ func TestFakeEvaluatorBypassRemainsOffline(t *testing.T) {
 			require.NoError(t, os.WriteFile(path+".yaml", []byte(`version: 2
 interactions: []
 `), 0o600))
-			rc := &config.RuntimeConfig{EnvProviderOverride: environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "chat-key"})}
+			rc := &config.RuntimeConfig{
+				EnvProviderOverride:    environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "chat-key"}),
+				ModelsDevStoreOverride: modelsdev.NewDatabaseStore(&modelsdev.Database{}),
+			}
 			cleanup, err := setupFakeProxy(t.Context(), path, 0, rc)
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, cleanup()) })
@@ -135,7 +139,10 @@ agents:
 
 func TestRecordingDirectEvaluatorFailsCredentialPreflight(t *testing.T) {
 	t.Parallel()
-	rc := &config.RuntimeConfig{EnvProviderOverride: environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "chat-key"})}
+	rc := &config.RuntimeConfig{
+		EnvProviderOverride:    environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "chat-key"}),
+		ModelsDevStoreOverride: modelsdev.NewDatabaseStore(&modelsdev.Database{}),
+	}
 	_, cleanup, err := setupRecordingProxy(t.Context(), filepath.Join(t.TempDir(), "recording"), rc)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, cleanup()) })

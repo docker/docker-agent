@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
+	"sync"
 	"testing"
+	"testing/fstest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -171,32 +174,95 @@ func gitHead(t *testing.T, dir string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// initTestRepo creates a throwaway git repository with one commit and returns
-// its (symlink-resolved) root.
-func initTestRepo(t *testing.T) string {
+var testGitRepoTemplate struct {
+	once sync.Once
+	fsys fstest.MapFS
+	skip bool
+	err  error
+}
+
+func buildTestGitRepoTemplate(t *testing.T) {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not available")
+		testGitRepoTemplate.skip = true
+		return
 	}
-	dir, err := filepath.EvalSymlinks(t.TempDir())
-	require.NoError(t, err)
+	dir := t.TempDir()
+	ctx := t.Context()
 	for _, args := range [][]string{
 		{"init"},
 		{"config", "user.email", "test@example.com"},
 		{"config", "user.name", "Test User"},
 		{"config", "commit.gpgsign", "false"},
 	} {
-		out, err := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...).CombinedOutput()
-		require.NoError(t, err, string(out))
+		if out, err := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			testGitRepoTemplate.err = fmt.Errorf("git %v: %w: %s", args, err, strings.TrimSpace(string(out)))
+			return
+		}
 	}
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("A"), 0o644))
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("A"), 0o644); err != nil {
+		testGitRepoTemplate.err = err
+		return
+	}
 	for _, args := range [][]string{
 		{"add", "."},
 		{"commit", "-m", "init"},
 	} {
-		out, err := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...).CombinedOutput()
-		require.NoError(t, err, string(out))
+		if out, err := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			testGitRepoTemplate.err = fmt.Errorf("git %v: %w: %s", args, err, strings.TrimSpace(string(out)))
+			return
+		}
 	}
+
+	template := make(fstest.MapFS)
+	testGitRepoTemplate.err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		key := filepath.ToSlash(rel)
+		if d.IsDir() {
+			template[key] = &fstest.MapFile{Mode: fs.ModeDir | 0o755}
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		template[key] = &fstest.MapFile{
+			Data: data,
+			Mode: info.Mode().Perm() | 0o200,
+		}
+		return nil
+	})
+	if testGitRepoTemplate.err == nil {
+		testGitRepoTemplate.fsys = template
+	}
+}
+
+// initTestRepo creates a throwaway git repository with one commit and returns
+// its (symlink-resolved) root.
+func initTestRepo(t *testing.T) string {
+	t.Helper()
+	testGitRepoTemplate.once.Do(func() { buildTestGitRepoTemplate(t) })
+	if testGitRepoTemplate.skip {
+		t.Skip("git not available")
+	}
+	require.NoError(t, testGitRepoTemplate.err)
+
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, os.CopyFS(dir, testGitRepoTemplate.fsys))
 	return dir
 }
 
