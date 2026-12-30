@@ -266,6 +266,17 @@ func (s *Supervisor) State() StateInfo { return s.tracker.Snapshot() }
 // requests (Ready or Degraded).
 func (s *Supervisor) IsReady() bool { return s.tracker.State().IsUsable() }
 
+// CurrentSession returns the active usable Session, or nil while the
+// supervisor is stopped, starting, restarting, or failed.
+func (s *Supervisor) CurrentSession() Session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.tracker.State().IsUsable() {
+		return nil
+	}
+	return s.session
+}
+
 // PendingCrashLoopError returns the crash-loop report awaiting the next
 // Start, without consuming it — a peek, unlike Start's one-shot read.
 // Repeated calls keep returning the same error until the Start that
@@ -615,6 +626,21 @@ func waitForWatcher(ctx context.Context, done <-chan struct{}) error {
 // call Start when terminal. The Toolset.Restart wrappers in pkg/tools/mcp
 // and pkg/tools/builtin do exactly that.
 func (s *Supervisor) RestartAndWait(ctx context.Context, timeout time.Duration) error {
+	return s.RestartAndWaitIf(ctx, timeout, func(Session) bool { return true })
+}
+
+// RestartAndWaitIf ensures a healthy session is available before returning.
+// When a usable session is already active and not closing:
+//   - if match != nil && match(sess) is true, it detaches and closes sess in
+//     the background and waits for the next reconnect;
+//   - if match == nil || !match(sess) (a pre-dispatch miss or a failure on an
+//     already-replaced session), it returns nil immediately without disturbing
+//     the healthy session.
+//
+// When no usable session is active or teardown is already in progress, it
+// waits for the next reconnect, supervisor shutdown, ctx cancellation, or
+// timeout.
+func (s *Supervisor) RestartAndWaitIf(ctx context.Context, timeout time.Duration, match func(Session) bool) error {
 	s.mu.Lock()
 	if s.stopping {
 		s.mu.Unlock()
@@ -624,13 +650,30 @@ func (s *Supervisor) RestartAndWait(ctx context.Context, timeout time.Duration) 
 	doneCh := s.done
 	state := s.tracker.State()
 	sess := s.session
-	s.forceRestart = true
-	s.mu.Unlock()
-
-	// Only force-close if currently usable. If the watcher already detected
-	// the disconnect, closing now would race with tryRestart.
 	if state.IsUsable() && sess != nil {
-		_ = sess.Close(context.WithoutCancel(ctx))
+		canAccept := true
+		if checker, ok := sess.(interface{ CanAcceptCalls() bool }); ok {
+			canAccept = checker.CanAcceptCalls()
+		}
+		if !s.forceRestart && canAccept && (match == nil || !match(sess)) {
+			s.mu.Unlock()
+			return nil
+		}
+		shouldClose := !s.forceRestart && canAccept
+		if shouldClose {
+			s.forceRestart = true
+		}
+		s.mu.Unlock()
+		if shouldClose {
+			if detacher, ok := sess.(interface{ Detach() }); ok {
+				detacher.Detach()
+			}
+			go func() {
+				_ = sess.Close(context.WithoutCancel(ctx))
+			}()
+		}
+	} else {
+		s.mu.Unlock()
 	}
 
 	select {
@@ -647,6 +690,40 @@ func (s *Supervisor) RestartAndWait(ctx context.Context, timeout time.Duration) 
 	case <-time.After(timeout):
 		return errors.New("timed out waiting for supervisor reconnect")
 	}
+}
+
+// RequestRestart triggers a background reconnect when the supervisor currently
+// has a usable session matching match (or any usable session when match is
+// nil), without blocking the caller until reconnection finishes.
+func (s *Supervisor) RequestRestart(ctx context.Context, match func(Session) bool) {
+	s.mu.Lock()
+	if s.stopping {
+		s.mu.Unlock()
+		return
+	}
+	state := s.tracker.State()
+	sess := s.session
+	if !state.IsUsable() || sess == nil || s.forceRestart {
+		s.mu.Unlock()
+		return
+	}
+	if match != nil && !match(sess) {
+		s.mu.Unlock()
+		return
+	}
+	s.forceRestart = true
+	s.mu.Unlock()
+
+	// Detach synchronously when supported so subsequent callers immediately
+	// observe an uninitialized session instead of racing onto the dying one,
+	// while slow transport teardown runs off the caller's return path.
+	if detacher, ok := sess.(interface{ Detach() }); ok {
+		detacher.Detach()
+	}
+
+	go func() {
+		_ = sess.Close(context.WithoutCancel(ctx))
+	}()
 }
 
 // signalDone closes the done channel if it is not already closed. Idempotent.
@@ -849,6 +926,7 @@ func (s *Supervisor) tryRestart(ctx context.Context) bool {
 			return false
 		}
 		s.session = sess
+		s.forceRestart = false
 		// Transition to Ready before unblocking RestartAndWait so callers
 		// observe the new state, not a stale Restarting.
 		s.tracker.Set(StateReady)

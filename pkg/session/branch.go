@@ -83,10 +83,7 @@ func (s *Session) Clone() *Session {
 		Origin:                  s.Origin,
 		InputID:                 s.InputID,
 		Title:                   s.Title,
-		titleSource:             s.titleSource,
-		titleVersion:            s.titleVersion,
-		titleAutoAttempts:       s.titleAutoAttempts,
-		titleRefined:            s.titleRefined,
+		titleMeta:               s.titleMeta,
 		Evals:                   cloneEvalCriteria(s.Evals),
 		EvalResult:              cloneEvalResult(s.EvalResult),
 		CreatedAt:               s.CreatedAt,
@@ -124,15 +121,17 @@ func (s *Session) Clone() *Session {
 		ContinuesTurn:           s.ContinuesTurn,
 		DisableStructuredOutput: s.DisableStructuredOutput,
 		AgentName:               s.AgentName,
-		allowAgentHandoffs:      s.allowAgentHandoffs,
-		handoffAgent:            s.handoffAgent,
-		routeAgent:              s.routeAgent,
-		routed:                  s.routed,
-		ParentID:                s.ParentID,
-		DelegationLineage:       slices.Clone(s.DelegationLineage),
-		InstructionContext:      cloneInstructionContext(s.InstructionContext),
-		MessageUsageHistory:     slices.Clone(s.MessageUsageHistory),
-		EvaluationUsageHistory:  cloneEvaluations(s.EvaluationUsageHistory),
+		routing: routingState{
+			allowHandoffs: s.routing.allowHandoffs,
+			handoffAgent:  s.routing.handoffAgent,
+			routed:        s.routing.routed,
+			routeAgent:    s.routing.routeAgent,
+		},
+		ParentID:               s.ParentID,
+		DelegationLineage:      slices.Clone(s.DelegationLineage),
+		InstructionContext:     s.InstructionContext.Clone(),
+		MessageUsageHistory:    slices.Clone(s.MessageUsageHistory),
+		EvaluationUsageHistory: cloneEvaluations(s.EvaluationUsageHistory),
 	}
 
 	// Start from a shallow copy of each item so value fields (Summary,
@@ -184,7 +183,7 @@ func cloneSessionItem(item Item) (Item, error) {
 		}
 		return Item{SubSession: clonedSub}, nil
 	case item.Summary != "":
-		cloned := Item{Summary: item.Summary, FirstKeptEntry: item.FirstKeptEntry, Cost: item.Cost, Unpriced: item.Unpriced, Model: item.Model, Compaction: item.Compaction.Clone()}
+		cloned := Item{CompactionID: item.CompactionID, Summary: item.Summary, FirstKeptEntry: item.FirstKeptEntry, Cost: item.Cost, Unpriced: item.Unpriced, Model: item.Model, Compaction: item.Compaction.Clone()}
 		if item.Usage != nil {
 			usageCopy := *item.Usage
 			cloned.Usage = &usageCopy

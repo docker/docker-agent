@@ -1,5 +1,6 @@
 {
   "name": "opper",
+  "display_name": "Opper",
   "merge_consecutive_messages": true,
   "api_type": "openai",
   "base_url": "https://api.opper.ai/v3/compat",

@@ -32,7 +32,7 @@ func newLayoutTestPage(t *testing.T, position msgtypes.SidebarPosition) *chatPag
 			height:   40,
 			settings: msgtypes.LayoutSettings{SidebarPosition: position},
 		},
-		showStartupBanner: true,
+		banner: startupBanner{show: true},
 	}
 	return p
 }
@@ -44,7 +44,7 @@ func TestNewChatPageShowsBannerBeforeAgentInfo(t *testing.T) {
 	p := New(animation.NewRuntime(), t.Context(), nil, sessionState).(*chatPage)
 	p.SetSize(160, 40)
 
-	assert.True(t, p.showStartupBanner)
+	assert.True(t, p.banner.show)
 	assert.Contains(t, ansi.Strip(p.messagesView(p.computeSidebarLayout())), tuibanner.Lines[0])
 }
 
@@ -52,7 +52,7 @@ func TestStartupBannerIsCenteredInEmptyChat(t *testing.T) {
 	t.Parallel()
 
 	p := newLayoutTestPage(t, msgtypes.SidebarRight)
-	p.showStartupBanner = true
+	p.banner.show = true
 	p.SetSize(p.layout.width, p.layout.height)
 	sl := p.computeSidebarLayout()
 
@@ -87,7 +87,7 @@ func TestStartupBannerHiddenWhenChatIsTooSmall(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			p := newLayoutTestPage(t, msgtypes.SidebarRight)
-			p.showStartupBanner = true
+			p.banner.show = true
 
 			assert.Empty(t, p.messagesView(sidebarLayout{
 				chatWidth:  tt.width,
@@ -101,7 +101,7 @@ func TestStartupBannerHiddenWhenDisabled(t *testing.T) {
 	t.Parallel()
 
 	p := newLayoutTestPage(t, msgtypes.SidebarRight)
-	p.showStartupBanner = true
+	p.banner.show = true
 	p.SetShowBanner(false)
 	p.SetSize(p.layout.width, p.layout.height)
 
@@ -115,11 +115,11 @@ func TestEmptyAgentInfoDoesNotReactivateStartupBanner(t *testing.T) {
 	t.Parallel()
 
 	p := newLayoutTestPage(t, msgtypes.SidebarRight)
-	p.showStartupBanner = false
+	p.banner.show = false
 	handled, _ := p.handleRuntimeEvent(runtime.AgentInfo("root", "model", "", ""))
 
 	require.True(t, handled)
-	assert.False(t, p.showStartupBanner)
+	assert.False(t, p.banner.show)
 }
 
 func TestAgentWelcomeMessageControlsStartupBanner(t *testing.T) {
@@ -141,7 +141,7 @@ func TestAgentWelcomeMessageControlsStartupBanner(t *testing.T) {
 			handled, _ := p.handleRuntimeEvent(event)
 
 			require.True(t, handled)
-			assert.Equal(t, tt.wantBanner, p.showStartupBanner)
+			assert.Equal(t, tt.wantBanner, p.banner.show)
 			out := ansi.Strip(p.messagesView(p.computeSidebarLayout()))
 			if tt.wantBanner {
 				assert.Contains(t, out, tuibanner.Lines[0])

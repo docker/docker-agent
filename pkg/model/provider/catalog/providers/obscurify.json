@@ -1,5 +1,6 @@
 {
   "name": "obscurify",
+  "display_name": "Obscurify.ai",
   "merge_consecutive_messages": true,
   "api_type": "openai",
   "base_url": "https://obscurify.ai/v1",

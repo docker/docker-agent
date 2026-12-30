@@ -71,10 +71,10 @@ func (m *appModel) updateEditorCmd(msg tea.Msg) tea.Cmd {
 	searching := m.activeTab.editor.IsHistorySearchActive()
 	if after != before {
 		if historyArrow {
-			m.composer.historyValue = after
+			m.layout.composer.historyValue = after
 		}
 		if after == "" && !wasSearching && !searching {
-			m.composer.manualRows = 0
+			m.layout.composer.manualRows = 0
 		}
 	}
 	if after != before || searching != wasSearching || banner != m.activeTab.editor.BannerHeight() {

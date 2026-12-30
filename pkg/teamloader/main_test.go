@@ -5,7 +5,10 @@ import (
 	"os"
 	"testing"
 
+	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/gateway"
+	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/modelsdev/embedded"
 	"github.com/docker/docker-agent/pkg/testutil"
 )
 
@@ -39,4 +42,17 @@ var testCatalog = gateway.Catalog{
 func catalogContext(t *testing.T) context.Context {
 	t.Helper()
 	return gateway.WithLoader(t.Context(), gateway.NewStaticLoader(testCatalog))
+}
+
+// testModelsDevStore returns an in-memory models.dev store backed by the
+// embedded snapshot so teamloader tests never hit models.dev over the network.
+func testModelsDevStore() *modelsdev.Store {
+	return modelsdev.NewDatabaseStore(embedded.Snapshot())
+}
+
+// offlineRuntimeConfig returns a RuntimeConfig backed by testModelsDevStore.
+func offlineRuntimeConfig() *config.RuntimeConfig {
+	return &config.RuntimeConfig{
+		ModelsDevStoreOverride: testModelsDevStore(),
+	}
 }

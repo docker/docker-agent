@@ -92,11 +92,13 @@ func TestMemoryStorage_ObservesContext(t *testing.T) {
 func TestMemoryStorage_ContentCap(t *testing.T) {
 	t.Parallel()
 	s := NewMemoryStorage()
+	s.limits = testSizeLimits
+	capBytes := testSizeLimits.contentLimit()
 
-	atCap := strings.Repeat("a", MaxPlanContentSize)
+	atCap := strings.Repeat("a", capBytes)
 	p, err := s.Upsert(t.Context(), UpsertRequest{Name: "p", Content: &atCap})
 	require.NoError(t, err)
-	assert.Len(t, p.Content, MaxPlanContentSize)
+	assert.Len(t, p.Content, capBytes)
 
 	overCap := atCap + "a"
 	_, err = s.Upsert(t.Context(), UpsertRequest{Name: "p", Content: &overCap})
@@ -106,7 +108,7 @@ func TestMemoryStorage_ContentCap(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	assert.Equal(t, 1, got.Revision, "a refused write must not bump the revision")
-	assert.Len(t, got.Content, MaxPlanContentSize)
+	assert.Len(t, got.Content, capBytes)
 }
 
 // TestMemoryStorage_AcceptsWhatFilesystemAccepts drives the same writes
@@ -119,16 +121,17 @@ func TestMemoryStorage_AcceptsWhatFilesystemAccepts(t *testing.T) {
 	// room is how many plain status bytes fit next to content "x": the
 	// encoded size of the plan as saved (revision 1, RFC3339 timestamp) with
 	// a one-byte status, minus that byte.
+	capBytes := testSizeLimits.contentLimit()
 	probe := Plan{Name: "p", Content: "x", Status: "s", Revision: 1, UpdatedAt: time.Now().UTC().Format(time.RFC3339)}
 	encoded, err := json.MarshalIndent(probe, "", "  ")
 	require.NoError(t, err)
-	room := maxEncodedPlanSize - len(encoded) + 1
-	require.Greater(t, room, 6*MaxPlanContentSize, "the bound leaves most of its budget to metadata when content is small")
+	room := testSizeLimits.encodedLimit() - len(encoded) + 1
+	require.Greater(t, room, 6*capBytes, "the bound leaves most of its budget to metadata when content is small")
 
 	// NUL escapes to \u0000, so each byte costs six; content of NULs at the
-	// cap uses the full 6*MaxPlanContentSize and leaves ~10 MiB for metadata.
+	// cap uses the full 6*capBytes and leaves the metadata budget.
 	nuls := func(n int) string { return strings.Repeat("\x00", n) }
-	fullContent := nuls(MaxPlanContentSize)
+	fullContent := nuls(capBytes)
 	contentRoom := room - (len(fullContent)*6 - 1)
 
 	for name, tc := range map[string]struct {
@@ -146,8 +149,11 @@ func TestMemoryStorage_AcceptsWhatFilesystemAccepts(t *testing.T) {
 			t.Parallel()
 			req := UpsertRequest{Name: "p", Content: &tc.content, Status: &tc.status}
 			mem := NewMemoryStorage()
+			mem.limits = testSizeLimits
+			fs := NewFilesystemStorage(t.TempDir())
+			fs.limits = testSizeLimits
 			_, memErr := mem.Upsert(t.Context(), req)
-			_, fsErr := NewFilesystemStorage(t.TempDir()).Upsert(t.Context(), req)
+			_, fsErr := fs.Upsert(t.Context(), req)
 			if tc.accepted {
 				require.NoError(t, memErr)
 				require.NoError(t, fsErr)

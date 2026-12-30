@@ -1,5 +1,6 @@
 {
   "name": "droprouter",
+  "display_name": "DropRouter",
   "api_type": "openai",
   "api_flavor": "gateway",
   "base_url": "https://droprouter.com/v1",

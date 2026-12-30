@@ -1,5 +1,6 @@
 {
   "name": "niceai",
+  "display_name": "NiceAI",
   "api_type": "openai",
   "base_url": "https://api.niceai.dev/v1",
   "default_model": "gpt-6.2-sol",

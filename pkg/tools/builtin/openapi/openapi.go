@@ -13,6 +13,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -149,10 +150,36 @@ Each tool corresponds to an API endpoint. Use the tool parameters as described.`
 func (t *ToolSet) Tools(ctx context.Context) ([]tools.Tool, error) {
 	spec, err := t.fetchSpec(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch OpenAPI spec from %s: %w", t.specURL, err)
+		return nil, t.fetchError(err)
 	}
 
 	return t.buildTools(spec)
+}
+
+var quotedText = regexp.MustCompile(`"(\\.|[^"\\])*"`)
+
+// withoutURL leaves out the URL that net/url and net/http repeat in their
+// errors, and the parts of a URL, or of a redirect target, that they quote.
+func withoutURL(err error) error {
+	urlErr, ok := errors.AsType[*url.Error](err)
+	if !ok {
+		return err
+	}
+	if msg := urlErr.Err.Error(); quotedText.MatchString(msg) {
+		return errors.New(quotedText.ReplaceAllString(msg, "(hidden)"))
+	}
+	return urlErr.Err
+}
+
+// fetchError leaves the credentials of the spec URL out of the message.
+func (t *ToolSet) fetchError(err error) error {
+	err = withoutURL(err)
+	u, parseErr := url.Parse(t.specURL)
+	if parseErr != nil {
+		return fmt.Errorf("invalid OpenAPI spec URL: %w", err)
+	}
+	shown := url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}
+	return fmt.Errorf("failed to fetch OpenAPI spec from %s: %w", &shown, err)
 }
 
 // fetchSpec retrieves and parses the OpenAPI specification from the configured URL.
@@ -220,7 +247,7 @@ func (t *ToolSet) resolveBaseURL(spec *openAPIDocument) (string, error) {
 
 			resolved, err := specParsed.Parse(serverURL)
 			if err != nil {
-				return "", fmt.Errorf("failed to resolve server URL: %w", err)
+				return "", fmt.Errorf("failed to resolve server URL: %w", withoutURL(err))
 			}
 
 			serverURL = resolved.String()

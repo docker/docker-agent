@@ -534,7 +534,7 @@ func TestMessageAdded_CancelledStreamIsNoOp(t *testing.T) {
 
 	const owner = "sess-cancelled"
 	p, rec := newGeneratedMediaTestPage(t, &resolverTestRuntime{})
-	p.streamCancelled = true
+	p.stream.cancelled = true
 
 	handled, cmd := p.handleRuntimeEvent(assistantMessageAdded(owner, workspaceImagePart("cat.png", "cat.png", owner)))
 	assert.True(t, handled)
@@ -732,4 +732,128 @@ func TestCanonicalLegacyMediaReplayJoinsRestoredMessage(t *testing.T) {
 	_, effects := p.UpdateEffects(runtime.MessageAdded(sess.ID, sess.Messages[2].Message, "root"))
 	require.Equal(t, before, rec.MessageTypeCount(types.MessageTypeAssistant))
 	require.Nil(t, effects.Local)
+}
+
+func TestMediaTracker_DeduplicatesAndNormalizesLegacyID(t *testing.T) {
+	t.Parallel()
+
+	var tracker mediaTracker
+	parts := []chat.MessagePart{workspaceImagePart("cat.png", "cat.png", "owner")}
+
+	first, reqs := tracker.extract("sess-1", "", parts)
+	require.Len(t, first, 1)
+	require.Len(t, reqs, 1)
+	assert.NotZero(t, first[0].ID)
+	assert.Equal(t, first[0].ID, reqs[0].id)
+
+	// Re-extracting with the same key reuses the ID and emits no new request.
+	second, reqs := tracker.extract("sess-1", "", parts)
+	require.Len(t, second, 1)
+	assert.Empty(t, reqs)
+	assert.Equal(t, first[0].ID, second[0].ID)
+	assert.Equal(t, first[0].Key, second[0].Key)
+
+	// A legacy:* message ID normalizes to "" and matches the existing entry.
+	legacy, reqs := tracker.extract("sess-1", "legacy:msg-42", parts)
+	require.Len(t, legacy, 1)
+	assert.Empty(t, reqs)
+	assert.Equal(t, first[0].ID, legacy[0].ID)
+
+	// A distinct non-legacy message ID creates a separate placeholder and request.
+	other, reqs := tracker.extract("sess-1", "msg-2", parts)
+	require.Len(t, other, 1)
+	require.Len(t, reqs, 1)
+	assert.NotEqual(t, first[0].ID, other[0].ID)
+}
+
+func TestMediaTracker_FiltersPartsAndHandlesRoots(t *testing.T) {
+	t.Parallel()
+
+	var tracker mediaTracker
+	unknownRoot := workspaceImagePart("unknown.png", "unknown.png", "owner")
+	unknownRoot.Document.Source.ArtifactRoot = ""
+
+	unnamed := workspaceImagePart("", "unnamed.png", "owner")
+
+	pdf := workspaceImagePart("doc.pdf", "doc.pdf", "owner")
+	pdf.Document.MimeType = "application/pdf"
+
+	parts := []chat.MessagePart{
+		{Type: chat.MessagePartTypeText, Text: "ignored"},
+		{Type: chat.MessagePartTypeDocument, Document: nil},
+		{Type: chat.MessagePartTypeDocument, Document: &chat.Document{
+			Name:     "no-path.png",
+			MimeType: "image/png",
+			Source:   chat.DocumentSource{ArtifactOwnerSessionID: "owner"},
+		}},
+		{Type: chat.MessagePartTypeDocument, Document: &chat.Document{
+			Name:     "no-owner.png",
+			MimeType: "image/png",
+			Source:   chat.DocumentSource{ArtifactPath: "no-owner.png"},
+		}},
+		pdf,
+		unknownRoot,
+		unnamed,
+	}
+
+	media, reqs := tracker.extract("sess-1", "m1", parts)
+	require.Len(t, media, 2)
+	assert.Zero(t, media[0].ID)
+	assert.Equal(t, `Generated image "unknown.png" is unavailable.`, media[0].Fallback)
+	assert.NotZero(t, media[1].ID)
+	assert.Equal(t, `Generated image "generated media" is unavailable.`, media[1].Fallback)
+
+	require.Len(t, reqs, 1)
+	assert.Equal(t, media[1].ID, reqs[0].id)
+	assert.Equal(t, "generated media", reqs[0].name)
+}
+
+func TestMediaTracker_CollectRestored(t *testing.T) {
+	t.Parallel()
+
+	var tracker mediaTracker
+	restored, reqs := tracker.collectRestored(nil)
+	assert.Nil(t, restored)
+	assert.Nil(t, reqs)
+
+	sess := session.New()
+	sess.ID = "sess-restore"
+	sess.Messages = []session.Item{
+		session.NewMessageItem(&session.Message{Message: chat.Message{
+			Role:         chat.MessageRoleUser,
+			MultiContent: []chat.MessagePart{workspaceImagePart("user.png", "user.png", sess.ID)},
+		}}),
+		session.NewMessageItem(&session.Message{
+			Implicit: true,
+			Message: chat.Message{
+				Role:         chat.MessageRoleAssistant,
+				MultiContent: []chat.MessagePart{workspaceImagePart("implicit.png", "implicit.png", sess.ID)},
+			},
+		}),
+		session.NewMessageItem(&session.Message{Message: chat.Message{
+			Role:         chat.MessageRoleAssistant,
+			MessageID:    "m1",
+			MultiContent: []chat.MessagePart{workspaceImagePart("first.png", "first.png", sess.ID)},
+		}}),
+		session.NewMessageItem(&session.Message{Message: chat.Message{
+			Role:         chat.MessageRoleAssistant,
+			MessageID:    "m2",
+			MultiContent: []chat.MessagePart{workspaceImagePart("second.png", "second.png", sess.ID)},
+		}}),
+	}
+
+	restored, reqs = tracker.collectRestored(sess)
+	require.Len(t, restored, 2)
+	require.Len(t, restored[2], 1)
+	require.Len(t, restored[3], 1)
+	require.Len(t, reqs, 2)
+	assert.Equal(t, restored[2][0].ID, reqs[0].id)
+	assert.Equal(t, restored[3][0].ID, reqs[1].id)
+
+	// Calling collectRestored again deduplicates against tracked keys.
+	restoredAgain, reqsAgain := tracker.collectRestored(sess)
+	require.Len(t, restoredAgain, 2)
+	assert.Empty(t, reqsAgain)
+	assert.Equal(t, restored[2][0].ID, restoredAgain[2][0].ID)
+	assert.Equal(t, restored[3][0].ID, restoredAgain[3][0].ID)
 }

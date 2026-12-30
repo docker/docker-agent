@@ -11,6 +11,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/runtime/compactor"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
@@ -71,7 +72,7 @@ func TestBackgroundCompactionOverlapsAndPreservesTail(t *testing.T) {
 	c.BeforeTurn(ctx, root, 100_000)
 	assert.Nil(t, c.job)
 	assert.Equal(t, "native summary", sess.LastSummary())
-	messages := sess.GetMessages(root)
+	messages := prompt.Messages(sess, root)
 	require.GreaterOrEqual(t, len(messages), 2)
 	assert.Equal(t, "message added while compacting", messages[len(messages)-1].Content)
 	input, _ := sess.Usage()
@@ -178,7 +179,7 @@ func TestBackgroundCompactionLLMAndPersistence(t *testing.T) {
 	loaded, err := store.GetSession(t.Context(), sess.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "LLM summary", loaded.LastSummary())
-	messages := loaded.GetMessages(root)
+	messages := prompt.Messages(loaded, root)
 	assert.Equal(t, "after the snapshot", messages[len(messages)-1].Content)
 }
 

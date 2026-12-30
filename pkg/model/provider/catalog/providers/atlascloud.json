@@ -1,5 +1,6 @@
 {
   "name": "atlascloud",
+  "display_name": "Atlas Cloud",
   "merge_consecutive_messages": true,
   "api_type": "openai",
   "base_url": "https://api.atlascloud.ai/v1",

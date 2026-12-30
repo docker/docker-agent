@@ -132,8 +132,10 @@ or module mounts.
 ## llms.txt
 
 `/llms.txt` is generated at build time from `data/nav.yml` (see
-`layouts/home.llms.txt`): adding a page to the nav automatically adds
-it to llms.txt, and pages absent from `nav.yml` never appear there.
+`layouts/home.llms.txt` and `layouts/_partials/nav-items.html`): adding a page
+to the nav — or adding a page bundle under an `auto_section` directory such as
+`providers/` — automatically adds it to llms.txt, and pages absent from the
+nav never appear there.
 Every nav entry must resolve to a real page with a non-empty
 `description:` in its front matter (whitespace-only counts as empty)
 — the build fails with an `errorf` naming the offending title/url

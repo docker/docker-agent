@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,6 +34,7 @@ const (
 	defaultMaxTaskCancelIDBytes = 64 << 10
 	defaultTaskPollInterval     = time.Second
 	taskCancelTimeout           = 5 * time.Second
+	maxTaskDurationMs           = math.MaxInt64 / int64(time.Millisecond)
 )
 
 var (
@@ -423,6 +425,9 @@ func (c *taskClient) takeCreatedTask(token string) (*taskData, bool) {
 
 func (c *taskClient) pollDelay(task *taskData) time.Duration {
 	if task != nil && task.PollIntervalMs != nil && *task.PollIntervalMs > 0 {
+		if *task.PollIntervalMs > maxTaskDurationMs {
+			return time.Duration(math.MaxInt64)
+		}
 		return time.Duration(*task.PollIntervalMs) * time.Millisecond
 	}
 	if c.defaultPollInterval > 0 {
@@ -439,7 +444,8 @@ func taskDeadline(task *taskData) (time.Time, bool) {
 	if err != nil {
 		return time.Time{}, false
 	}
-	return createdAt.Add(time.Duration(*task.TTLMs) * time.Millisecond), true
+	ttlMs := *task.TTLMs
+	return time.Unix(createdAt.Unix()+ttlMs/1000, int64(createdAt.Nanosecond())+(ttlMs%1000)*int64(time.Millisecond)).In(createdAt.Location()), true
 }
 
 func withTaskDeadline(ctx context.Context, task *taskData) (context.Context, context.CancelFunc, bool) {

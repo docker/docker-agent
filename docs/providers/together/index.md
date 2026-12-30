@@ -94,3 +94,5 @@ agents:
       - type: shell
       - type: think
 ```
+
+See [`examples/together.yaml`](https://github.com/docker/docker-agent/blob/main/examples/together.yaml) for a starter configuration.

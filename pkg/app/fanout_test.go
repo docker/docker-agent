@@ -25,7 +25,7 @@ func TestFanOut_TurnBoundaryEventEvictsPendingDelta(t *testing.T) {
 		defer cancel()
 
 		events := make(chan tea.Msg, 16)
-		app := &App{
+		hub := &eventHub{
 			ctx:              func() context.Context { return ctx },
 			events:           events,
 			throttleDuration: time.Millisecond,
@@ -34,8 +34,8 @@ func TestFanOut_TurnBoundaryEventEvictsPendingDelta(t *testing.T) {
 		// A one-slot subscriber makes the overflow deterministic. The subscriber
 		// never reads, standing in for a consumer that fell behind.
 		ch := make(chan tea.Msg, 1)
-		app.addSubscriber(&eventSubscriber{ch: ch})
-		app.fanoutOnce.Do(app.startFanOut)
+		hub.addSubscriber(&eventSubscriber{ch: ch})
+		hub.ensureFanOut()
 
 		// Fill the subscriber's buffer with a droppable event.
 		filler := runtime.NewTokenUsageEvent("sess", "root", &runtime.Usage{})
@@ -68,19 +68,19 @@ func TestFanOut_DroppableEventIsDroppedOnOverflow(t *testing.T) {
 		defer cancel()
 
 		events := make(chan tea.Msg, 16)
-		app := &App{
+		hub := &eventHub{
 			ctx:              func() context.Context { return ctx },
 			events:           events,
 			throttleDuration: time.Millisecond,
 		}
 
 		ch := make(chan tea.Msg, 1)
-		app.addSubscriber(&eventSubscriber{ch: ch})
+		hub.addSubscriber(&eventSubscriber{ch: ch})
 		// The witness is registered after ch, so once a message reaches it the
 		// fan-out has already made its keep-or-drop decision for ch.
 		witness := make(chan tea.Msg, 16)
-		app.addSubscriber(&eventSubscriber{ch: witness})
-		app.fanoutOnce.Do(app.startFanOut)
+		hub.addSubscriber(&eventSubscriber{ch: witness})
+		hub.ensureFanOut()
 
 		first := runtime.NewTokenUsageEvent("sess", "root", &runtime.Usage{})
 		events <- first

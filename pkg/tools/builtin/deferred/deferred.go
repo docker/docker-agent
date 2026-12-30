@@ -668,6 +668,21 @@ func (d *ToolSet) snapshotSources(ctx context.Context, pendingFilter map[string]
 		return
 	}
 
+	filteredTargets := targets[:0]
+	for _, source := range targets {
+		// Listing would wait until a start in progress ends.
+		if startable, ok := tools.As[*tools.StartableToolSet](source.toolset); ok {
+			if _, inFlight := startable.TryState(); inFlight {
+				continue
+			}
+		}
+		filteredTargets = append(filteredTargets, source)
+	}
+	targets = filteredTargets
+	if len(targets) == 0 {
+		return
+	}
+
 	probeCtx, cancel := ctx, context.CancelFunc(func() {})
 	if timeout, bounded := d.discoveryBound(ctx, pendingFilter != nil); bounded {
 		if timeout <= 0 {

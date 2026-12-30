@@ -463,13 +463,13 @@ func (s *InMemorySessionStore) updateTurnSession(_ context.Context, session *Ses
 		existing.InputTokens = newSession.InputTokens
 		existing.OutputTokens = newSession.OutputTokens
 		existing.Cost = newSession.Cost
-		existing.InstructionContext = cloneInstructionContext(newSession.InstructionContext)
+		existing.InstructionContext = newSession.InstructionContext.Clone()
 	} else {
 		existing.InputTokens = max(existing.InputTokens, newSession.InputTokens)
 		existing.OutputTokens = max(existing.OutputTokens, newSession.OutputTokens)
 		existing.Cost = max(existing.Cost, newSession.Cost)
 		if existing.InstructionContext == nil && newSession.InstructionContext != nil {
-			existing.InstructionContext = cloneInstructionContext(newSession.InstructionContext)
+			existing.InstructionContext = newSession.InstructionContext.Clone()
 		}
 	}
 	if dirty.fields&dirtySafety != 0 {
@@ -621,13 +621,15 @@ func (s *InMemorySessionStore) AddSubSession(_ context.Context, parentSessionID 
 // Messages are stored separately. Compaction computes cost from the new summary.
 func (s *Session) storeSnapshotLocked(cost float64) *Session {
 	return &Session{
-		ID:                  s.ID,
-		Origin:              s.Origin,
-		Title:               s.Title,
-		titleSource:         normalizeTitleSource(s.Title, s.titleSource),
-		titleVersion:        s.titleVersion,
-		titleAutoAttempts:   s.titleAutoAttempts,
-		titleRefined:        s.titleRefined,
+		ID:     s.ID,
+		Origin: s.Origin,
+		Title:  s.Title,
+		titleMeta: titleMetadata{
+			source:       normalizeTitleSource(s.Title, s.titleMeta.source),
+			version:      s.titleMeta.version,
+			autoAttempts: s.titleMeta.autoAttempts,
+			refined:      s.titleMeta.refined,
+		},
 		CreatedAt:           s.CreatedAt,
 		ToolsApproved:       s.ToolsApproved,
 		SafetyPolicy:        s.SafetyPolicy,
@@ -646,7 +648,7 @@ func (s *Session) storeSnapshotLocked(cost float64) *Session {
 		Attributes:          maps.Clone(s.Attributes),
 		AgentModelOverrides: cloneStringMap(s.AgentModelOverrides),
 		CustomModelsUsed:    slices.Clone(s.CustomModelsUsed),
-		InstructionContext:  cloneInstructionContext(s.InstructionContext),
+		InstructionContext:  s.InstructionContext.Clone(),
 		ParentID:            s.ParentID,
 	}
 }
@@ -997,7 +999,7 @@ func scanSession(scanner interface {
 
 	err := scanner.Scan(
 		&sess.ID, &sess.Origin, &sess.ToolsApproved, &safetyPolicy, &sess.InputTokens, &sess.OutputTokens,
-		&sess.Title, &titleSource, &sess.titleVersion, &sess.titleAutoAttempts, &sess.titleRefined,
+		&sess.Title, &titleSource, &sess.titleMeta.version, &sess.titleMeta.autoAttempts, &sess.titleMeta.refined,
 		&sess.Cost, &sess.SendUserMessage, &sess.MaxIterations,
 		&workingDir, &createdAtStr, &sess.Starred, &permissionsJSON,
 		&agentModelOverridesJSON, &customModelsUsedJSON, &thinking, &parentID, &instructionContextJSON, &attributesJSON,
@@ -1006,7 +1008,7 @@ func scanSession(scanner interface {
 		return nil, err
 	}
 
-	sess.titleSource = normalizeTitleSource(sess.Title, TitleSource(titleSource))
+	sess.titleMeta.source = normalizeTitleSource(sess.Title, TitleSource(titleSource))
 
 	sess.CreatedAt = parseCreatedAt(createdAtStr)
 	sess.SafetyPolicy = SafetyPolicy(safetyPolicy.String)
@@ -1087,6 +1089,7 @@ type sessionItemRow struct {
 	model          string
 	usageJSON      string
 	unpriced       bool
+	compactionID   string
 }
 
 // loadSessionItems loads all items for a session from session_items.
@@ -1094,7 +1097,7 @@ type sessionItemRow struct {
 // resolving sub-sessions (q is s.db in both cases today).
 func (s *SQLiteSessionStore) loadSessionItems(ctx context.Context, q querier, sessionID string) ([]Item, error) {
 	rows, err := q.QueryContext(ctx,
-		`SELECT id, position, item_type, agent_name, message_json, implicit, subsession_id, summary_text, COALESCE(first_kept_entry, 0), cost, COALESCE(model, ''), COALESCE(usage_json, ''), unpriced
+		`SELECT id, position, item_type, agent_name, message_json, implicit, subsession_id, summary_text, COALESCE(first_kept_entry, 0), cost, COALESCE(model, ''), COALESCE(usage_json, ''), unpriced, COALESCE(compaction_id, '')
 		 FROM session_items WHERE session_id = ? ORDER BY position`, sessionID)
 	if err != nil {
 		return nil, err
@@ -1106,7 +1109,7 @@ func (s *SQLiteSessionStore) loadSessionItems(ctx context.Context, q querier, se
 	var rawRows []sessionItemRow
 	for rows.Next() {
 		var row sessionItemRow
-		if err := rows.Scan(&row.id, &row.position, &row.itemType, &row.agentName, &row.messageJSON, &row.implicit, &row.subsessionID, &row.summaryText, &row.firstKeptEntry, &row.cost, &row.model, &row.usageJSON, &row.unpriced); err != nil {
+		if err := rows.Scan(&row.id, &row.position, &row.itemType, &row.agentName, &row.messageJSON, &row.implicit, &row.subsessionID, &row.summaryText, &row.firstKeptEntry, &row.cost, &row.model, &row.usageJSON, &row.unpriced, &row.compactionID); err != nil {
 			return nil, err
 		}
 		rawRows = append(rawRows, row)
@@ -1154,7 +1157,10 @@ func (s *SQLiteSessionStore) loadSessionItems(ctx context.Context, q querier, se
 			items = append(items, Item{SubSession: subSession})
 
 		case "summary":
-			item := Item{Summary: row.summaryText.String, FirstKeptEntry: row.firstKeptEntry, Cost: row.cost, Model: row.model, Unpriced: row.unpriced}
+			item := Item{CompactionID: row.compactionID, Summary: row.summaryText.String, FirstKeptEntry: row.firstKeptEntry, Cost: row.cost, Model: row.model, Unpriced: row.unpriced}
+			if row.compactionID == "" {
+				item.RowID = row.id
+			}
 			if row.usageJSON != "" {
 				var usage chat.Usage
 				if err := json.Unmarshal([]byte(row.usageJSON), &usage); err != nil {
@@ -1452,7 +1458,7 @@ func (s *SQLiteSessionStore) updateSessionTx(ctx context.Context, tx *sql.Tx, se
 		   attributes = excluded.attributes
 		 WHERE sessions.origin = excluded.origin`,
 		snapshot.ID, snapshot.Origin, snapshot.ToolsApproved, string(snapshot.SafetyPolicy), snapshot.InputTokens, snapshot.OutputTokens,
-		snapshot.Title, string(snapshot.titleSource), snapshot.titleVersion, snapshot.titleAutoAttempts, snapshot.titleRefined,
+		snapshot.Title, string(snapshot.titleMeta.source), snapshot.titleMeta.version, snapshot.titleMeta.autoAttempts, snapshot.titleMeta.refined,
 		snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations, snapshot.WorkingDir,
 		snapshot.CreatedAt.Format(time.RFC3339), snapshot.Starred, fields.PermissionsJSON, fields.AgentModelOverridesJSON,
 		fields.CustomModelsUsedJSON, false, fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON)
@@ -1529,7 +1535,7 @@ func (s *SQLiteSessionStore) updateTurnSessionTx(ctx context.Context, tx *sql.Tx
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO NOTHING`,
 		snapshot.ID, snapshot.Origin, snapshot.ToolsApproved, string(snapshot.SafetyPolicy), snapshot.InputTokens, snapshot.OutputTokens,
-		snapshot.Title, string(snapshot.titleSource), snapshot.titleVersion, snapshot.titleAutoAttempts, snapshot.titleRefined,
+		snapshot.Title, string(snapshot.titleMeta.source), snapshot.titleMeta.version, snapshot.titleMeta.autoAttempts, snapshot.titleMeta.refined,
 		snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations, snapshot.WorkingDir,
 		snapshot.CreatedAt.Format(time.RFC3339), snapshot.Starred, fields.PermissionsJSON, fields.AgentModelOverridesJSON,
 		fields.CustomModelsUsedJSON, false, fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON)
@@ -1611,9 +1617,9 @@ func (s *SQLiteSessionStore) updateTurnSessionTx(ctx context.Context, tx *sql.Tx
 		   instruction_context = CASE WHEN ? OR COALESCE(instruction_context, '') = '' THEN ? ELSE instruction_context END,
 		   attributes = ?
 		 WHERE id = ? AND origin = ?`,
-		string(snapshot.titleSource), string(snapshot.titleSource), snapshot.Title, snapshot.titleVersion, snapshot.titleVersion, snapshot.Title, snapshot.Title,
-		string(snapshot.titleSource), snapshot.titleVersion, string(snapshot.titleSource),
-		snapshot.titleVersion, snapshot.titleAutoAttempts, snapshot.titleRefined,
+		string(snapshot.titleMeta.source), string(snapshot.titleMeta.source), snapshot.Title, snapshot.titleMeta.version, snapshot.titleMeta.version, snapshot.Title, snapshot.Title,
+		string(snapshot.titleMeta.source), snapshot.titleMeta.version, string(snapshot.titleMeta.source),
+		snapshot.titleMeta.version, snapshot.titleMeta.autoAttempts, snapshot.titleMeta.refined,
 		updateToolsApproved, snapshot.ToolsApproved,
 		updateSafety, string(snapshot.SafetyPolicy),
 		!updateSafety && updateToolsApproved, snapshot.ToolsApproved,
@@ -2061,9 +2067,9 @@ func (s *SQLiteSessionStore) addItemTx(ctx context.Context, tx *sql.Tx, sessionI
 			return err
 		}
 		_, err = tx.ExecContext(ctx,
-			`INSERT INTO session_items (session_id, position, item_type, summary_text, first_kept_entry, cost, model, usage_json, message_json, unpriced)
-			 VALUES (?, ?, 'summary', ?, ?, ?, ?, ?, ?, ?)`,
-			sessionID, position, item.Summary, item.FirstKeptEntry, item.Cost, item.Model, usageJSON, compactionJSON, item.Unpriced)
+			`INSERT INTO session_items (session_id, position, item_type, summary_text, first_kept_entry, cost, model, usage_json, message_json, unpriced, compaction_id)
+			 VALUES (?, ?, 'summary', ?, ?, ?, ?, ?, ?, ?, ?)`,
+			sessionID, position, item.Summary, item.FirstKeptEntry, item.Cost, item.Model, usageJSON, compactionJSON, item.Unpriced, item.CompactionID)
 		return err
 
 	case item.AuxiliaryUsage != nil:
@@ -2162,7 +2168,7 @@ func (s *SQLiteSessionStore) PersistCompaction(ctx context.Context, compacted *S
 			cost = excluded.cost
 		WHERE sessions.origin = excluded.origin`,
 		snapshot.ID, snapshot.Origin, snapshot.ToolsApproved, string(snapshot.SafetyPolicy), snapshot.InputTokens, snapshot.OutputTokens,
-		snapshot.Title, string(snapshot.titleSource), snapshot.titleVersion, snapshot.titleAutoAttempts, snapshot.titleRefined,
+		snapshot.Title, string(snapshot.titleMeta.source), snapshot.titleMeta.version, snapshot.titleMeta.autoAttempts, snapshot.titleMeta.refined,
 		snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations, snapshot.WorkingDir,
 		snapshot.CreatedAt.Format(time.RFC3339), snapshot.Starred, fields.PermissionsJSON, fields.AgentModelOverridesJSON,
 		fields.CustomModelsUsedJSON, false, fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON)
@@ -2178,9 +2184,9 @@ func (s *SQLiteSessionStore) PersistCompaction(ctx context.Context, compacted *S
 	}
 
 	_, err = tx.ExecContext(ctx,
-		`INSERT INTO session_items (session_id, position, item_type, summary_text, first_kept_entry, cost, model, usage_json, message_json, unpriced)
-		 VALUES (?, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?), 'summary', ?, ?, ?, ?, ?, ?, ?)`,
-		snapshot.ID, snapshot.ID, item.Summary, item.FirstKeptEntry, item.Cost, item.Model, usageJSON, compactionJSON, item.Unpriced)
+		`INSERT INTO session_items (session_id, position, item_type, summary_text, first_kept_entry, cost, model, usage_json, message_json, unpriced, compaction_id)
+		 VALUES (?, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?), 'summary', ?, ?, ?, ?, ?, ?, ?, ?)`,
+		snapshot.ID, snapshot.ID, item.Summary, item.FirstKeptEntry, item.Cost, item.Model, usageJSON, compactionJSON, item.Unpriced, item.CompactionID)
 	if err != nil {
 		return err
 	}
@@ -2202,9 +2208,9 @@ func (s *SQLiteSessionStore) AddSummary(ctx context.Context, sessionID string, i
 		return err
 	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO session_items (session_id, position, item_type, summary_text, first_kept_entry, cost, model, usage_json, message_json, unpriced)
-		 VALUES (?, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?), 'summary', ?, ?, ?, ?, ?, ?, ?)`,
-		sessionID, sessionID, item.Summary, item.FirstKeptEntry, item.Cost, item.Model, usageJSON, compactionJSON, item.Unpriced)
+		`INSERT INTO session_items (session_id, position, item_type, summary_text, first_kept_entry, cost, model, usage_json, message_json, unpriced, compaction_id)
+		 VALUES (?, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?), 'summary', ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sessionID, sessionID, item.Summary, item.FirstKeptEntry, item.Cost, item.Model, usageJSON, compactionJSON, item.Unpriced, item.CompactionID)
 	if err != nil {
 		return err
 	}

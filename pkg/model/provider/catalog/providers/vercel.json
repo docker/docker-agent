@@ -1,5 +1,6 @@
 {
   "name": "vercel",
+  "display_name": "Vercel AI Gateway",
   "merge_consecutive_messages": true,
   "api_type": "openai",
   "base_url": "https://ai-gateway.vercel.sh/v1",

@@ -90,3 +90,16 @@ func TestMartLLMCatalog(t *testing.T) {
 		return p.Name == "martllm"
 	}))
 }
+
+func TestSparkRayCatalog(t *testing.T) {
+	t.Parallel()
+
+	p := Lookup("sparkray")
+	assert.Equal(t, "openai", p.APIType)
+	assert.Equal(t, APIFlavorGateway, p.APIFlavor)
+	assert.Equal(t, "https://api.sparkray.ai/v1", p.BaseURL)
+	assert.Equal(t, []string{"SPARKRAY_API_KEY"}, p.TokenEnvVars)
+	assert.Equal(t, "deepseek/v4.1-flash/chat", DefaultModels()["sparkray"])
+	assert.False(t, p.AutoResponses)
+	assert.True(t, p.ModelsDevAbsent)
+}

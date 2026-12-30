@@ -1,5 +1,6 @@
 {
   "name": "opencode-go",
+  "display_name": "OpenCode Go",
   "api_type": "openai",
   "base_url": "https://opencode.ai/zen/go/v1",
   "default_model": "deepseek-v4.1-flash",

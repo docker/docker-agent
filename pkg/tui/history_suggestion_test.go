@@ -30,7 +30,7 @@ func TestHistorySuggestionKeepsStatusBarVisible(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root, _, _ := frozenClockRoot(t, width, height)
-			require.Equal(t, composerMinRows, root.composer.rows, "an empty draft starts at the composer floor")
+			require.Equal(t, composerMinRows, root.layout.composer.rows, "an empty draft starts at the composer floor")
 			require.NoError(t, root.history.Add(tc.prompt))
 			baseline := strings.Split(ansi.Strip(root.View().Content), "\n")
 			require.Len(t, baseline, height)

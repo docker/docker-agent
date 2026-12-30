@@ -41,9 +41,26 @@ func defaultPlansService() plans.Service {
 	return plans.NewService(plan.SharedStorage())
 }
 
+type plansConfig struct {
+	maxContentSize int
+}
+
+type plansCmdOption func(*plansConfig)
+
+func (c plansConfig) effectiveMaxContentSize() int {
+	if c.maxContentSize > 0 {
+		return c.maxContentSize
+	}
+	return plan.MaxPlanContentSize
+}
+
 // newPlansCmd takes a service factory so the production storage is resolved
 // only after the root command has applied --data-dir.
-func newPlansCmd(service func() plans.Service) *cobra.Command {
+func newPlansCmd(service func() plans.Service, opts ...plansCmdOption) *cobra.Command {
+	var cfg plansConfig
+	for _, opt := range opts {
+		opt(&cfg)
+	}
 	cmd := &cobra.Command{
 		Use:   "plans",
 		Short: "Manage shared plans",
@@ -71,8 +88,8 @@ failures are then reported as a single JSON object on stderr.`,
 	cmd.AddCommand(
 		newPlansListCmd(service),
 		newPlansGetCmd(service),
-		newPlansCreateCmd(service),
-		newPlansUpdateCmd(service),
+		newPlansCreateCmd(service, cfg),
+		newPlansUpdateCmd(service, cfg),
 		newPlansStatusCmd(service),
 		newPlansExportCmd(service),
 		newPlansDeleteCmd(service),
@@ -306,9 +323,9 @@ func (f *planGuardFlags) expected() (*int, error) {
 // The open itself cannot hang on a FIFO with no writer (see
 // plan.OpenContentFile), and a device like /dev/zero is rejected before any
 // read. The CLI never prompts: content only ever arrives through --file.
-func readPlanContent(cmd *cobra.Command, path string) (string, error) {
+func readPlanContent(cmd *cobra.Command, path string, maxSize int) (string, error) {
 	if path == "-" {
-		content, err := readBoundedPlanContent(cmd.InOrStdin())
+		content, err := readBoundedPlanContent(cmd.InOrStdin(), maxSize)
 		if err != nil {
 			return "", plansUsagef("reading plan content from stdin: %v", err)
 		}
@@ -331,28 +348,28 @@ func readPlanContent(cmd *cobra.Command, path string) (string, error) {
 	if !info.Mode().IsRegular() {
 		return "", plansUsagef("plan content path %q is not a regular file (e.g. a device or named pipe)", path)
 	}
-	if info.Size() > plan.MaxPlanContentSize {
-		return "", plansUsagef("reading plan content from %q: content exceeds the maximum plan size (%d bytes)", path, plan.MaxPlanContentSize)
+	if info.Size() > int64(maxSize) {
+		return "", plansUsagef("reading plan content from %q: content exceeds the maximum plan size (%d bytes)", path, maxSize)
 	}
 
-	content, err := readBoundedPlanContent(f)
+	content, err := readBoundedPlanContent(f, maxSize)
 	if err != nil {
 		return "", plansUsagef("reading plan content from %q: %v", path, err)
 	}
 	return content, nil
 }
 
-// readBoundedPlanContent reads r up to the shared plan content cap. It reads
-// one byte past the cap so an over-cap source is detected without trusting
-// any pre-declared size (stdin has none, and a file can grow between the
-// descriptor size check and the read).
-func readBoundedPlanContent(r io.Reader) (string, error) {
-	data, err := io.ReadAll(io.LimitReader(r, plan.MaxPlanContentSize+1))
+// readBoundedPlanContent reads r up to maxSize. It reads one byte past the cap
+// so an over-cap source is detected without trusting any pre-declared size
+// (stdin has none, and a file can grow between the descriptor size check and
+// the read).
+func readBoundedPlanContent(r io.Reader, maxSize int) (string, error) {
+	data, err := io.ReadAll(io.LimitReader(r, int64(maxSize)+1))
 	if err != nil {
 		return "", err
 	}
-	if len(data) > plan.MaxPlanContentSize {
-		return "", fmt.Errorf("content exceeds the maximum plan size (%d bytes)", plan.MaxPlanContentSize)
+	if len(data) > maxSize {
+		return "", fmt.Errorf("content exceeds the maximum plan size (%d bytes)", maxSize)
 	}
 	return string(data), nil
 }
@@ -535,7 +552,7 @@ byte-exact file copy).`,
 	return cmd
 }
 
-func newPlansCreateCmd(service func() plans.Service) *cobra.Command {
+func newPlansCreateCmd(service func() plans.Service, cfg plansConfig) *cobra.Command {
 	var flags struct {
 		json   bool
 		file   string
@@ -557,7 +574,7 @@ command fails with a version conflict (exit code 3) instead of overwriting.`,
 		Args: cobra.ExactArgs(1),
 	}
 	cmd.RunE = runPlans(service, "create", &flags.json, func(cmd *cobra.Command, svc plans.Service, args []string) error {
-		content, err := readPlanContent(cmd, flags.file)
+		content, err := readPlanContent(cmd, flags.file, cfg.effectiveMaxContentSize())
 		if err != nil {
 			return err
 		}
@@ -584,7 +601,7 @@ command fails with a version conflict (exit code 3) instead of overwriting.`,
 	return cmd
 }
 
-func newPlansUpdateCmd(service func() plans.Service) *cobra.Command {
+func newPlansUpdateCmd(service func() plans.Service, cfg plansConfig) *cobra.Command {
 	var flags struct {
 		json   bool
 		file   string
@@ -619,7 +636,7 @@ deliberately replaces it unconditionally.`,
 		if err != nil {
 			return err
 		}
-		content, err := readPlanContent(cmd, flags.file)
+		content, err := readPlanContent(cmd, flags.file, cfg.effectiveMaxContentSize())
 		if err != nil {
 			return err
 		}

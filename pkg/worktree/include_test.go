@@ -82,10 +82,7 @@ func TestWorktreeIncludeDoesNotOverwriteBase(t *testing.T) {
 
 func TestWorktreeIncludeSourceAgentsIgnore(t *testing.T) {
 	t.Parallel()
-	dir := bootstrapRepo(t)
-	includeFile(t, dir, ".gitignore", "*.env\n", 0o644)
-	runGit(t, dir, "add", ".gitignore")
-	runGit(t, dir, "commit", "-m", "ignore env files")
+	dir := bootstrapEnvIgnoreRepo(t)
 	includeFile(t, dir, ".worktreeinclude", "*.env\n", 0o644)
 	includeFile(t, dir, ".agentsignore", "root.env\n", 0o644)
 	includeFile(t, dir, "sub/.agentsignore", "/sub.env\n", 0o644)
@@ -187,10 +184,7 @@ func TestWorktreeIncludePR(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script")
 	}
-	dir := bootstrapRepo(t)
-	includeFile(t, dir, ".gitignore", "*.env\n", 0o644)
-	runGit(t, dir, "add", ".gitignore")
-	runGit(t, dir, "commit", "-m", "ignore env files")
+	dir := bootstrapEnvIgnoreRepo(t)
 	includeFile(t, dir, ".worktreeinclude", "*.env\n", 0o644)
 	includeFile(t, dir, "local.env", "present", 0o600)
 	bin := t.TempDir()
@@ -205,85 +199,100 @@ func TestWorktreeIncludePR(t *testing.T) {
 }
 
 func TestWorktreeIncludeDestinationIgnore(t *testing.T) {
-	for _, kind := range []string{"base", "pr"} {
-		t.Run(kind, func(t *testing.T) {
-			if kind == "pr" && runtime.GOOS == "windows" {
-				t.Skip("shell script")
-			}
-			dir := bootstrapRepo(t)
-			includeFile(t, dir, ".gitignore", "*.env\n!exposed*.env\n!:/*.env\n", 0o644)
-			runGit(t, dir, "add", ".gitignore")
-			runGit(t, dir, "commit", "-m", "destination ignore rules")
-			runGit(t, dir, "branch", "destination")
-			sibling := filepath.Join(t.TempDir(), "sibling")
-			runGit(t, dir, "worktree", "add", "--detach", sibling)
-			includeFile(t, dir, ".gitignore", "*.env\n*.key\n", 0o644)
-			includeFile(t, dir, ".worktreeinclude", "*.env\n*.key\n", 0o644)
-			copied := []string{"safe.env", "nested/safe.env"}
-			skipped := []string{"exposed.env", "local.key"}
-			if runtime.GOOS != "windows" {
-				copied = append(copied, "[safe]*?.env", "line\nbreak.env", "# ! trailing .env")
-				skipped = append(skipped, "exposed[abc]*?.env", "[unsafe]*?.key", "line\nbreak.key", ":/safe.env")
-			}
-			for _, names := range [][]string{copied, skipped} {
-				for _, name := range names {
-					includeFile(t, dir, name, "secret", 0o600)
-				}
-			}
-			configPath := gitOut(t, dir, "rev-parse", "--git-path", "config")
-			excludePath := gitOut(t, dir, "rev-parse", "--git-path", "info/exclude")
-			if !filepath.IsAbs(configPath) {
-				configPath = filepath.Join(dir, configPath)
-			}
-			if !filepath.IsAbs(excludePath) {
-				excludePath = filepath.Join(dir, excludePath)
-			}
-			configBefore, err := os.ReadFile(configPath)
-			require.NoError(t, err)
-			excludeBefore, err := os.ReadFile(excludePath)
-			require.NoError(t, err)
-			if kind == "pr" {
-				bin := t.TempDir()
-				includeFile(t, bin, "gh", "#!/bin/sh\ngit checkout destination\n", 0o755)
-				t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-			}
-			var wt *Worktree
-			if kind == "base" {
-				wt, err = Create(t.Context(), dir, "destination-test", WithRoot(t.TempDir()), WithBase("destination"))
-			} else {
-				wt, err = CreatePR(t.Context(), dir, "123", WithRoot(t.TempDir()))
-			}
-			require.NoError(t, err)
-			assert.Len(t, wt.Warnings, len(skipped))
-			for _, warning := range wt.Warnings {
-				assert.Contains(t, warning, "not ignored in destination; skipped")
-			}
-			for _, name := range copied {
-				assert.FileExists(t, filepath.Join(wt.Dir, name))
-				out, err := gitBytes(t.Context(), wt.Dir, []byte("./"+filepath.ToSlash(name)+"\x00"), "check-ignore", "-z", "--stdin")
-				require.NoError(t, err, name)
-				assert.Equal(t, "./"+filepath.ToSlash(name)+"\x00", string(out))
-			}
-			for _, name := range skipped {
-				assert.NoFileExists(t, filepath.Join(wt.Dir, name))
-				_, err := gitBytes(t.Context(), wt.Dir, []byte("./"+filepath.ToSlash(name)+"\x00"), "check-ignore", "-z", "--stdin")
-				require.Error(t, err, name)
-				_, err = gitBytes(t.Context(), sibling, []byte("./"+filepath.ToSlash(name)+"\x00"), "check-ignore", "-z", "--stdin")
-				require.Error(t, err, name)
-				_, err = gitBytes(t.Context(), dir, []byte("./"+filepath.ToSlash(name)+"\x00"), "check-ignore", "-z", "--stdin")
-				require.NoError(t, err, name)
-			}
-			assert.Empty(t, gitOut(t, wt.Dir, "status", "--porcelain"))
-			runGit(t, wt.Dir, "add", "-A")
-			assert.Empty(t, gitOut(t, wt.Dir, "diff", "--cached", "--name-only"))
-			configAfter, err := os.ReadFile(configPath)
-			require.NoError(t, err)
-			assert.Equal(t, configBefore, configAfter)
-			excludeAfter, err := os.ReadFile(excludePath)
-			require.NoError(t, err)
-			assert.Equal(t, excludeBefore, excludeAfter)
-		})
+	t.Parallel()
+	testWorktreeIncludeDestinationIgnore(t, "base")
+}
+
+func TestWorktreeIncludeDestinationIgnorePR(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script")
 	}
+	testWorktreeIncludeDestinationIgnore(t, "pr")
+}
+
+func testWorktreeIncludeDestinationIgnore(t *testing.T, kind string) {
+	t.Helper()
+	dir := bootstrapRepo(t)
+	includeFile(t, dir, ".gitignore", "*.env\n!exposed*.env\n!:/*.env\n", 0o644)
+	runGit(t, dir, "add", ".gitignore")
+	runGit(t, dir, "commit", "-m", "destination ignore rules")
+	runGit(t, dir, "branch", "destination")
+	sibling := filepath.Join(t.TempDir(), "sibling")
+	runGit(t, dir, "worktree", "add", "--detach", sibling)
+	includeFile(t, dir, ".gitignore", "*.env\n*.key\n", 0o644)
+	includeFile(t, dir, ".worktreeinclude", "*.env\n*.key\n", 0o644)
+	copied := []string{"safe.env", "nested/safe.env"}
+	skipped := []string{"exposed.env", "local.key"}
+	if runtime.GOOS != "windows" {
+		copied = append(copied, "[safe]*?.env", "line\nbreak.env", "# ! trailing .env")
+		skipped = append(skipped, "exposed[abc]*?.env", "[unsafe]*?.key", "line\nbreak.key", ":/safe.env")
+	}
+	for _, names := range [][]string{copied, skipped} {
+		for _, name := range names {
+			includeFile(t, dir, name, "secret", 0o600)
+		}
+	}
+	configPath := gitOut(t, dir, "rev-parse", "--git-path", "config")
+	excludePath := gitOut(t, dir, "rev-parse", "--git-path", "info/exclude")
+	if !filepath.IsAbs(configPath) {
+		configPath = filepath.Join(dir, configPath)
+	}
+	if !filepath.IsAbs(excludePath) {
+		excludePath = filepath.Join(dir, excludePath)
+	}
+	configBefore, err := os.ReadFile(configPath)
+	require.NoError(t, err)
+	excludeBefore, err := os.ReadFile(excludePath)
+	require.NoError(t, err)
+	if kind == "pr" {
+		bin := t.TempDir()
+		includeFile(t, bin, "gh", "#!/bin/sh\ngit checkout destination\n", 0o755)
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	}
+	var wt *Worktree
+	if kind == "base" {
+		wt, err = Create(t.Context(), dir, "destination-test", WithRoot(t.TempDir()), WithBase("destination"))
+	} else {
+		wt, err = CreatePR(t.Context(), dir, "123", WithRoot(t.TempDir()))
+	}
+	require.NoError(t, err)
+	assert.Len(t, wt.Warnings, len(skipped))
+	for _, warning := range wt.Warnings {
+		assert.Contains(t, warning, "not ignored in destination; skipped")
+	}
+	var copiedInput bytes.Buffer
+	for _, name := range copied {
+		assert.FileExists(t, filepath.Join(wt.Dir, name))
+		copiedInput.WriteString("./" + filepath.ToSlash(name) + "\x00")
+	}
+	out, err := gitBytes(t.Context(), wt.Dir, copiedInput.Bytes(), "check-ignore", "-z", "--stdin")
+	require.NoError(t, err)
+	assert.Equal(t, copiedInput.String(), string(out))
+
+	var skippedInput bytes.Buffer
+	for _, name := range skipped {
+		assert.NoFileExists(t, filepath.Join(wt.Dir, name))
+		skippedInput.WriteString("./" + filepath.ToSlash(name) + "\x00")
+	}
+	out, err = gitBytes(t.Context(), wt.Dir, skippedInput.Bytes(), "check-ignore", "-z", "--stdin")
+	require.Error(t, err)
+	assert.Empty(t, out)
+	out, err = gitBytes(t.Context(), sibling, skippedInput.Bytes(), "check-ignore", "-z", "--stdin")
+	require.Error(t, err)
+	assert.Empty(t, out)
+	out, err = gitBytes(t.Context(), dir, skippedInput.Bytes(), "check-ignore", "-z", "--stdin")
+	require.NoError(t, err)
+	assert.Equal(t, skippedInput.String(), string(out))
+
+	assert.Empty(t, gitOut(t, wt.Dir, "status", "--porcelain"))
+	runGit(t, wt.Dir, "add", "-A")
+	assert.Empty(t, gitOut(t, wt.Dir, "diff", "--cached", "--name-only"))
+	configAfter, err := os.ReadFile(configPath)
+	require.NoError(t, err)
+	assert.Equal(t, configBefore, configAfter)
+	excludeAfter, err := os.ReadFile(excludePath)
+	require.NoError(t, err)
+	assert.Equal(t, excludeBefore, excludeAfter)
 }
 
 func TestWorktreeIncludeSourcePathspecMagic(t *testing.T) {
@@ -757,10 +766,7 @@ func (c *cancelAfterCopyStarts) Err() error {
 
 func TestWorktreeIncludeCancellationRemovesPartialFile(t *testing.T) {
 	t.Parallel()
-	dir := bootstrapRepo(t)
-	includeFile(t, dir, ".gitignore", "*.env\n", 0o644)
-	runGit(t, dir, "add", ".gitignore")
-	runGit(t, dir, "commit", "-m", "ignore env files")
+	dir := bootstrapEnvIgnoreRepo(t)
 	includeFile(t, dir, ".worktreeinclude", "*.env\n", 0o644)
 	includeFile(t, dir, "a.env", strings.Repeat("x", 512*1024), 0o600)
 	includeFile(t, dir, "b.env", "later", 0o600)
@@ -800,13 +806,7 @@ func TestWorktreeIncludePrivateSourceAncestor(t *testing.T) {
 	require.NoError(t, os.Mkdir(public, 0o755))
 	dir := filepath.Join(private, "repo")
 	require.NoError(t, os.Mkdir(dir, 0o755))
-	runGit(t, dir, "init")
-	runGit(t, dir, "config", "user.name", "Test")
-	runGit(t, dir, "config", "user.email", "test@example.com")
-	runGit(t, dir, "config", "commit.gpgsign", "false")
-	includeFile(t, dir, ".gitignore", "*.env\n", 0o644)
-	runGit(t, dir, "add", ".gitignore")
-	runGit(t, dir, "commit", "-m", "base")
+	copyTemplateRepo(t, ensureEnvIgnoreTemplateRepo(t), dir)
 	includeFile(t, dir, ".worktreeinclude", "*.env\n", 0o644)
 	includeFile(t, dir, "secret.env", "secret", 0o644)
 	wt, err := Create(t.Context(), dir, "ancestor", WithRoot(public))
@@ -836,10 +836,7 @@ func (c *cancelBetweenCopies) Err() error {
 
 func TestWorktreeIncludeCancellationBetweenFiles(t *testing.T) {
 	t.Parallel()
-	dir := bootstrapRepo(t)
-	includeFile(t, dir, ".gitignore", "*.env\n", 0o644)
-	runGit(t, dir, "add", ".gitignore")
-	runGit(t, dir, "commit", "-m", "ignore env files")
+	dir := bootstrapEnvIgnoreRepo(t)
 	includeFile(t, dir, ".gitignore", "*.env\n*.key\n", 0o644)
 	includeFile(t, dir, ".worktreeinclude", "*.env\n*.key\n", 0o644)
 	includeFile(t, dir, "a.env", "first", 0o600)
@@ -876,13 +873,9 @@ func TestWorktreeIncludePrivateDirectoryWithPublicAncestors(t *testing.T) {
 	require.NoError(t, os.Chmod(base, 0o755))
 	dir := filepath.Join(base, "repo")
 	require.NoError(t, os.Mkdir(dir, 0o755))
-	runGit(t, dir, "init")
-	runGit(t, dir, "config", "user.name", "Test")
-	runGit(t, dir, "config", "user.email", "test@example.com")
-	runGit(t, dir, "config", "commit.gpgsign", "false")
-	includeFile(t, dir, ".gitignore", "*.env\n", 0o644)
+	copyTemplateRepo(t, ensureEnvIgnoreTemplateRepo(t), dir)
 	includeFile(t, dir, "private/tracked", "tracked", 0o644)
-	runGit(t, dir, "add", ".gitignore", "private/tracked")
+	runGit(t, dir, "add", "private/tracked")
 	runGit(t, dir, "commit", "-m", "base")
 	includeFile(t, dir, ".worktreeinclude", "*.env\n", 0o644)
 	includeFile(t, dir, "private/secret.env", "secret", 0o644)
@@ -926,13 +919,7 @@ func TestWorktreeIncludePrivateRepositoryRootWithPublicAncestors(t *testing.T) {
 	rootInfo, err := os.Stat(dir)
 	require.NoError(t, err)
 	require.Equal(t, os.FileMode(0o700), rootInfo.Mode().Perm())
-	runGit(t, dir, "init")
-	runGit(t, dir, "config", "user.name", "Test")
-	runGit(t, dir, "config", "user.email", "test@example.com")
-	runGit(t, dir, "config", "commit.gpgsign", "false")
-	includeFile(t, dir, ".gitignore", "*.env\n", 0o644)
-	runGit(t, dir, "add", ".gitignore")
-	runGit(t, dir, "commit", "-m", "base")
+	copyTemplateRepo(t, ensureEnvIgnoreTemplateRepo(t), dir)
 	includeFile(t, dir, ".worktreeinclude", "*.env\n", 0o644)
 	source := filepath.Join(dir, "secret.env")
 	includeFile(t, dir, "secret.env", "secret", 0o644)

@@ -100,7 +100,9 @@ jobs:
       # Asserts the built output's content, not just build success: a broken
       # template traversal can silently drop entries while the build stays green.
       - name: Check llms.txt
-        run: ./scripts/docs-check-llms-txt.sh
+        run: |
+          ./scripts/docs-check-llms-txt.sh --self-test
+          ./scripts/docs-check-llms-txt.sh
 
   # Two tiers, each URL scanned in both themes (?theme= is honored by
   # js/app.js ahead of localStorage / prefers-color-scheme, since the headless

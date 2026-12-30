@@ -42,6 +42,7 @@ type streamRun struct {
 	liveEntry         *liveSessionEntry
 	resume            *checkpoint
 	events            chan Event
+	releaseRootStream func()
 	streamID          string
 	sink              EventSink
 	sessionSpan       trace.Span
@@ -62,7 +63,7 @@ type streamRun struct {
 	recorded bool
 }
 
-func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, liveEntry *liveSessionEntry, resume *checkpoint, events chan Event) (context.Context, *streamRun) {
+func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, liveEntry *liveSessionEntry, resume *checkpoint, events chan Event, releaseRootStream func()) (context.Context, *streamRun) {
 	streamID := uuid.NewV4().String()
 	sink := streamDisplaySink{next: &channelSink{ch: events}, id: streamID}
 	ctx = context.WithValue(ctx, scratchpadRootKey{}, liveEntry.treeRootID)
@@ -114,6 +115,7 @@ func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, 
 		liveEntry:         liveEntry,
 		resume:            resume,
 		events:            events,
+		releaseRootStream: releaseRootStream,
 		streamID:          streamID,
 		sink:              sink,
 		sessionSpan:       sessionSpan,
@@ -147,6 +149,7 @@ func (sr *streamRun) teardown(ctx context.Context, crash any) {
 		sr.finishReason,
 		sr.prevElicitationCh,
 		sr.events,
+		sr.releaseRootStream,
 	)
 	if crash != nil {
 		panic(crash)
@@ -287,14 +290,14 @@ func (sr *streamRun) withHandlerScope(ctx context.Context) context.Context {
 }
 
 func (sr *streamRun) prepareTools(ctx context.Context) bool {
-	sr.r.emitAgentWarnings(sr.agent, sr.sink)
+	sr.r.toolsets.emitAgentWarnings(sr.agent, sr.sink)
 	for _, name := range sr.r.team.AgentNames() {
 		if configured, err := sr.r.team.Agent(name); err == nil {
-			sr.r.configureToolsetHandlers(configured)
+			sr.r.toolsets.configureHandlers(configured)
 		}
 	}
 
-	agentTools, err := sr.r.getTools(ctx, sr.sess, sr.agent, sr.sessionSpan, sr.sink, true)
+	agentTools, err := sr.r.toolsets.getTools(ctx, sr.sess, sr.agent, sr.sessionSpan, sr.sink, true)
 	if err != nil {
 		sr.r.emitError(ctx, sr.sess, ErrorCodeToolFailed, fmt.Sprintf("failed to get tools: %v", err), sr.sink)
 		return false
@@ -450,11 +453,11 @@ func (sr *streamRun) prepareIterationAgent(ctx context.Context, entering bool) (
 		sr.ls.PrevAgentName = a.Name()
 	}
 
-	sr.r.emitAgentWarnings(a, sr.sink)
+	sr.r.toolsets.emitAgentWarnings(a, sr.sink)
 
 	sr.r.hydrateSessionAgent(ctx, sr.sess, a)
 
-	agentTools, err := sr.r.getTools(ctx, sr.sess, a, sr.sessionSpan, sr.sink, true)
+	agentTools, err := sr.r.toolsets.getTools(ctx, sr.sess, a, sr.sessionSpan, sr.sink, true)
 	if err != nil {
 		sr.r.emitError(ctx, sr.sess, ErrorCodeToolFailed, fmt.Sprintf("failed to get tools: %v", err), sr.sink)
 		return ctx, nil, false

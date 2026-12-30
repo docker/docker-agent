@@ -88,3 +88,5 @@ agents:
         ref: docker:duckduckgo
       - type: think
 ```
+
+See [`examples/grok.yaml`](https://github.com/docker/docker-agent/blob/main/examples/grok.yaml) for a starter configuration.

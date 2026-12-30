@@ -119,9 +119,9 @@ func TestRecoveredSessionClearsNestedBusyWithoutStartingQueuedRun(t *testing.T) 
 	}
 	p.queue.queued = []queuedMessage{{content: "must not run"}}
 	_, _ = p.handleRuntimeEvent(runtime.SessionRecovered(sess.ID))
-	require.Zero(t, p.streamDepth)
-	require.Empty(t, p.agentStack)
-	require.False(t, p.working)
+	require.Zero(t, p.stream.depth)
+	require.Empty(t, p.stream.agentStack)
+	require.False(t, p.run.working)
 	require.Len(t, p.queue.queued, 1)
 }
 
@@ -186,7 +186,7 @@ func TestNestedStreamWithSameSessionAndAgentCompletesOnlyItsReplies(t *testing.T
 	// A new render width requires a post-stop snapshot of the existing reply.
 	p.messages.SetSize(120, 40)
 	expect("parent reply", true, parentWidth)
-	require.Equal(t, 1, p.streamDepth)
+	require.Equal(t, 1, p.stream.depth)
 
 	_, _ = p.handleRuntimeEvent(&runtime.StreamStoppedEvent{SessionID: sess.ID, StreamID: "parent", AgentContext: runtime.AgentContext{AgentName: "root"}})
 	expect("parent reply", false, parentWidth)

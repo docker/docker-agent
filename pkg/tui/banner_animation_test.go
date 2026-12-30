@@ -66,10 +66,10 @@ func TestStartupBannerAnimationOnlyFirstEligibleSize(t *testing.T) {
 			ar := animation.NewRuntimeWithScheduler(&rootImmediateScheduler{now: time.Unix(1, 0)})
 			root, _, _ := harnessRoot(t, 120, 40, ar)
 			root.ready = false
-			root.prefs.startupBannerAnimation, root.leanMode, root.paneHidden = tc.enabled, tc.lean, tc.hidden
+			root.prefs.startupBannerAnimation, root.leanMode, root.view.paneHidden = tc.enabled, tc.lean, tc.hidden
 			root.handleWindowResize(tc.width, 40)
 			assert.EqualValues(t, 0, ar.ActiveCount())
-			root.leanMode, root.paneHidden = false, false
+			root.leanMode, root.view.paneHidden = false, false
 			root.handleWindowResize(120, 40)
 			assert.EqualValues(t, 0, ar.ActiveCount())
 		})

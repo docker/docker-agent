@@ -854,41 +854,60 @@ func (t *oauthTransport) roundTrip(req *http.Request, isRetry bool) (*http.Respo
 // (e.g. `{"error":{"code":-32000,"message":"insufficient_scope"}}`) that
 // are invaluable for diagnosis but are otherwise swallowed by the MCP SDK
 // which only surfaces `http.StatusText(resp.StatusCode)`.
-func (t *oauthTransport) logErrorResponse(req *http.Request, resp *http.Response) {
-	const maxBody = 2048
+type errReadCloser struct {
+	err error
+}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+func (r errReadCloser) Read([]byte) (int, error) { return 0, r.err }
+func (r errReadCloser) Close() error             { return nil }
+
+func (t *oauthTransport) recordErrorSnapshot(status int, body []byte, retryAfter string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.lastErrStatus = status
+	t.lastErrBody = body
+	t.lastErrRetryAfter = retryAfter
+}
+
+func (t *oauthTransport) logErrorResponse(req *http.Request, resp *http.Response) {
+	const (
+		maxLogBody           = 2048
+		maxErrorResponseBody = 256 * 1024
+	)
+
+	origBody := resp.Body
+	full, err := io.ReadAll(io.LimitReader(origBody, maxErrorResponseBody+1))
+	_ = origBody.Close()
+
+	preview := full[:min(len(full), maxLogBody)]
+
+	// Remember the last server-side failure (even on partial/failed body reads)
+	// so higher layers (Initialize / doStart / enrichConnectError) still see
+	// the status code and Retry-After header for backoff.
+	t.recordErrorSnapshot(resp.StatusCode, preview, resp.Header.Get("Retry-After"))
+
 	if err != nil {
 		slog.Warn("Authenticated MCP request failed; could not read response body",
 			"url", sanitizeURLForLog(req.URL.String()),
 			"status", resp.StatusCode,
 			"error", err,
 		)
-		// Ensure the body reader is in a usable state for the caller.
 		resp.Body = io.NopCloser(bytes.NewReader(nil))
 		return
 	}
 
-	// Drain and replace the body so downstream consumers can still read it.
-	_, _ = io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-	resp.Body = io.NopCloser(bytes.NewReader(body))
-
-	// Remember the last server-side failure so higher layers (Initialize /
-	// doStart) can enrich their error with a human-readable explanation
-	// rather than the SDK's bare "Bad Request".
-	t.mu.Lock()
-	t.lastErrStatus = resp.StatusCode
-	t.lastErrBody = body
-	t.lastErrRetryAfter = resp.Header.Get("Retry-After")
-	t.mu.Unlock()
+	if len(full) > maxErrorResponseBody {
+		resp.Body = errReadCloser{err: fmt.Errorf("MCP error response body exceeds %d bytes", maxErrorResponseBody)}
+	} else {
+		resp.Body = io.NopCloser(bytes.NewReader(full))
+	}
 
 	slog.Warn("Authenticated MCP request was rejected by the server",
 		"url", sanitizeURLForLog(req.URL.String()),
 		"status", resp.StatusCode,
 		"www_authenticate", resp.Header.Get("WWW-Authenticate"),
 		"content_type", resp.Header.Get("Content-Type"),
-		"body", string(body),
+		"body", string(preview),
 	)
 }
 

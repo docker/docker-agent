@@ -403,6 +403,61 @@ func TestOpenAPITool_InvalidSpecURL(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed to fetch OpenAPI spec")
 }
 
+func TestOpenAPITool_KeepsSpecCredentialsOutOfErrors(t *testing.T) {
+	t.Parallel()
+
+	for target, want := range map[string]string{
+		"http://user:secret@127.0.0.1:1/spec.json?token=secret":    "from http://127.0.0.1:1/spec.json: dial tcp",
+		"http://user:secret@127.0.0.1:port/spec.json?token=secret": "invalid port",
+		"example.com/spec.json?token=secret":                       "from example.com/spec.json: unsupported protocol scheme",
+		"user:secret@example.com/spec.json":                        "from user:: unsupported protocol scheme",
+	} {
+		_, err := New(target, nil, WithAllowPrivateIPs(true)).Tools(t.Context())
+		require.ErrorContains(t, err, want)
+		assert.NotContains(t, err.Error(), "secret")
+	}
+}
+
+func TestOpenAPITool_KeepsRedirectTargetsOutOfErrors(t *testing.T) {
+	t.Parallel()
+
+	for location, want := range map[string]string{
+		"http://localhost:port/?token=\"secret":      "/spec.json: failed to parse Location header (hidden)",
+		"http://user:secret@localhost/?token=secret": "/spec.json: refusing HTTPS downgrade redirect to (hidden)",
+	} {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", location)
+			w.WriteHeader(http.StatusFound)
+		}))
+		t.Cleanup(srv.Close)
+		client := srv.Client()
+		client.Transport = upstream.NewHeaderTransportWithResolverForOrigin(client.Transport, srv.URL, nil, nil)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/spec.json?token=secret", http.NoBody)
+		require.NoError(t, err)
+
+		_, err = client.Do(req) //nolint:bodyclose // it fails
+		err = New(req.URL.String(), nil).fetchError(err)
+		require.ErrorContains(t, err, want)
+		assert.NotContains(t, err.Error(), "secret")
+	}
+}
+
+func TestOpenAPITool_KeepsSpecContentOutOfErrors(t *testing.T) {
+	t.Parallel()
+
+	for spec, want := range map[string]string{
+		`{"openapi": "3.0.0", "servers": [{"url": "/api%zz?token=secret"}]}`: "failed to resolve server URL: invalid URL escape (hidden)",
+		`{"openapi": "3.0.0", "servers": [{"url": "//user:secret"}]}`:        "failed to resolve server URL: invalid port (hidden) after host",
+		"openapi: 3.0.0\nservers:\n  - url: /api?token=secret\n bad: [":      "failed to parse OpenAPI spec: [4:2] invalid YAML or JSON",
+		`{"openapi": "3.0.0", "token=secret": 1, "token=secret": 2}`:         "failed to parse OpenAPI spec: [1:41] invalid YAML or JSON",
+		`{"openapi": "token=secret"}`:                                        "unsupported openapi version (expected 3.x)",
+	} {
+		_, err := newOpenAPIToolForTest(serveSpec(t, spec).URL, nil).Tools(t.Context())
+		require.ErrorContains(t, err, want)
+		assert.NotContains(t, err.Error(), "secret")
+	}
+}
+
 func TestOpenAPITool_RejectsLocalSpecURL(t *testing.T) {
 	t.Parallel()
 

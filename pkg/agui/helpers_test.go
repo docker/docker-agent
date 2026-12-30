@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -22,7 +23,9 @@ import (
 
 	dagent "github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/servesafety"
@@ -67,13 +70,20 @@ type scriptedProvider struct {
 	served int
 	// caps are the declared input capabilities; nil means text only.
 	caps *latest.CapabilitiesConfig
+	// id overrides the default test/mock-model ID when valid.
+	id modelsdev.ID
 }
 
 func script(streams ...[]chat.MessageStreamResponse) *scriptedProvider {
 	return &scriptedProvider{streams: streams}
 }
 
-func (p *scriptedProvider) ID() modelsdev.ID { return modelsdev.NewID("test", "mock-model") }
+func (p *scriptedProvider) ID() modelsdev.ID {
+	if p.id.IsValid() {
+		return p.id
+	}
+	return modelsdev.NewID("test", "mock-model")
+}
 
 func (p *scriptedProvider) CreateChatCompletionStream(_ context.Context, messages []chat.Message, offered []tools.Tool) (chat.MessageStream, error) {
 	p.mu.Lock()
@@ -180,14 +190,68 @@ func listen(t *testing.T) net.Listener {
 	return ln
 }
 
+var sqliteTemplateCache struct {
+	once sync.Once
+	data []byte
+	err  error
+}
+
+// sqliteTemplate runs sqlitestore migrations once per test process and caches
+// the resulting database bytes so per-test stores skip repeated migration fsyncs.
+func sqliteTemplate(t *testing.T) []byte {
+	t.Helper()
+
+	sqliteTemplateCache.once.Do(func() {
+		dbPath := filepath.Join(t.TempDir(), "session.db")
+		store, err := sqlitestore.New(context.WithoutCancel(t.Context()), dbPath)
+		if err != nil {
+			sqliteTemplateCache.err = err
+			return
+		}
+		if err := store.Close(); err != nil {
+			sqliteTemplateCache.err = err
+			return
+		}
+		sqliteTemplateCache.data, sqliteTemplateCache.err = os.ReadFile(dbPath)
+	})
+	require.NoError(t, sqliteTemplateCache.err)
+	return sqliteTemplateCache.data
+}
+
+// sqliteDBPath returns a fresh per-test SQLite path seeded with the migrated schema.
+func sqliteDBPath(t *testing.T) string {
+	t.Helper()
+
+	dbPath := filepath.Join(t.TempDir(), "session.db")
+	require.NoError(t, os.WriteFile(dbPath, sqliteTemplate(t), 0o600))
+	return dbPath
+}
+
 // sqliteStore opens the store production uses, on a database of its own.
 func sqliteStore(t *testing.T) session.Store {
 	t.Helper()
 
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
+	store, err := sqlitestore.New(t.Context(), sqliteDBPath(t))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })
 	return store
+}
+
+// newTestServer creates a server with an in-memory models.dev catalog so tests
+// do not unmarshal the on-disk catalog on every request.
+func newTestServer(tm *team.Team, store session.Store, safety servesafety.Resolved, workingDir string) *server {
+	srv := newServer(tm, "root", store, safety, workingDir)
+	srv.modelStore = modelsdev.NewDatabaseStore(&modelsdev.Database{})
+	return srv
+}
+
+// testRuntimeConfig returns a RuntimeConfig with an in-memory models.dev store
+// and dummy API key so tests can run in parallel without touching disk or env.
+func testRuntimeConfig() *config.RuntimeConfig {
+	return &config.RuntimeConfig{
+		ModelsDevStoreOverride: modelsdev.NewDatabaseStore(&modelsdev.Database{}),
+		EnvProviderOverride:    environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "DUMMY"}),
+	}
 }
 
 type testServer struct {
@@ -207,7 +271,7 @@ func startServerWithSafety(t *testing.T, tm *team.Team, store session.Store, pol
 	t.Helper()
 
 	ln := listen(t)
-	srv := newServer(tm, "root", store, servesafety.Resolved{Policy: policy}, testWorkspaceRoot)
+	srv := newTestServer(tm, store, servesafety.Resolved{Policy: policy}, testWorkspaceRoot)
 	srv.approvals = newApprovals(options.ToolApproval)
 	srv.approvals.elicitation = options.Elicitation
 	srv.sharedState = options.SharedState

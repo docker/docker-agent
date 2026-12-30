@@ -10,6 +10,7 @@ import (
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/app"
 	chattypes "github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tui/animation"
@@ -51,7 +52,7 @@ func TestEvaluationUsageEventKeepsTransientAccountingSeparate(t *testing.T) {
 			before := root.MessagesSnapshot()
 			beforeCost := root.TotalCost()
 			a := agent.New("root", "")
-			beforeContext := root.GetMessages(a)
+			beforeContext := prompt.Messages(root, a)
 			beforeCompaction, beforeIndices, beforeCount := root.CompactionInput()
 
 			for range 2 {
@@ -70,7 +71,7 @@ func TestEvaluationUsageEventKeepsTransientAccountingSeparate(t *testing.T) {
 			require.Equal(t, []*session.Evaluation{rootEvaluation, childEvaluation}, records)
 			assert.Equal(t, before, root.MessagesSnapshot())
 			assert.InDelta(t, beforeCost, root.TotalCost(), 1e-12, "events must not add cost to persisted items")
-			assert.Equal(t, beforeContext, root.GetMessages(a))
+			assert.Equal(t, beforeContext, prompt.Messages(root, a))
 			compaction, indices, count := root.CompactionInput()
 			assert.Equal(t, beforeCompaction, compaction)
 			assert.Equal(t, beforeIndices, indices)

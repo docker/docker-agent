@@ -34,6 +34,7 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	sessionprompt "github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/remote"
 	"github.com/docker/docker-agent/pkg/session"
@@ -131,10 +132,6 @@ func (s *delayedTitleStream) Recv() (chat.MessageStreamResponse, error) {
 }
 
 func (s *delayedTitleStream) Close() {}
-
-// SupportsModelSwitching reports false by default. Tests that exercise
-// the /models endpoints embed fakeRuntime and override this.
-func (f *fakeRuntime) SupportsModelSwitching() bool { return false }
 
 func newTestSessionManager(t *testing.T, sess *session.Session, fake runtime.Runtime) *SessionManager {
 	t.Helper()
@@ -258,8 +255,7 @@ func assertSessionStreamingUnlocked(t *testing.T, sm *SessionManager, sessionID 
 	runtimeSession, ok := sm.runtimeSessions.Load(sessionID)
 	require.True(t, ok)
 	synctest.Wait()
-	require.True(t, runtimeSession.streaming.TryLock(), "session must no longer be streaming")
-	runtimeSession.streaming.Unlock()
+	require.True(t, runtimeSession.state.probeStreamIdle(), "session must no longer be streaming")
 }
 
 // TestRunSession_ConcurrentRequestReturnsErrSessionBusy verifies that a
@@ -1482,7 +1478,7 @@ func TestAddMessage_SQLitePersistedToolResultCappedOnReload(t *testing.T) {
 	reloaded.MaxToolResultTokens = agt.MaxToolResultTokens()
 
 	var got string
-	for _, msg := range reloaded.GetMessages(agt) {
+	for _, msg := range sessionprompt.Messages(reloaded, agt) {
 		if msg.Role == chat.MessageRoleTool && msg.ToolCallID == "tc" {
 			got = msg.Content
 		}
@@ -1544,8 +1540,7 @@ func waitSessionIdle(t *testing.T, sm *SessionManager, sessionID string) {
 	synctest.Wait()
 	rt, ok := sm.runtimeSessions.Load(sessionID)
 	require.True(t, ok)
-	require.True(t, rt.streaming.TryLock(), "session must be idle")
-	rt.streaming.Unlock()
+	require.True(t, rt.state.probeStreamIdle(), "session must be idle")
 }
 
 // replaySessionEvents streams sessionID's event log until want events have

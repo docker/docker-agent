@@ -650,21 +650,195 @@ func TestToolCallSequence(t *testing.T) {
 func TestRunStreamIncrementsActiveRootStreamsBeforeReturning(t *testing.T) {
 	t.Parallel()
 
-	release := make(chan struct{})
-	prov := &activeRootBlockingProvider{id: "test/mock-model", release: release}
-	root := agent.New("root", "You are a test agent", agent.WithModel(prov))
-	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
-	require.NoError(t, err)
+	t.Run("cancelled", func(t *testing.T) {
+		t.Parallel()
 
-	ctx, cancel := context.WithCancel(t.Context())
-	events := rt.RunStream(ctx, session.New(session.WithUserMessage("block")))
-	assert.Equal(t, int32(1), rt.activeRootStreams.Load())
+		for range 50 {
+			release := make(chan struct{})
+			prov := &activeRootBlockingProvider{id: "test/mock-model", release: release}
+			root := agent.New("root", "You are a test agent", agent.WithModel(prov))
+			rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+			require.NoError(t, err)
 
-	cancel()
-	for range events {
+			var recallWoke bool
+			rt.SetRecallHandler(func(context.Context, QueuedMessage) bool {
+				recallWoke = true
+				return true
+			})
+
+			ctx, cancel := context.WithCancel(t.Context())
+			events := rt.RunStream(ctx, session.New(session.WithUserMessage("block")))
+			require.Equal(t, int32(1), rt.activeRootStreams.Load())
+
+			cancel()
+			for range events {
+			}
+			require.Equal(t, int32(0), rt.activeRootStreams.Load())
+			require.NoError(t, rt.recall(t.Context(), QueuedMessage{Content: "done"}))
+			require.True(t, recallWoke, "recall right after stream close must wake recallHandler")
+			close(release)
+		}
+	})
+
+	t.Run("normal_completion", func(t *testing.T) {
+		t.Parallel()
+
+		for range 50 {
+			stream := newStreamBuilder().AddContent("ok").AddStopWithUsage(1, 1).Build()
+			prov := &mockProvider{id: "test/mock-model", stream: stream}
+			root := agent.New("root", "You are a test agent", agent.WithModel(prov))
+			rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+			require.NoError(t, err)
+
+			events := rt.RunStream(t.Context(), session.New(session.WithUserMessage("hi")))
+			for range events {
+			}
+			require.Equal(t, int32(0), rt.activeRootStreams.Load())
+		}
+	})
+
+	t.Run("early_exit", func(t *testing.T) {
+		t.Parallel()
+
+		prov := &mockProvider{id: "test/mock-model", stream: &mockStream{}}
+		root := agent.New("root", "You are a test agent",
+			agent.WithModel(prov),
+			agent.WithToolSets(newStubToolSet(nil, nil, errors.New("tools unavailable"))),
+		)
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+		require.NoError(t, err)
+
+		events := rt.RunStream(t.Context(), session.New(session.WithUserMessage("hi")))
+		for range events {
+		}
+		require.Equal(t, int32(0), rt.activeRootStreams.Load())
+	})
+
+	t.Run("sub_session_ignored", func(t *testing.T) {
+		t.Parallel()
+
+		stream := newStreamBuilder().AddContent("ok").AddStopWithUsage(1, 1).Build()
+		prov := &mockProvider{id: "test/mock-model", stream: stream}
+		root := agent.New("root", "You are a test agent", agent.WithModel(prov))
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+		require.NoError(t, err)
+
+		child := session.New(session.WithUserMessage("sub"))
+		child.ParentID = "parent-session"
+		events := rt.RunStream(t.Context(), child)
+		for range events {
+		}
+		require.Equal(t, int32(0), rt.activeRootStreams.Load())
+	})
+
+	t.Run("startup_panic_does_not_leak", func(t *testing.T) {
+		t.Parallel()
+
+		prov := &mockProvider{id: "test/mock-model", stream: &mockStream{}}
+		root := agent.New("root", "You are a test agent", agent.WithModel(prov))
+		store := panickingUpdateSessionStore{Store: session.NewInMemorySessionStore()}
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithSessionStore(store))
+		require.NoError(t, err)
+
+		var recallWoke bool
+		rt.SetRecallHandler(func(context.Context, QueuedMessage) bool {
+			recallWoke = true
+			return true
+		})
+
+		assert.PanicsWithValue(t, "update session boom", func() {
+			rt.RunStream(t.Context(), session.New(session.WithUserMessage("hi")))
+		})
+		require.Equal(t, int32(0), rt.activeRootStreams.Load())
+		require.NoError(t, rt.recall(t.Context(), QueuedMessage{Content: "after panic"}))
+		require.True(t, recallWoke, "recall after startup panic must wake recallHandler")
+	})
+
+	t.Run("recall_steers_during_startup_persist", func(t *testing.T) {
+		t.Parallel()
+
+		stream := newStreamBuilder().AddContent("ok").AddStopWithUsage(1, 1).Build()
+		prov := &mockProvider{id: "test/mock-model", stream: stream}
+		root := agent.New("root", "You are a test agent", agent.WithModel(prov))
+		store := &blockingUpdateSessionStore{
+			Store:   session.NewInMemorySessionStore(),
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithSessionStore(store))
+		require.NoError(t, err)
+
+		var recallWoke atomic.Bool
+		rt.SetRecallHandler(func(context.Context, QueuedMessage) bool {
+			recallWoke.Store(true)
+			return true
+		})
+
+		eventsCh := make(chan (<-chan Event), 1)
+		go func() {
+			eventsCh <- rt.RunStream(t.Context(), session.New(session.WithUserMessage("hi")))
+		}()
+		t.Cleanup(func() {
+			store.unblock()
+		})
+
+		select {
+		case <-store.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for UpdateSession to start")
+		}
+
+		require.Equal(t, int32(1), rt.activeRootStreams.Load())
+		require.NoError(t, rt.recall(t.Context(), QueuedMessage{Content: "during startup"}))
+		assert.False(t, recallWoke.Load(), "recall during startup must steer instead of invoking recallHandler")
+
+		got, ok := rt.steerQueue.Dequeue(t.Context())
+		require.True(t, ok, "recall during startup must enqueue onto steerQueue")
+		assert.Equal(t, QueuedMessage{Content: "during startup", Recall: true}, got)
+
+		store.unblock()
+
+		var events <-chan Event
+		select {
+		case events = <-eventsCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for RunStream to return")
+		}
+		for range events {
+		}
+		require.Equal(t, int32(0), rt.activeRootStreams.Load())
+	})
+}
+
+type panickingUpdateSessionStore struct {
+	session.Store
+}
+
+func (panickingUpdateSessionStore) UpdateSession(context.Context, *session.Session) error {
+	panic("update session boom")
+}
+
+type blockingUpdateSessionStore struct {
+	session.Store
+
+	enterOnce   sync.Once
+	releaseOnce sync.Once
+	entered     chan struct{}
+	release     chan struct{}
+}
+
+func (s *blockingUpdateSessionStore) unblock() {
+	s.releaseOnce.Do(func() { close(s.release) })
+}
+
+func (s *blockingUpdateSessionStore) UpdateSession(ctx context.Context, sess *session.Session) error {
+	s.enterOnce.Do(func() { close(s.entered) })
+	select {
+	case <-s.release:
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	assert.Equal(t, int32(0), rt.activeRootStreams.Load())
-	close(release)
+	return s.Store.UpdateSession(ctx, sess)
 }
 
 func TestRecallUsesSteerWhileRootStreamActive(t *testing.T) {
@@ -1178,11 +1352,11 @@ func TestGetTools_WarningHandling(t *testing.T) {
 			sessionSpan := trace.SpanFromContext(t.Context())
 
 			// First call
-			tools1, err := rt.getTools(t.Context(), session.New(), root, sessionSpan, NewChannelSink(events), true)
+			tools1, err := rt.toolsets.getTools(t.Context(), session.New(), root, sessionSpan, NewChannelSink(events), true)
 			require.NoError(t, err)
 			require.Len(t, tools1, tt.wantToolCount)
 
-			rt.emitAgentWarnings(root, NewChannelSink(events))
+			rt.toolsets.emitAgentWarnings(root, NewChannelSink(events))
 			evs := collectEvents(events)
 			require.Equal(t, tt.wantWarning, hasWarningEvent(evs), "warning event mismatch on first call")
 		})
@@ -2071,7 +2245,7 @@ func TestConfigureToolsetHandlers_ReachesThroughCodeModeWrapper(t *testing.T) {
 	require.NoError(t, err)
 
 	events := make(chan Event, 8)
-	rt.configureToolsetHandlers(root)
+	rt.toolsets.configureHandlers(root)
 	close(events)
 	for range events {
 	}
@@ -2104,7 +2278,7 @@ func TestEmitAgentWarnings_OnlyEmitsFailures(t *testing.T) {
 	root.AddToolWarning("toolset_a start failed: connection refused")
 
 	var emitted []*WarningEvent
-	rt.emitAgentWarnings(root, EventSinkFunc(func(e Event) {
+	rt.toolsets.emitAgentWarnings(root, EventSinkFunc(func(e Event) {
 		if w, ok := e.(*WarningEvent); ok {
 			emitted = append(emitted, w)
 		}
@@ -2132,7 +2306,7 @@ func TestEmitAgentWarnings_NoEventsWhenQueueEmpty(t *testing.T) {
 	require.NoError(t, err)
 
 	var emitted int
-	rt.emitAgentWarnings(root, EventSinkFunc(func(Event) { emitted++ }))
+	rt.toolsets.emitAgentWarnings(root, EventSinkFunc(func(Event) { emitted++ }))
 	assert.Zero(t, emitted, "empty warnings queue must produce zero events")
 }
 
@@ -3601,7 +3775,7 @@ func TestSkillSubSessionTools_ScopesAndInjects(t *testing.T) {
 		session.WithExtraToolSets([]tools.ToolSet{newStubToolSet(nil, []tools.Tool{extraTool}, nil)}),
 	)
 
-	result := rt.skillSubSessionTools(t.Context(), sess, root, inherited)
+	result := rt.toolsets.skillSubSessionTools(t.Context(), sess, root, inherited)
 
 	names := toolNames(result)
 	// read_file kept (allow-listed), shell/write_file filtered out, fetch injected.
@@ -3622,7 +3796,7 @@ func TestSkillSubSessionTools_NoOpForOrdinarySession(t *testing.T) {
 	inherited := []tools.Tool{{Name: "read_file"}, {Name: "shell"}}
 	sess := session.New()
 
-	result := rt.skillSubSessionTools(t.Context(), sess, root, inherited)
+	result := rt.toolsets.skillSubSessionTools(t.Context(), sess, root, inherited)
 	assert.Equal(t, inherited, result)
 }
 

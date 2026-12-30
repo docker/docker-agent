@@ -1,5 +1,6 @@
 {
   "name": "hopbase",
+  "display_name": "HopBase",
   "merge_consecutive_messages": true,
   "api_type": "openai",
   "base_url": "https://api.hop-base.com/v1",

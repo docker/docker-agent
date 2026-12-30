@@ -1,7 +1,10 @@
 package session
 
 import (
+	"context"
 	"database/sql"
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -11,11 +14,64 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 )
 
+var sqliteMemoryTemplateCache struct {
+	once sync.Once
+	data []byte
+	err  error
+}
+
+// sqliteMemoryTemplate runs migrations once per test process on an in-memory
+// SQLite database and caches its serialized bytes for openMemoryStore.
+func sqliteMemoryTemplate(t *testing.T) []byte {
+	t.Helper()
+
+	sqliteMemoryTemplateCache.once.Do(func() {
+		ctx := context.WithoutCancel(t.Context())
+		db, err := sql.Open("sqlite", ":memory:")
+		if err != nil {
+			sqliteMemoryTemplateCache.err = err
+			return
+		}
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+
+		if _, err := NewSQLiteSessionStoreFromDB(ctx, db); err != nil {
+			sqliteMemoryTemplateCache.err = err
+			return
+		}
+
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			sqliteMemoryTemplateCache.err = err
+			return
+		}
+		defer conn.Close()
+
+		sqliteMemoryTemplateCache.err = conn.Raw(func(driverConn any) error {
+			serializer, ok := driverConn.(interface{ Serialize() ([]byte, error) })
+			if !ok {
+				return fmt.Errorf("sqlite driver connection %T does not support Serialize", driverConn)
+			}
+			data, err := serializer.Serialize()
+			if err != nil {
+				return err
+			}
+			sqliteMemoryTemplateCache.data = data
+			return nil
+		})
+	})
+	require.NoError(t, sqliteMemoryTemplateCache.err)
+	return sqliteMemoryTemplateCache.data
+}
+
 // openMemoryStore returns a SQLiteSessionStore backed by an in-memory database
-// and registers a t.Cleanup that closes it. Tests use this to avoid the overhead of
-// allocating a temp directory and writing WAL files to disk.
+// seeded from the once-per-process migrated template and registers a t.Cleanup
+// that closes it. Tests use this to avoid the overhead of allocating a temp
+// directory, writing WAL files to disk, and re-running migrations.
 func openMemoryStore(t *testing.T) *SQLiteSessionStore {
 	t.Helper()
+	template := sqliteMemoryTemplate(t)
+
 	// SQLite ":memory:" databases are private to a single connection, so pin
 	// the pool to one connection (as sqliteutil does for file DBs) to keep
 	// every query on the same database. We open with database/sql directly so
@@ -23,11 +79,23 @@ func openMemoryStore(t *testing.T) *SQLiteSessionStore {
 	db, err := sql.Open("sqlite", ":memory:")
 	require.NoError(t, err)
 	// Register the db cleanup before any potentially failing call so the
-	// connection is released even if NewSQLiteSessionStoreFromDB returns an
-	// error. Calling Close on an already-closed *sql.DB is a no-op, so the
+	// connection is released even if deserialization or store init fails.
+	// Calling Close on an already-closed *sql.DB is a no-op, so the
 	// store.Close() registered below is harmless when both run.
 	t.Cleanup(func() { _ = db.Close() })
 	db.SetMaxOpenConns(1)
+
+	conn, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	err = conn.Raw(func(driverConn any) error {
+		deserializer, ok := driverConn.(interface{ Deserialize(buf []byte) error })
+		if !ok {
+			return fmt.Errorf("sqlite driver connection %T does not support Deserialize", driverConn)
+		}
+		return deserializer.Deserialize(template)
+	})
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
 
 	store, err := NewSQLiteSessionStoreFromDB(t.Context(), db)
 	require.NoError(t, err)
@@ -44,7 +112,14 @@ func TestNewSQLiteSessionStoreFromDB_NilDB(t *testing.T) {
 
 func TestNewSQLiteSessionStoreFromDB_RunsMigrations(t *testing.T) {
 	t.Parallel()
-	store := openMemoryStore(t)
+	db, err := sql.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	db.SetMaxOpenConns(1)
+
+	store, err := NewSQLiteSessionStoreFromDB(t.Context(), db)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
 
 	// The applied migration list should be the full production list. We don't
 	// pin the exact count here — just verify the store is usable end-to-end,

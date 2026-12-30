@@ -55,7 +55,7 @@ func (p *chatPage) handleKeyPress(msg tea.KeyPressMsg) (layout.Model, tea.Cmd) {
 			return p, cmd
 		}
 		// Otherwise cancel the stream (only if something is running)
-		if p.working || p.msgCancel != nil {
+		if p.run.canInterrupt() {
 			cmd := p.handleInterrupt()
 			return p, cmd
 		}

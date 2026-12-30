@@ -51,27 +51,35 @@ func runRuntimeContract(t *testing.T, newRT func(t *testing.T) agentruntime.Runt
 	t.Run("CurrentAgentToolsetStatuses does not panic", func(t *testing.T) {
 		rt := newRT(t)
 		t.Cleanup(func() { _ = rt.Close() })
-		_ = rt.CurrentAgentToolsetStatuses()
+		tm, ok := rt.(agentruntime.ToolsetManager)
+		require.True(t, ok, "runtime must implement ToolsetManager")
+		_ = tm.CurrentAgentToolsetStatuses()
 	})
 
 	t.Run("RestartToolset on unknown name returns error", func(t *testing.T) {
 		rt := newRT(t)
 		t.Cleanup(func() { _ = rt.Close() })
-		err := rt.RestartToolset(t.Context(), "nonexistent-toolset")
+		tm, ok := rt.(agentruntime.ToolsetManager)
+		require.True(t, ok, "runtime must implement ToolsetManager")
+		err := tm.RestartToolset(t.Context(), "nonexistent-toolset")
 		assert.Error(t, err)
 	})
 
 	t.Run("CurrentMCPPrompts returns a non-nil map", func(t *testing.T) {
 		rt := newRT(t)
 		t.Cleanup(func() { _ = rt.Close() })
-		prompts := rt.CurrentMCPPrompts(t.Context())
+		promptsRunner, ok := rt.(agentruntime.MCPPromptRunner)
+		require.True(t, ok, "runtime must implement MCPPromptRunner")
+		prompts := promptsRunner.CurrentMCPPrompts(t.Context())
 		assert.NotNil(t, prompts)
 	})
 
 	t.Run("ExecuteMCPPrompt for unknown prompt returns error", func(t *testing.T) {
 		rt := newRT(t)
 		t.Cleanup(func() { _ = rt.Close() })
-		_, err := rt.ExecuteMCPPrompt(t.Context(), "nonexistent-prompt", nil)
+		promptsRunner, ok := rt.(agentruntime.MCPPromptRunner)
+		require.True(t, ok, "runtime must implement MCPPromptRunner")
+		_, err := promptsRunner.ExecuteMCPPrompt(t.Context(), "nonexistent-prompt", nil)
 		assert.Error(t, err)
 	})
 

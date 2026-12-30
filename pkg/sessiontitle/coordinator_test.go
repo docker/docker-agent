@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -584,4 +585,216 @@ func TestCoordinator_StartManualDoesNotBlockOnInFlightAutoSave(t *testing.T) {
 		assert.Equal(t, int64(2), titles[0].Version)
 		assert.Equal(t, "Manual Title", sess.TitleSnapshot())
 	})
+}
+
+func TestCoordinator_CancelDoesNotBlockOnUnrelatedClaim(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		var coord Coordinator
+		baseStore := session.NewInMemorySessionStore()
+
+		sessA := session.New()
+		sessA.AddMessage(session.UserMessage("hello A"))
+		require.NoError(t, baseStore.AddSession(t.Context(), sessA))
+
+		sessB := session.New()
+		sessB.AddMessage(session.UserMessage("hello B"))
+		require.NoError(t, baseStore.AddSession(t.Context(), sessB))
+
+		// Block the 1st UpdateTitleState call (ClaimAutoTitle for sessA).
+		store := &blockingNthUpdateStore{
+			Store:   baseStore,
+			blockOn: 1,
+			started: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		var closeRelease sync.Once
+		releaseClaim := func() { closeRelease.Do(func() { close(store.release) }) }
+		defer releaseClaim()
+
+		src := &coordinatorTestSource{
+			genFn: func(context.Context, string, []string) (string, error) {
+				return "Title A", nil
+			},
+		}
+
+		require.True(t, coord.StartAuto(t.Context(), sessA, src, store, Hooks{Owner: "owner-a"}))
+		<-store.started
+		assert.True(t, coord.HasOwner(sessA.ID, "owner-a"))
+		assert.False(t, coord.HasOwner(sessB.ID, "owner-b"))
+
+		// Cancelling an unrelated session or owner must not wait for sessA's blocked claim.
+		coord.CancelOwner(sessB.ID, "owner-b")
+		coord.Cancel(sessB.ID)
+
+		releaseClaim()
+		synctest.Wait()
+
+		assert.False(t, coord.HasOwner(sessA.ID, "owner-a"))
+		assert.Equal(t, "Title A", sessA.TitleSnapshot())
+	})
+}
+
+type blockingAfterCommitStore struct {
+	session.Store
+
+	mu        sync.Mutex
+	calls     int
+	blockOn   int
+	committed chan struct{}
+	release   chan struct{}
+}
+
+func (s *blockingAfterCommitStore) UpdateTitleState(ctx context.Context, id, origin string, change session.TitleChange) (session.TitleState, bool, error) {
+	state, applied, err := s.Store.UpdateTitleState(ctx, id, origin, change)
+	s.mu.Lock()
+	s.calls++
+	shouldBlock := s.calls == s.blockOn
+	s.mu.Unlock()
+	if shouldBlock {
+		close(s.committed)
+		<-s.release
+	}
+	return state, applied, err
+}
+
+func TestCoordinator_CancelRacingCommittedSaveDeliversOnTitle(t *testing.T) {
+	t.Parallel()
+
+	var coord Coordinator
+	baseStore := session.NewInMemorySessionStore()
+
+	sess := session.New()
+	sess.AddMessage(session.UserMessage("hello"))
+	require.NoError(t, baseStore.AddSession(t.Context(), sess))
+
+	// Block after the 2nd UpdateTitleState call (SaveAutoTitle) has durably committed.
+	store := &blockingAfterCommitStore{
+		Store:     baseStore,
+		blockOn:   2,
+		committed: make(chan struct{}),
+		release:   make(chan struct{}),
+	}
+	var closeRelease sync.Once
+	releaseSave := func() { closeRelease.Do(func() { close(store.release) }) }
+	defer releaseSave()
+
+	src := &coordinatorTestSource{
+		genFn: func(context.Context, string, []string) (string, error) {
+			return "Committed Title", nil
+		},
+	}
+
+	const owner = "owner-1"
+	titleDelivered := make(chan session.TitleState, 1)
+	require.True(t, coord.StartAuto(t.Context(), sess, src, store, Hooks{
+		Owner: owner,
+		OnTitle: func(_ context.Context, state session.TitleState) {
+			titleDelivered <- state
+		},
+	}))
+	<-store.committed
+
+	cancelDone := make(chan struct{})
+	go func() {
+		coord.CancelOwner(sess.ID, owner)
+		close(cancelDone)
+	}()
+
+	select {
+	case <-cancelDone:
+		t.Fatal("CancelOwner must wait for in-flight save+retire before returning")
+	case <-time.After(20 * time.Millisecond):
+	}
+	// Key remains occupied while the in-flight save drains.
+	assert.True(t, coord.HasOwner(sess.ID, owner))
+
+	releaseSave()
+	<-cancelDone
+
+	state := <-titleDelivered
+	assert.False(t, coord.HasOwner(sess.ID, owner))
+	assert.Equal(t, "Committed Title", state.Title)
+	assert.Equal(t, int64(1), state.Version)
+	assert.Equal(t, session.TitleSourceAuto, state.Source)
+}
+
+func TestCoordinator_CancelOwnerCancelsManualReplacementRegisteredWhileWaiting(t *testing.T) {
+	t.Parallel()
+
+	var coord Coordinator
+	baseStore := session.NewInMemorySessionStore()
+
+	sess := session.New()
+	sess.AddMessage(session.UserMessage("hello"))
+	require.NoError(t, baseStore.AddSession(t.Context(), sess))
+
+	// Block the 2nd UpdateTitleState call (SaveAutoTitle) while it holds autoJob.persistMu.
+	store := &blockingNthUpdateStore{
+		Store:   baseStore,
+		blockOn: 2,
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	var closeRelease sync.Once
+	releaseSave := func() { closeRelease.Do(func() { close(store.release) }) }
+	defer releaseSave()
+
+	manualRelease := make(chan struct{})
+	var closeManual sync.Once
+	releaseManual := func() { closeManual.Do(func() { close(manualRelease) }) }
+	defer releaseManual()
+
+	call := 0
+	src := &coordinatorTestSource{
+		genFn: func(context.Context, string, []string) (string, error) {
+			call++
+			if call == 1 {
+				return "Auto Title", nil
+			}
+			<-manualRelease
+			return "Manual Title", nil
+		},
+	}
+
+	const owner = "owner-1"
+	titleDelivered := make(chan session.TitleState, 2)
+	hooks := Hooks{
+		Owner: owner,
+		OnTitle: func(_ context.Context, state session.TitleState) {
+			titleDelivered <- state
+		},
+	}
+
+	require.True(t, coord.StartAuto(t.Context(), sess, src, store, hooks))
+	<-store.started
+
+	cancelDone := make(chan struct{})
+	go func() {
+		coord.CancelOwner(sess.ID, owner)
+		close(cancelDone)
+	}()
+
+	// Let CancelOwner snapshot autoJob and park on autoJob.persistMu.
+	select {
+	case <-cancelDone:
+		t.Fatal("CancelOwner must wait for in-flight auto save")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	// Register a manual replacement while CancelOwner is waiting.
+	require.NoError(t, coord.StartManual(t.Context(), sess, src, store, hooks))
+
+	releaseSave()
+	<-cancelDone
+	assert.False(t, coord.HasOwner(sess.ID, owner))
+
+	releaseManual()
+	select {
+	case state := <-titleDelivered:
+		t.Fatalf("cancelled manual replacement must not publish title: %+v", state)
+	case <-time.After(20 * time.Millisecond):
+	}
+	assert.NotEqual(t, session.TitleSourceManual, sess.TitleState().Source)
 }

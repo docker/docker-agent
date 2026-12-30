@@ -296,7 +296,7 @@ func TestApp_RunSkillFork_SynthesizesStreamStoppedWhenMissing(t *testing.T) {
 		require.True(t, rt.stopCall.Load(),
 			"RunSkillFork goroutine should finish even without an explicit stop event")
 
-		collected := collectUntilQuiet(t, a.events)
+		collected := collectUntilQuiet(t, a.events.events)
 		stops := streamStoppedEvents(collected)
 		require.Len(t, stops, 1, "exactly one StreamStoppedEvent must be synthesized")
 		assert.Equal(t, "normal", stops[0].Reason)
@@ -332,7 +332,7 @@ func TestApp_RunSkillFork_DoesNotDuplicateRealStreamStopped(t *testing.T) {
 		require.True(t, rt.stopCall.Load(),
 			"RunSkillFork goroutine should finish")
 
-		collected := collectUntilQuiet(t, a.events)
+		collected := collectUntilQuiet(t, a.events.events)
 		stops := streamStoppedEvents(collected)
 		require.Len(t, stops, 1, "the real StreamStoppedEvent must not be duplicated")
 	})
@@ -378,7 +378,7 @@ func TestApp_RunSkillFork_UnsupportedRuntime(t *testing.T) {
 
 		synctest.Wait()
 
-		collected := collectUntilQuiet(t, a.events)
+		collected := collectUntilQuiet(t, a.events.events)
 		stops := streamStoppedEvents(collected)
 		require.Len(t, stops, 1, "expected a synthetic StreamStoppedEvent on unsupported runtime")
 

@@ -27,9 +27,9 @@ type composerHeight struct {
 }
 
 func (m *appModel) composerChromeRows() int {
-	c := &m.composer
+	c := &m.layout.composer
 	c.separatorRows, c.tabRows, c.stripRows, c.footerRows, c.indicatorRows = 0, 0, 0, 0, 0
-	remaining := max(0, m.height-styles.EditorStyle.GetVerticalFrameSize()-2)
+	remaining := max(0, m.layout.height-styles.EditorStyle.GetVerticalFrameSize()-2)
 	if !m.leanMode {
 		c.separatorRows = min(1, remaining)
 		remaining -= c.separatorRows
@@ -50,8 +50,8 @@ func (m *appModel) composerChromeRows() int {
 func (m *appModel) prepareComposerBanner(chrome int) {
 	if bar := m.attachmentBar(); bar != nil {
 		// Leave a transcript row, history search and the editable cursor row.
-		limit := m.height - chrome - styles.EditorStyle.GetVerticalFrameSize() - m.composerExtraRows() - 2
-		bar.SetBounds(m.width, min(6, max(0, limit)))
+		limit := m.layout.height - chrome - styles.EditorStyle.GetVerticalFrameSize() - m.composerExtraRows() - 2
+		bar.SetBounds(m.layout.width, min(6, max(0, limit)))
 		if m.focusedPanel == PanelAttachments && (m.activeTab.editor.BannerHeight() == 0 || !bar.CanExpand()) {
 			m.setPanelFocus(PanelEditor)
 		}
@@ -67,8 +67,8 @@ func (m *appModel) composerExtraRows() int {
 
 func (m *appModel) composerRowLimits(chrome, extra int) (floor, ceiling int) {
 	// When chrome and editable rows compete, keep the real cursor row.
-	available := max(1, m.height-chrome-extra-m.activeTab.editor.BannerHeight()-styles.EditorStyle.GetVerticalFrameSize()-1)
-	ceiling = min(available, max(composerMinRows, (m.height-6)/2-1))
+	available := max(1, m.layout.height-chrome-extra-m.activeTab.editor.BannerHeight()-styles.EditorStyle.GetVerticalFrameSize()-1)
+	ceiling = min(available, max(composerMinRows, (m.layout.height-6)/2-1))
 	return min(composerMinRows, ceiling), ceiling
 }
 
@@ -76,7 +76,7 @@ func (m *appModel) composerTextTarget(width, floor, ceiling int) int {
 	if m.focusedPanel == PanelContent {
 		return floor
 	}
-	rows := m.composer.manualRows
+	rows := m.layout.composer.manualRows
 	if rows == 0 {
 		if measurer, ok := m.activeTab.editor.(editor.ContentLineCounter); ok {
 			rows = measurer.ContentLineCount(width)
@@ -86,7 +86,7 @@ func (m *appModel) composerTextTarget(width, floor, ceiling int) int {
 }
 
 func (m *appModel) settleComposerHeight(target, ceiling int, focusChanged bool) tea.Cmd {
-	c := &m.composer
+	c := &m.layout.composer
 	if c.rows > ceiling {
 		c.motion.Cancel()
 		c.rows = ceiling
@@ -97,7 +97,7 @@ func (m *appModel) settleComposerHeight(target, ceiling int, focusChanged bool) 
 	if !focusChanged && c.focusMotion && c.motion.Running() && c.target == target {
 		return nil
 	}
-	if c.rows == 0 || target == c.rows || m.paneHidden ||
+	if c.rows == 0 || target == c.rows || m.view.paneHidden ||
 		(!focusChanged && (c.manualRows != 0 || (target > c.rows && c.historyValue == ""))) {
 		c.motion.Cancel()
 		c.rows, c.target = target, target
@@ -128,13 +128,13 @@ func (m *appModel) syncComposerHeight() tea.Cmd {
 }
 
 func (m *appModel) syncComposerHeightForFocus(focusChanged bool) tea.Cmd {
-	if !m.ready || m.height <= 0 {
+	if !m.ready || m.layout.height <= 0 {
 		return nil
 	}
 	chrome, extra := m.composerChromeRows(), m.composerExtraRows()
 	m.prepareComposerBanner(chrome)
 	floor, ceiling := m.composerRowLimits(chrome, extra)
-	c := &m.composer
+	c := &m.layout.composer
 	historyInterrupted := c.historyValue != "" && c.historyValue != m.activeTab.editor.Value()
 	width := m.composerEditorWidth()
 	banner := m.activeTab.editor.BannerHeight()
@@ -146,14 +146,14 @@ func (m *appModel) syncComposerHeightForFocus(focusChanged bool) tea.Cmd {
 }
 
 func (m *appModel) resizeComposer(chrome, extra, target, ceiling int, focusChanged bool) tea.Cmd {
-	m.composer.chromeRows, m.composer.extraRows = chrome, extra
-	m.composer.bannerRows, m.composer.columnWidth = m.activeTab.editor.BannerHeight(), m.composerEditorWidth()
+	m.layout.composer.chromeRows, m.layout.composer.extraRows = chrome, extra
+	m.layout.composer.bannerRows, m.layout.composer.columnWidth = m.activeTab.editor.BannerHeight(), m.composerEditorWidth()
 	cmd := m.settleComposerHeight(target, ceiling, focusChanged)
 	return tea.Batch(cmd, m.layoutComposer())
 }
 
 func (m *appModel) tickComposerHeight(tick animation.TickMsg) tea.Cmd {
-	c := &m.composer
+	c := &m.layout.composer
 	if !c.motion.Running() {
 		return nil
 	}
@@ -172,30 +172,30 @@ func (m *appModel) tickComposerHeight(tick animation.TickMsg) tea.Cmd {
 }
 
 func (m *appModel) layoutComposer() tea.Cmd {
-	c := &m.composer
+	c := &m.layout.composer
 	cmd := m.activeTab.editor.SetSize(m.composerEditorWidth(), c.rows+c.extraRows)
 	_, editorHeight := m.activeTab.editor.GetSize()
 	c.bannerRows = m.activeTab.editor.BannerHeight()
-	m.contentHeight = max(0, m.height-c.chromeRows-editorHeight-c.bannerRows)
-	chatCmd := m.activeTab.chatPage.SetSize(m.width, m.contentHeight)
+	m.layout.contentHeight = max(0, m.layout.height-c.chromeRows-editorHeight-c.bannerRows)
+	chatCmd := m.activeTab.chatPage.SetSize(m.layout.width, m.layout.contentHeight)
 	d := m.composerDock()
 	m.tabBar.SetWidth(d.tabWidth())
 	m.ensureContextBar()
-	if m.contextBar != nil {
-		m.contextBar.SetWidth(d.stripWidth())
+	if m.layout.contextBar != nil {
+		m.layout.contextBar.SetWidth(d.stripWidth())
 	}
-	m.completions.SetAnchor(d.tabOrigin(), d.width, max(0, m.height-d.bannerTop))
+	m.completions.SetAnchor(d.tabOrigin(), d.width, max(0, m.layout.height-d.bannerTop))
 	if !m.leanMode {
-		m.tour.SetSize(m.width, m.height, m.contentHeight)
+		m.tour.SetSize(m.layout.width, m.layout.height, m.layout.contentHeight)
 	}
 	return tea.Batch(cmd, chatCmd)
 }
 
 func (m *appModel) composerEditorWidth() int {
-	return m.width - styles.EditorStyle.GetHorizontalFrameSize()
+	return m.layout.width - styles.EditorStyle.GetHorizontalFrameSize()
 }
 
 func (m *appModel) resetComposerHeight() {
-	m.composer.motion.Cancel()
-	m.composer = composerHeight{}
+	m.layout.composer.motion.Cancel()
+	m.layout.composer = composerHeight{}
 }

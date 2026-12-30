@@ -40,24 +40,26 @@
   <nav class="sidebar" id="sidebar" role="navigation" aria-label="Documentation navigation">
     {{ range hugo.Data.nav }}
       {{/* Determine whether this section contains the current page */}}
+      {{ $sectionItems := partial "nav-items.html" . }}
       {{ $sectionActive := false }}
-      {{ range .items }}
+      {{ range $sectionItems }}
         {{ if eq $currentURL (relURL (strings.TrimPrefix "/" .url)) }}{{ $sectionActive = true }}{{ end }}
-      {{ end }}
-      {{ range .groups }}
-        {{ range .items }}
-          {{ if eq $currentURL (relURL (strings.TrimPrefix "/" .url)) }}{{ $sectionActive = true }}{{ end }}
-        {{ end }}
       {{ end }}
     <details class="sidebar-section"{{ if $sectionActive }} open{{ end }}>
       <summary class="sidebar-heading">{{ .section }}</summary>
-      {{ range .items }}
+      {{ if .auto_section }}
+        {{ range $sectionItems }}
         <a class="sidebar-link{{ if eq $currentURL (relURL (strings.TrimPrefix "/" .url)) }} active{{ end }}" href="{{ relURL (strings.TrimPrefix "/" .url) }}">{{ .title }}</a>
-      {{ end }}
-      {{ range .groups }}
-        <div class="sidebar-subheading">{{ .label }}</div>
+        {{ end }}
+      {{ else }}
         {{ range .items }}
+        <a class="sidebar-link{{ if eq $currentURL (relURL (strings.TrimPrefix "/" .url)) }} active{{ end }}" href="{{ relURL (strings.TrimPrefix "/" .url) }}">{{ .title }}</a>
+        {{ end }}
+        {{ range .groups }}
+        <div class="sidebar-subheading">{{ .label }}</div>
+          {{ range .items }}
         <a class="sidebar-link sidebar-link--sub{{ if eq $currentURL (relURL (strings.TrimPrefix "/" .url)) }} active{{ end }}" href="{{ relURL (strings.TrimPrefix "/" .url) }}">{{ .title }}</a>
+          {{ end }}
         {{ end }}
       {{ end }}
     </details>

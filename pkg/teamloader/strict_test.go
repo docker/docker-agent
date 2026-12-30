@@ -46,7 +46,8 @@ func strictTestOpts(extra ...Opt) []Opt {
 
 func strictRunConfig() *config.RuntimeConfig {
 	return &config.RuntimeConfig{
-		EnvProviderForTests: environment.NewEnvListProvider([]string{"ANTHROPIC_API_KEY=dummy", "OPENAI_API_KEY=dummy"}),
+		EnvProviderForTests:    environment.NewEnvListProvider([]string{"ANTHROPIC_API_KEY=dummy", "OPENAI_API_KEY=dummy"}),
+		ModelsDevStoreOverride: testModelsDevStore(),
 	}
 }
 
@@ -127,7 +128,8 @@ agents:
 	// Only OPENAI_API_KEY is set, so `auto` lands on openai, which the
 	// anthropic-only registry cannot serve.
 	runConfig := &config.RuntimeConfig{
-		EnvProviderForTests: environment.NewEnvListProvider([]string{"OPENAI_API_KEY=dummy"}),
+		EnvProviderForTests:    environment.NewEnvListProvider([]string{"OPENAI_API_KEY=dummy"}),
+		ModelsDevStoreOverride: testModelsDevStore(),
 	}
 	_, err := Load(t.Context(), config.NewBytesSource("agent.yaml", []byte(yaml)), runConfig, strictTestOpts(WithStrict())...)
 	require.Error(t, err)
@@ -170,7 +172,8 @@ agents:
 		return config.NewBytesSource("helper.yaml", []byte(helperYAML)), nil
 	}
 	runConfig := &config.RuntimeConfig{
-		EnvProviderForTests: environment.NewEnvListProvider([]string{"ANTHROPIC_API_KEY=dummy", "REGION=eu"}),
+		EnvProviderForTests:    environment.NewEnvListProvider([]string{"ANTHROPIC_API_KEY=dummy", "REGION=eu"}),
+		ModelsDevStoreOverride: testModelsDevStore(),
 	}
 
 	t.Run("without toon the external agent is rejected like the parent would be", func(t *testing.T) {
@@ -211,7 +214,10 @@ agents:
 `
 	// No OPENAI_API_KEY: without strict this fails on credentials; strict
 	// must report the unsupported provider first.
-	runConfig := &config.RuntimeConfig{EnvProviderForTests: environment.NewEnvListProvider(nil)}
+	runConfig := &config.RuntimeConfig{
+		EnvProviderForTests:    environment.NewEnvListProvider(nil),
+		ModelsDevStoreOverride: testModelsDevStore(),
+	}
 	_, err := Load(t.Context(), config.NewBytesSource("agent.yaml", []byte(yaml)), runConfig, strictTestOpts(WithStrict())...)
 	var unsupported *config.UnsupportedError
 	require.ErrorAs(t, err, &unsupported)
@@ -234,14 +240,20 @@ agents:
 `
 	t.Run("selector landing on a registered provider passes", func(t *testing.T) {
 		t.Parallel()
-		runConfig := &config.RuntimeConfig{EnvProviderForTests: environment.NewEnvListProvider([]string{"ANTHROPIC_API_KEY=dummy"})}
+		runConfig := &config.RuntimeConfig{
+			EnvProviderForTests:    environment.NewEnvListProvider([]string{"ANTHROPIC_API_KEY=dummy"}),
+			ModelsDevStoreOverride: testModelsDevStore(),
+		}
 		_, err := Load(t.Context(), config.NewBytesSource("agent.yaml", []byte(yaml)), runConfig, strictTestOpts(WithStrict())...)
 		require.NoError(t, err)
 	})
 
 	t.Run("selector landing on an unregistered provider is rejected", func(t *testing.T) {
 		t.Parallel()
-		runConfig := &config.RuntimeConfig{EnvProviderForTests: environment.NewEnvListProvider([]string{"OPENAI_API_KEY=dummy", "ANTHROPIC_API_KEY=dummy"})}
+		runConfig := &config.RuntimeConfig{
+			EnvProviderForTests:    environment.NewEnvListProvider([]string{"OPENAI_API_KEY=dummy", "ANTHROPIC_API_KEY=dummy"}),
+			ModelsDevStoreOverride: testModelsDevStore(),
+		}
 		_, err := Load(t.Context(), config.NewBytesSource("agent.yaml", []byte(yaml)), runConfig, strictTestOpts(WithStrict())...)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), `provider "openai" at models.pick (first_available → openai/gpt-4o)`)

@@ -1,5 +1,7 @@
 {
   "name": "ollama",
+  "display_name": "Ollama",
+  "docs_slug": "local",
   "api_type": "openai",
   "base_url": "http://localhost:11434/v1",
   "models_dev_absent": true

@@ -92,11 +92,11 @@ func TestComposerSingleTabRowAndPointer(t *testing.T) {
 	require.False(t, root.tabBar.IsDragging(), "one tab cannot be reordered")
 
 	root.Update(tea.WindowSizeMsg{Width: 98, Height: 4})
-	require.Zero(t, root.composer.tabRows)
+	require.Zero(t, root.layout.composer.tabRows)
 	require.Equal(t, regionEditor, root.hitTestRegion(root.composerDock().editorTop))
 	root.leanMode = true
 	root.Update(tea.WindowSizeMsg{Width: 98, Height: 28})
-	require.Zero(t, root.composer.tabRows)
+	require.Zero(t, root.layout.composer.tabRows)
 	require.NotContains(t, ansi.Strip(root.composerView()), "▎ profile")
 }
 
@@ -127,25 +127,25 @@ func TestComposerHideSingleTabSetting(t *testing.T) {
 		_, cmd := m.Update(tea.MouseClickMsg{X: ansi.StringWidth(before), Y: y, Button: tea.MouseLeft})
 		return cmd
 	}
-	openRows := m.contentHeight
+	openRows := m.layout.contentHeight
 	require.Contains(t, row(m.composerDock().tabsTop), "First")
 	require.NotContains(t, row(height-1), "+ new tab")
 	toggle(true)
-	require.Equal(t, openRows+1, m.contentHeight)
+	require.Equal(t, openRows+1, m.layout.contentHeight)
 	m.Shutdown()
 	m = start()
-	require.Equal(t, openRows+1, m.contentHeight)
+	require.Equal(t, openRows+1, m.layout.contentHeight)
 	require.Contains(t, row(height-1), "+ new tab  docker agent")
 	click(height-1, "+ new tab")
 	require.Len(t, spy.dirs, 1)
 	require.Equal(t, 2, m.supervisor.Count())
-	require.Equal(t, openRows, m.contentHeight)
+	require.Equal(t, openRows, m.layout.contentHeight)
 	require.NotContains(t, row(height-1), "+ new tab")
 	require.Contains(t, row(m.composerDock().tabsTop), "+")
 	closeMsg, ok := firstOfType[messages.CloseTabMsg](collectMsgs(click(m.composerDock().tabsTop, "×")))
 	require.True(t, ok)
 	m.Update(closeMsg)
-	require.Equal(t, openRows+1, m.contentHeight)
+	require.Equal(t, openRows+1, m.layout.contentHeight)
 	require.Contains(t, row(height-1), "+ new tab")
 	require.Contains(t, row(m.composerDock().stripTop), "Context")
 	// Toggle HideSingleTab while 2 sessions are open: tab bar stays visible,
@@ -153,13 +153,13 @@ func TestComposerHideSingleTabSetting(t *testing.T) {
 	click(height-1, "+ new tab")
 	require.Equal(t, 2, m.supervisor.Count())
 	toggle(false) // HideSingleTab: true -> false while 2 tabs open
-	require.Equal(t, openRows, m.contentHeight)
+	require.Equal(t, openRows, m.layout.contentHeight)
 	require.Contains(t, row(m.composerDock().tabsTop), "+")
 	closeMsg, ok = firstOfType[messages.CloseTabMsg](collectMsgs(click(m.composerDock().tabsTop, "×")))
 	require.True(t, ok)
 	m.Update(closeMsg)
 	require.Equal(t, 1, m.supervisor.Count())
-	require.Equal(t, openRows, m.contentHeight)
+	require.Equal(t, openRows, m.layout.contentHeight)
 	require.Contains(t, row(m.composerDock().tabsTop), "+")
 	require.NotContains(t, row(height-1), "+ new tab")
 }
@@ -257,11 +257,11 @@ func TestBannerToggleFromContentPanelAnimatesInsteadOfSnapping(t *testing.T) {
 	root.syncComposerHeight()
 	root.setPanelFocus(PanelContent)
 	root.syncComposerHeightForFocus(true)
-	root.composer.motion.Cancel()
-	root.composer.rows = 1
+	root.layout.composer.motion.Cancel()
+	root.layout.composer.rows = 1
 
 	d := root.composerDock()
 	root.Update(tea.MouseClickMsg{X: d.width - 2, Y: d.bannerTop + 2, Button: tea.MouseLeft})
 	require.Equal(t, PanelAttachments, root.focusedPanel)
-	require.True(t, root.composer.motion.Running(), "toggling banner from content panel should animate composer height")
+	require.True(t, root.layout.composer.motion.Running(), "toggling banner from content panel should animate composer height")
 }

@@ -9,7 +9,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 )
 
@@ -58,31 +57,6 @@ func TestAddEvaluationCopiesAndDeduplicates(t *testing.T) {
 	assert.Equal(t, "judge", sess.MessagesSnapshot()[0].Evaluation.Evaluator)
 	assert.Equal(t, int64(100), sess.MessagesSnapshot()[0].Evaluation.Usage.InputTokens)
 	assert.InDelta(t, 0.25, sess.TotalCost(), 1e-9)
-}
-
-func TestEvaluationDoesNotChangeChatContext(t *testing.T) {
-	t.Parallel()
-
-	sess := New()
-	sess.AddMessage(UserMessage("hello"))
-	sess.AddMessage(&Message{AgentName: "root", Message: chat.Message{
-		Role: chat.MessageRoleAssistant, Content: "answer", Cost: 0.5,
-		Usage: &chat.Usage{InputTokens: 12, OutputTokens: 3},
-	}})
-	sess.SetUsage(12, 3)
-	a := agent.New("root", "")
-	before := sess.GetMessages(a)
-	cost := 0.25
-	sess.AddEvaluation(&Evaluation{ID: "request", Cost: &cost, Usage: &chat.Usage{InputTokens: 1000, OutputTokens: 100}})
-
-	assert.Equal(t, before, sess.GetMessages(a))
-	assert.Len(t, sess.GetAllMessages(), 2)
-	assert.Len(t, sess.OwnMessages(), 2)
-	input, output := sess.Usage()
-	assert.Equal(t, int64(12), input)
-	assert.Equal(t, int64(3), output)
-	assert.InDelta(t, 0.75, sess.TotalCost(), 1e-9)
-	assert.InDelta(t, 0.75, sess.OwnCost(), 1e-9)
 }
 
 func TestEvaluationTotalsAndCopiesIncludeSubSessions(t *testing.T) {

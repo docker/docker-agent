@@ -1,5 +1,6 @@
 {
   "name": "popnow",
+  "display_name": "PopNow",
   "merge_consecutive_messages": true,
   "api_type": "openai",
   "base_url": "https://api.popnow.ai/v1",

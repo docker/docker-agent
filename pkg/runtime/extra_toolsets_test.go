@@ -48,11 +48,11 @@ func TestExtraSchedulerLifecycle(t *testing.T) {
 		defer cancel()
 		var listed []tools.Tool
 		for range 3 {
-			listed = r.skillSubSessionTools(ctx, first, root, nil)
+			listed = r.toolsets.skillSubSessionTools(ctx, first, root, nil)
 			require.Len(t, listed, 3)
-			require.Len(t, r.skillSubSessionTools(ctx, second, root, nil), 3)
+			require.Len(t, r.toolsets.skillSubSessionTools(ctx, second, root, nil), 3)
 		}
-		assert.Len(t, r.extraToolsetRuns.entries, 1, "decorated references share one run")
+		assert.Len(t, r.toolsets.extraToolsetRuns.entries, 1, "decorated references share one run")
 		host := &extraRecallRuntime{messages: make(chan string, 2)}
 		result, err := listed[0].Handler(ctx, tools.ToolCall{Function: tools.FunctionCall{
 			Name: scheduler.ToolNameCreateSchedule, Arguments: `{"prompt":"check","when":"every:1m"}`,
@@ -66,7 +66,7 @@ func TestExtraSchedulerLifecycle(t *testing.T) {
 		require.NoError(t, r.Close())
 		synctest.Sleep(time.Minute)
 		assert.Empty(t, host.messages)
-		assert.Empty(t, r.skillSubSessionTools(t.Context(), first, root, nil), "closed runtime cannot restart raw workers")
+		assert.Empty(t, r.toolsets.skillSubSessionTools(t.Context(), first, root, nil), "closed runtime cannot restart raw workers")
 	})
 }
 

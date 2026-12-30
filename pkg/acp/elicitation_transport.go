@@ -22,14 +22,16 @@ const maxElicitationBytes = elicitationform.MaxBytes
 // NewConnection binds the SDK with elicitation response guards and session command ordering.
 func (a *Agent) NewConnection(input io.Writer, output io.Reader) *acp.AgentSideConnection {
 	pending := &elicitationRequests{ids: make(map[string]string)}
-	reader := &elicitationReader{scanner: bufio.NewScanner(output), pending: pending}
+	abortReader := newAbortableReader(output)
+	reader := &elicitationReader{scanner: bufio.NewScanner(abortReader), pending: pending}
 	reader.scanner.Buffer(make([]byte, 4096), 10<<20)
+	bounded := newBoundedWriter(input, abortReader.abort)
 	writer := &sessionCommandOrderWriter{
-		output:  &elicitationWriter{output: input, pending: pending},
+		output:  &elicitationWriter{output: bounded, pending: pending},
 		pending: make(map[acp.SessionId][]byte),
 	}
 	conn := acp.NewAgentSideConnection(&sessionCommandOrderAgent{Agent: a, writer: writer}, writer, reader)
-	a.SetAgentConnection(conn)
+	a.setAgentConnection(conn, bounded)
 	a.elicitationConn = conn
 	return conn
 }

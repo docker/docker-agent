@@ -505,11 +505,7 @@ func TestSessionManager_DeleteDuringRecallPersistenceDoesNotResurrect(t *testing
 			close(persistProceed)
 			close(store.release)
 			recallFinished := assert.Eventually(t, func() bool {
-				if !rs.streaming.TryLock() {
-					return false
-				}
-				rs.streaming.Unlock()
-				return true
+				return rs.state.probeStreamIdle()
 			}, time.Second, time.Millisecond)
 			sm.mux.Unlock()
 			require.True(t, recallFinished)
@@ -763,7 +759,7 @@ func TestSessionManager_RunSessionDeletedWhileWaitingForModelSwitch(t *testing.T
 
 	rs, ok := sm.runtimeSessions.Load(sess.ID)
 	require.True(t, ok)
-	rs.modelSwitch.Lock()
+	rs.state.modelSwitch.Lock()
 
 	reachedModelSwitch := make(chan struct{})
 	sm.beforeRunModelSwitch = func() { close(reachedModelSwitch) }
@@ -776,8 +772,8 @@ func TestSessionManager_RunSessionDeletedWhileWaitingForModelSwitch(t *testing.T
 
 	deleteDone := make(chan error, 1)
 	go func() { deleteDone <- sm.DeleteSession(ctx, sess.ID) }()
-	require.Eventually(t, rs.deleting.Load, 2*time.Second, 10*time.Millisecond)
-	rs.modelSwitch.Unlock()
+	require.Eventually(t, rs.state.isDeleting, 2*time.Second, 10*time.Millisecond)
+	rs.state.modelSwitch.Unlock()
 
 	require.ErrorIs(t, <-runDone, ErrSessionNotRunning)
 	require.NoError(t, <-deleteDone)
@@ -815,7 +811,7 @@ func TestSessionManager_SetSessionAgentModelDeletedDuringProviderCall(t *testing
 	go func() { deleteDone <- sm.DeleteSession(ctx, sess.ID) }()
 	require.Eventually(t, func() bool {
 		rs, ok := sm.runtimeSessions.Load(sess.ID)
-		return ok && rs.deleting.Load()
+		return ok && rs.state.isDeleting()
 	}, 2*time.Second, 10*time.Millisecond)
 	close(release)
 
@@ -840,7 +836,7 @@ func TestSessionManager_BatchDeleteWhileModelSwitchWaits(t *testing.T) {
 
 	rs, ok := sm.runtimeSessions.Load(sess.ID)
 	require.True(t, ok)
-	rs.modelSwitch.Lock()
+	rs.state.modelSwitch.Lock()
 
 	switchDone := make(chan error, 1)
 	go func() {
@@ -855,8 +851,8 @@ func TestSessionManager_BatchDeleteWhileModelSwitchWaits(t *testing.T) {
 		deleted, failed = sm.BatchDeleteSessions(ctx, []string{sess.ID})
 		close(batchDone)
 	}()
-	require.Eventually(t, rs.deleting.Load, 2*time.Second, 10*time.Millisecond)
-	rs.modelSwitch.Unlock()
+	require.Eventually(t, rs.state.isDeleting, 2*time.Second, 10*time.Millisecond)
+	rs.state.modelSwitch.Unlock()
 
 	require.ErrorIs(t, <-switchDone, ErrSessionNotRunning)
 	<-batchDone

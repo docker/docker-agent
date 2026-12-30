@@ -910,7 +910,7 @@ func TestHarnessAgentThinkingLevels(t *testing.T) {
 			loopDone := make(chan struct{})
 			go func() {
 				defer close(loopDone)
-				r.runStreamLoop(t.Context(), sess, entry, nil, events)
+				r.runStreamLoop(t.Context(), sess, entry, nil, events, nil)
 			}()
 
 			<-blockingStarted

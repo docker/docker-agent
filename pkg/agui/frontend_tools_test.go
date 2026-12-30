@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -355,7 +354,7 @@ func TestFrontendTools_ReusedCallID(t *testing.T) {
 func TestFrontendTools_PendingCallSurvivesRestart(t *testing.T) {
 	t.Parallel()
 
-	dbPath := filepath.Join(t.TempDir(), "session.db")
+	dbPath := sqliteDBPath(t)
 	prov := script(calls(call("c1", "pick_date", `{}`)), calls(call("c1", "pick_date", `{}`)), text("Booked"))
 
 	store, err := sqlitestore.New(t.Context(), dbPath)
@@ -812,7 +811,7 @@ func TestFrontendTools_AnswerKeepsTheRoutingActivation(t *testing.T) {
 			dagent.WithHooks(&latest.HooksConfig{AfterAgentComplete: latest.HookDefinitions{{Type: "builtin", Command: toBooker}}}))
 		return team.New(team.WithAgents(root, booker))
 	}
-	dbPath := filepath.Join(t.TempDir(), "session.db")
+	dbPath := sqliteDBPath(t)
 	store, err := sqlitestore.New(t.Context(), dbPath)
 	require.NoError(t, err)
 	before := startServer(t, newTeam(), store, RunOptions{})
@@ -1266,14 +1265,12 @@ func TestFrontendTools_LegacyThreadWithUnstoredResults(t *testing.T) {
 
 			reuse := calls(call(tc.reused, "pick_date", `{}`))
 			tm, prov := tc.team(reuse, text("again"), reuse, text("later"))
-			store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = store.Close() })
+			store := sqliteStore(t)
 			server := startServer(t, tm, store, RunOptions{})
 
 			client := newReferenceClient(t, server.url)
 			client.messages = []types.Message{{ID: "u1", Role: types.RoleUser, Content: "Look"}}
-			_, err = client.run(types.RunAgentInput{ThreadID: "thread-1", RunID: "run-1", Messages: client.messages})
+			_, err := client.run(types.RunAgentInput{ThreadID: "thread-1", RunID: "run-1", Messages: client.messages})
 			require.NoError(t, err)
 			require.True(t, slices.ContainsFunc(client.messages, func(m types.Message) bool {
 				return m.Role == types.RoleTool && m.ToolCallID == tc.reused
@@ -1321,7 +1318,7 @@ func TestFrontendTools_LegacyThreadWithUnstoredResults(t *testing.T) {
 func TestFrontendTools_NewThreadWithoutCallsRefusesUnknownResults(t *testing.T) {
 	t.Parallel()
 
-	dbPath := filepath.Join(t.TempDir(), "session.db")
+	dbPath := sqliteDBPath(t)
 	store, err := sqlitestore.New(t.Context(), dbPath)
 	require.NoError(t, err)
 	prov := script(text("hi"))

@@ -17,13 +17,13 @@ type composerDock struct {
 }
 
 func (m *appModel) composerDock() composerDock {
-	d := composerDock{width: m.width, bannerTop: m.contentHeight}
+	d := composerDock{width: m.layout.width, bannerTop: m.layout.contentHeight}
 	d.separatorTop = d.bannerTop + m.activeTab.editor.BannerHeight()
-	d.tabsTop = d.separatorTop + m.composer.separatorRows
-	d.editorTop = d.tabsTop + m.composer.tabRows + m.composer.indicatorRows
+	d.tabsTop = d.separatorTop + m.layout.composer.separatorRows
+	d.editorTop = d.tabsTop + m.layout.composer.tabRows + m.layout.composer.indicatorRows
 	_, height := m.activeTab.editor.GetSize()
 	d.stripTop = d.editorTop + height
-	d.footerTop = d.stripTop + m.composer.stripRows
+	d.footerTop = d.stripTop + m.layout.composer.stripRows
 	return d
 }
 
@@ -90,18 +90,18 @@ func (m *appModel) composerView() string {
 	if bar := m.attachmentBar(); bar != nil {
 		add(bar.View(), 0, d.width, d.separatorTop-d.bannerTop)
 	}
-	if m.composer.separatorRows > 0 {
-		add(m.renderResizeHandle(d.width), 0, d.width, m.composer.separatorRows)
+	if m.layout.composer.separatorRows > 0 {
+		add(m.renderResizeHandle(d.width), 0, d.width, m.layout.composer.separatorRows)
 	}
-	if m.composer.tabRows > 0 {
-		add(m.tabBar.View(), d.tabOrigin(), d.tabWidth(), m.composer.tabRows)
+	if m.layout.composer.tabRows > 0 {
+		add(m.tabBar.View(), d.tabOrigin(), d.tabWidth(), m.layout.composer.tabRows)
 	}
-	if m.composer.indicatorRows > 0 {
-		add(m.renderLeanWorkingIndicator(), 0, d.width, m.composer.indicatorRows)
+	if m.layout.composer.indicatorRows > 0 {
+		add(m.renderLeanWorkingIndicator(), 0, d.width, m.layout.composer.indicatorRows)
 	}
 	add(m.activeTab.editor.View(), 0, d.width, d.stripTop-d.editorTop)
-	if m.composer.stripRows > 0 {
-		add(m.contextBar.View(), d.stripOrigin(), d.stripWidth(), m.composer.stripRows)
+	if m.layout.composer.stripRows > 0 {
+		add(m.layout.contextBar.View(), d.stripOrigin(), d.stripWidth(), m.layout.composer.stripRows)
 	}
 	return strings.Join(rows, "\n")
 }

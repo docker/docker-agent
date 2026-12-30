@@ -18,11 +18,16 @@ import (
 // effectQueueBytes bounds the memory retained by pending and running
 // client action effects across all channels; effectEntryMinBytes charges
 // fixed per-entry overhead.
+// retiredBytesLimit bounds the memory retained for removed channel URIs;
+// once exceeded, retired is cleared and newly added reusable channels
+// conservatively fall back to snapshots on reconnect.
 const (
-	replayCapacity      = 4096
-	replayBytes         = 64 << 20
-	effectQueueBytes    = 64 << 20
-	effectEntryMinBytes = 512
+	replayCapacity       = 4096
+	replayBytes          = 64 << 20
+	effectQueueBytes     = 64 << 20
+	effectEntryMinBytes  = 512
+	retiredBytesLimit    = 1 << 20
+	retiredEntryMinBytes = 64
 )
 
 var (
@@ -73,14 +78,20 @@ type Hub struct {
 	channels   map[ahptypes.URI]Channel
 	nextGen    uint64
 	channelGen map[ahptypes.URI]uint64
-	// reborn is the seq when each channel whose URI named an earlier one
-	// was added: a client that saw no later seq may know only the earlier
-	// one, and gets snapshots. retired are the URIs of removed channels.
-	reborn   map[ahptypes.URI]int64
-	retired  map[ahptypes.URI]struct{}
-	log      []loggedAction
-	logBytes int
-	subs     map[ahptypes.URI]map[peer]struct{}
+	// reborn tracks currently live channels whose URI was previously removed
+	// (or added via Tx.Add after retired overflowed): because reconnect carries
+	// only a global lastSeen, a client may still hold an earlier generation
+	// even when lastSeen is higher, so reconnect falls back to snapshots.
+	// Entries are deleted on removal so no removed URIs are retained here.
+	reborn          map[ahptypes.URI]struct{}
+	unique          map[ahptypes.URI]struct{}
+	retired         map[ahptypes.URI]struct{}
+	retiredBytes    int
+	retiredLimit    int
+	retiredOverflow bool
+	log             []loggedAction
+	logBytes        int
+	subs            map[ahptypes.URI]map[peer]struct{}
 	// effects queues the effects of each channel's accepted actions.
 	effects     map[ahptypes.URI]*effectQueue
 	effectLimit int64
@@ -90,15 +101,17 @@ type Hub struct {
 func newHub() *Hub {
 	root := &ahptypes.RootState{Agents: []ahptypes.AgentInfo{}}
 	return &Hub{
-		root:        root,
-		channels:    map[ahptypes.URI]Channel{ahptypes.RootResourceURI: rootChannel{root}},
-		nextGen:     1,
-		channelGen:  map[ahptypes.URI]uint64{ahptypes.RootResourceURI: 1},
-		reborn:      make(map[ahptypes.URI]int64),
-		retired:     make(map[ahptypes.URI]struct{}),
-		subs:        make(map[ahptypes.URI]map[peer]struct{}),
-		effects:     make(map[ahptypes.URI]*effectQueue),
-		effectLimit: effectQueueBytes,
+		root:         root,
+		channels:     map[ahptypes.URI]Channel{ahptypes.RootResourceURI: rootChannel{root}},
+		nextGen:      1,
+		channelGen:   map[ahptypes.URI]uint64{ahptypes.RootResourceURI: 1},
+		reborn:       make(map[ahptypes.URI]struct{}),
+		unique:       make(map[ahptypes.URI]struct{}),
+		retired:      make(map[ahptypes.URI]struct{}),
+		retiredLimit: retiredBytesLimit,
+		subs:         make(map[ahptypes.URI]map[peer]struct{}),
+		effects:      make(map[ahptypes.URI]*effectQueue),
+		effectLimit:  effectQueueBytes,
 	}
 }
 
@@ -157,15 +170,30 @@ func (tx *Tx) Channel(uri ahptypes.URI) Channel { return tx.h.channels[uri] }
 func (tx *Tx) Channels() iter.Seq2[ahptypes.URI, Channel] { return maps.All(tx.h.channels) }
 
 func (tx *Tx) Add(uri ahptypes.URI, ch Channel) error {
+	return tx.add(uri, ch, false)
+}
+
+// AddUnique registers a channel whose URI is freshly generated and cannot
+// collide with an earlier removed channel.
+func (tx *Tx) AddUnique(uri ahptypes.URI, ch Channel) error {
+	return tx.add(uri, ch, true)
+}
+
+func (tx *Tx) add(uri ahptypes.URI, ch Channel, unique bool) error {
 	if tx.h.channels[uri] != nil {
 		return ErrChannelExists
 	}
 	tx.h.channels[uri] = ch
 	tx.h.nextGen++
 	tx.h.channelGen[uri] = tx.h.nextGen
-	if _, ok := tx.h.retired[uri]; ok {
+	if unique {
+		tx.h.unique[uri] = struct{}{}
+	} else if tx.h.retiredOverflow {
+		tx.h.reborn[uri] = struct{}{}
+	} else if _, ok := tx.h.retired[uri]; ok {
 		delete(tx.h.retired, uri)
-		tx.h.reborn[uri] = tx.h.seq
+		tx.h.retiredBytes -= retiredEntryCost(uri)
+		tx.h.reborn[uri] = struct{}{}
 	}
 	return nil
 }
@@ -175,12 +203,39 @@ func (tx *Tx) Remove(uri ahptypes.URI) {
 	if uri == ahptypes.RootResourceURI {
 		return
 	}
-	delete(tx.h.channels, uri)
-	delete(tx.h.channelGen, uri)
-	delete(tx.h.reborn, uri)
-	tx.h.retired[uri] = struct{}{}
-	delete(tx.h.subs, uri)
-	tx.h.discardEffectsLocked(uri)
+	tx.h.removeChannelLocked(uri)
+}
+
+func (h *Hub) removeChannelLocked(uri ahptypes.URI) {
+	if _, ok := h.channels[uri]; !ok {
+		return
+	}
+	_, isUnique := h.unique[uri]
+	delete(h.channels, uri)
+	delete(h.channelGen, uri)
+	delete(h.reborn, uri)
+	delete(h.unique, uri)
+	delete(h.subs, uri)
+	h.discardEffectsLocked(uri)
+	if isUnique || h.retiredOverflow {
+		return
+	}
+	if _, ok := h.retired[uri]; ok {
+		return
+	}
+	cost := retiredEntryCost(uri)
+	if h.retiredBytes+cost > h.retiredLimit {
+		h.retired = nil
+		h.retiredBytes = 0
+		h.retiredOverflow = true
+		return
+	}
+	h.retired[uri] = struct{}{}
+	h.retiredBytes += cost
+}
+
+func retiredEntryCost(uri ahptypes.URI) int {
+	return len(uri) + retiredEntryMinBytes
 }
 
 // Dispatch applies a server-originated action. Actions the reducer ignores
@@ -463,8 +518,8 @@ func (h *Hub) resume(p peer, lastSeen int64, uris []ahptypes.URI, respond func(r
 		oldest = h.log[0].seq
 	}
 	recreated := slices.ContainsFunc(live, func(uri ahptypes.URI) bool {
-		seq, ok := h.reborn[uri]
-		return ok && seq >= lastSeen
+		_, ok := h.reborn[uri]
+		return ok
 	})
 	if lastSeen > h.seq || lastSeen+1 < oldest || recreated {
 		respond(nil, h.snapshotsLocked(live), missing)
@@ -507,14 +562,15 @@ func (h *Hub) leaveLocked(p peer, uri ahptypes.URI) []func() {
 		return nil
 	}
 	delete(h.subs[uri], p)
-	r, ok := h.channels[uri].(Releaser)
-	if !ok || len(h.subs[uri]) > 0 {
+	if len(h.subs[uri]) > 0 {
 		return nil
 	}
-	delete(h.channels, uri)
-	delete(h.channelGen, uri)
 	delete(h.subs, uri)
-	h.discardEffectsLocked(uri)
+	r, ok := h.channels[uri].(Releaser)
+	if !ok {
+		return nil
+	}
+	h.removeChannelLocked(uri)
 	return []func(){r.Release}
 }
 
@@ -526,9 +582,7 @@ func (h *Hub) ReleaseUnwatched(uri ahptypes.URI) {
 		h.mu.Unlock()
 		return
 	}
-	delete(h.channels, uri)
-	delete(h.channelGen, uri)
-	h.discardEffectsLocked(uri)
+	h.removeChannelLocked(uri)
 	h.mu.Unlock()
 	r.Release()
 }
@@ -539,9 +593,7 @@ func (h *Hub) releaseAll() {
 	for uri, ch := range h.channels {
 		if r, ok := ch.(Releaser); ok {
 			release = append(release, r.Release)
-			delete(h.channels, uri)
-			delete(h.channelGen, uri)
-			h.discardEffectsLocked(uri)
+			h.removeChannelLocked(uri)
 		}
 	}
 	h.mu.Unlock()

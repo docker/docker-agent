@@ -308,6 +308,7 @@ func (a *Agent) compactSession(ctx context.Context, s *Session, instruction stri
 	defer cancel()
 	var mu sync.Mutex
 	var resultErr error
+	var pendingCompactions []string
 	outcome := runtime.CompactionOutcomeSkipped
 	s.rt.Summarize(compactCtx, s.sess, instruction, runtime.EventSinkFunc(func(event runtime.Event) {
 		mu.Lock()
@@ -316,7 +317,13 @@ func (a *Agent) compactSession(ctx context.Context, s *Session, instruction stri
 		if e, ok := event.(*runtime.TokenUsageEvent); ok {
 			usage = s.recordUsage(e)
 		}
-		if resultErr != nil || compactCtx.Err() != nil {
+		if resultErr != nil {
+			return
+		}
+		if compactCtx.Err() != nil {
+			if e, ok := event.(*runtime.SessionSummaryEvent); ok && e.SessionID == s.sess.ID && e.CompactionID != "" {
+				pendingCompactions = append(pendingCompactions, e.CompactionID)
+			}
 			return
 		}
 		// Untagged events are root-scoped by convention (see app.isRootSessionEvent).
@@ -330,10 +337,20 @@ func (a *Agent) compactSession(ctx context.Context, s *Session, instruction stri
 			if e.Status == "completed" {
 				outcome = e.Outcome
 			}
+		case *runtime.SessionSummaryEvent:
+			if e.SessionID == s.sess.ID && e.CompactionID != "" {
+				if err := a.emitCompactionCompleted(compactCtx, s.id, e.CompactionID); err != nil {
+					if ctx.Err() != nil {
+						pendingCompactions = append(pendingCompactions, e.CompactionID)
+					} else {
+						resultErr = err
+					}
+				}
+			}
 		case *runtime.TokenUsageEvent:
 			resultErr = a.emitUsage(compactCtx, s.id, usage)
 		case *runtime.WarningEvent:
-			resultErr = a.sendUpdate(compactCtx, s.id, acp.UpdateAgentMessageText("Warning: "+e.Message))
+			resultErr = a.sendWarning(compactCtx, s.id, e.Message, "Warning: "+e.Message)
 		}
 		if resultErr != nil {
 			cancel()
@@ -343,6 +360,16 @@ func (a *Agent) compactSession(ctx context.Context, s *Session, instruction stri
 	defer mu.Unlock()
 	if resultErr != nil {
 		return resultErr
+	}
+	if len(pendingCompactions) > 0 {
+		cleanupCtx, stopCleanup := context.WithTimeout(context.WithoutCancel(ctx), a.compactionTeardownBudget())
+		defer stopCleanup()
+		for _, id := range pendingCompactions {
+			if err := a.emitCompactionCompleted(cleanupCtx, s.id, id); err != nil {
+				slog.DebugContext(cleanupCtx, "Failed to emit committed compaction marker during teardown", "session_id", s.id, "error", err)
+				break
+			}
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err

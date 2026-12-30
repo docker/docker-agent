@@ -442,7 +442,7 @@ func TestGenAISpans_CrashedRunIsAnError(t *testing.T) {
 	crashed := make(chan any, 1)
 	go func() {
 		defer func() { crashed <- recover() }()
-		rt.runStreamLoop(t.Context(), sess, entry, nil, events)
+		rt.runStreamLoop(t.Context(), sess, entry, nil, events, nil)
 	}()
 	runToEnd(events)
 	assert.Equal(t, "provider crashed", <-crashed, "the panic goes on")

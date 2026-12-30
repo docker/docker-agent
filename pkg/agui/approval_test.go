@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -603,14 +602,14 @@ func TestApproval_ResumeRacesEviction(t *testing.T) {
 func TestApproval_ShutdownAndRestart(t *testing.T) {
 	t.Parallel()
 
-	dbPath := filepath.Join(t.TempDir(), "session.db")
+	dbPath := sqliteDBPath(t)
 	var executions atomic.Int32
 	prov := script(toolCall("lookup", "{}"), text("after restart"))
 	tm := singleAgentTeam(prov, dagent.WithTools(echoTool(&executions)))
 
 	store, err := sqlitestore.New(t.Context(), dbPath)
 	require.NoError(t, err)
-	srv := newServer(tm, "root", store, autonomous, testWorkspaceRoot)
+	srv := newTestServer(tm, store, autonomous, testWorkspaceRoot)
 	srv.safety.Policy = session.SafetyPolicyStrict
 	srv.approvals = newApprovals(true)
 	ln := listen(t)

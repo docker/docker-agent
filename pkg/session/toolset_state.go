@@ -387,7 +387,7 @@ func (s *Session) PreserveStoreMetadataFrom(other *Session) {
 	otherPerms := other.Permissions.Clone()
 	otherOverrides := cloneStringMap(other.AgentModelOverrides)
 	otherCustomModels := slices.Clone(other.CustomModelsUsed)
-	otherInstruction := cloneInstructionContext(other.InstructionContext)
+	otherInstruction := other.InstructionContext.Clone()
 	otherMaxIterations := other.MaxIterations
 	otherWorkingDir := other.WorkingDir
 	otherSendUserMessage := other.SendUserMessage

@@ -161,11 +161,8 @@ func NewSemanticEmbeddingsFromConfig(ctx context.Context, cfg latest.RAGStrategy
 			return
 		}
 
-		totalTokens := usage.InputTokens +
-			usage.OutputTokens +
-			usage.ReasoningTokens +
-			usage.CachedInputTokens +
-			usage.CacheWriteTokens
+		// ReasoningTokens is already included in OutputTokens; do not add it again.
+		totalTokens := usage.PromptTokens() + usage.OutputTokens
 		if totalTokens == 0 {
 			return
 		}
@@ -518,7 +515,7 @@ func calculateSemanticUsageCost(ctx context.Context, modelsStore modelStore, id 
 
 	rates := model.Cost.RatesFor(usage.PromptTokens())
 	inputCost := float64(usage.InputTokens) * rates.Input
-	outputCost := float64(usage.OutputTokens+usage.ReasoningTokens) * rates.Output
+	outputCost := float64(usage.OutputTokens) * rates.Output
 	cacheReadCost := float64(usage.CachedInputTokens) * rates.CacheRead
 	cacheWriteCost := float64(usage.CacheWriteTokens) * rates.CacheWrite
 

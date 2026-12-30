@@ -94,7 +94,7 @@ func TestServe_ShutdownWaitsForBackgroundAgentCleanup(t *testing.T) {
 			return tools.ResultSuccess("released"), nil
 		},
 	}
-	srv := newServer(backgroundTeam(entered, hold), "root", session.NewInMemorySessionStore(), autonomous, testWorkspaceRoot)
+	srv := newTestServer(backgroundTeam(entered, hold), session.NewInMemorySessionStore(), autonomous, testWorkspaceRoot)
 	ln := listen(t)
 	handler, err := srv.handler(RunOptions{}, ln.Addr())
 	require.NoError(t, err)

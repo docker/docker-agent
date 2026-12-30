@@ -53,7 +53,11 @@ type SnapshotController interface {
 // app.WithSnapshotController) so /undo et al. drive the same instance
 // that captures the checkpoints.
 func RegisterSnapshot(r *hooks.Registry, enabled bool) (SnapshotController, error) {
-	b := newSnapshotBuiltin()
+	return registerSnapshotWithDataDir(r, enabled, "")
+}
+
+func registerSnapshotWithDataDir(r *hooks.Registry, enabled bool, dataDir string) (SnapshotController, error) {
+	b := newSnapshotBuiltinWithDataDir(dataDir)
 	if err := r.RegisterBuiltin(Snapshot, b.hook); err != nil {
 		return nil, err
 	}
@@ -134,12 +138,9 @@ type snapshotCheckpoint struct {
 	files []string
 }
 
-// newSnapshotBuiltin returns a fresh snapshot tracker. Held by
-// [snapshotController] for /undo, /snapshots and /reset; the same
-// instance backs the snapshot hook registered under [Snapshot].
-func newSnapshotBuiltin() *snapshotBuiltin {
+func newSnapshotBuiltinWithDataDir(dataDir string) *snapshotBuiltin {
 	return &snapshotBuiltin{
-		manager: snapshot.NewManager(""),
+		manager: snapshot.NewManager(dataDir),
 		session: map[string]*snapshotSession{},
 	}
 }

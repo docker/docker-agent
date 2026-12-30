@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"time"
 
 	"charm.land/bubbles/v2/help"
@@ -13,11 +12,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/docker/docker-agent/pkg/app"
-	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/markdowntransform"
-	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/tui/animation"
-	tuibanner "github.com/docker/docker-agent/pkg/tui/banner"
 	"github.com/docker/docker-agent/pkg/tui/commands"
 	"github.com/docker/docker-agent/pkg/tui/components/messages"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
@@ -30,7 +26,6 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/dialog"
 	msgtypes "github.com/docker/docker-agent/pkg/tui/messages"
 	"github.com/docker/docker-agent/pkg/tui/service"
-	"github.com/docker/docker-agent/pkg/tui/streamcontent"
 )
 
 // Page represents the main chat content area (messages + sidebar).
@@ -96,9 +91,6 @@ type Page interface {
 
 // chatPage implements Page
 type chatPage struct {
-	onRunStart    func()
-	onRunCancel   func()
-	onRunFinish   func(string)
 	toolRenderers *tool.Registry
 	ar            *animation.Runtime
 
@@ -111,24 +103,12 @@ type chatPage struct {
 	sessionState *service.SessionState
 
 	// State
-	working bool
-	// workStartedAt is when the current turn began; it feeds the Work header duration.
-	workStartedAt time.Time
-	sendMode      msgtypes.SendMode
+	run      runLifecycle
+	stream   streamState
+	sendMode msgtypes.SendMode
 
-	msgCancel       context.CancelFunc
-	cancel          context.CancelFunc
-	streamCancelled bool
-	// streamDepth is the nesting depth of active streams (StreamStarted++,
-	// StreamStopped--). >0 during a root compaction marks it as automatic
-	// (nested mid-run); standalone /compact emits no StreamStarted.
-	streamDepth      int
-	agentStack       []string // agent per active stream level; len(agentStack)==streamDepth
-	streamStartTime  time.Time
-	contentSessionID string
-	contentIdentity  streamcontent.Tracker
-	sessionStreams   streamcontent.Streams // active streams per session, for reply completion
-	mediaKeys        map[string]uint64
+	cancel context.CancelFunc
+	media  mediaTracker
 
 	// routingID is the tab identity this page's routed UI timers are
 	// addressed to; empty for standalone pages (timers then fire unrouted,
@@ -141,34 +121,17 @@ type chatPage struct {
 	// Track whether we've received content from an assistant response
 	// Used by --exit-after-response to ensure we don't exit before receiving content
 	hasReceivedAssistantContent bool
-	showStartupBanner           bool
-	// hideBanner mirrors the user's show_banner setting; the zero value
-	// keeps the banner so page literals stay banner-enabled.
-	hideBanner        bool
-	bannerTransition  animation.Transition
-	bannerInteractive bool
-	bannerFlock       tuibanner.Flock
-	bannerMotion      animation.Subscription
-	bannerSnowEnabled bool
-	bannerSnow        tuibanner.Snow
-	bannerSnowMotion  animation.Subscription
+	banner                      startupBanner
 
 	// Message queue for enqueuing messages while agent is working
-	queue         messageQueue
-	shellCommands map[string]bool
+	queue messageQueue
 
-	// Editing state for branching sessions
-	editing          bool
-	branchAtPosition int
-	editAttachments  []msgtypes.Attachment // Preserved attachments from original message
+	inlineEdit inlineEditState
 
 	// Key map
 	keyMap KeyMap
 
-	// interruptMode controls how Esc interrupts a running stream.
-	interruptMode msgtypes.InterruptMode
-	// lastInterruptTime tracks when the last Esc was pressed for double-tap mode.
-	lastInterruptTime time.Time
+	interrupt interruptGuard
 
 	ctx func() context.Context
 
@@ -222,22 +185,19 @@ func New(ar *animation.Runtime, ctx context.Context, a *app.App, sessionState *s
 	pageCtx, cancel := context.WithCancel(ctx)
 	registry := tooldefaults.NewRegistry()
 	p := &chatPage{
-		toolRenderers:     registry,
-		ar:                ar,
-		cancel:            cancel,
-		ctx:               func() context.Context { return context.WithoutCancel(ctx) },
-		inputScope:        newInputScope(context.WithoutCancel(ctx), a),
-		sidebar:           sidebar.New(ar, pageCtx, sessionState),
-		messages:          messages.New(ar, sessionState, messages.WithToolRenderers(registry)),
-		app:               a,
-		keyMap:            defaultKeyMap(),
-		commandParser:     commands.NewParser(),
-		sessionState:      sessionState,
-		showStartupBanner: true,
-		bannerTransition:  ar.Transition(),
-		bannerMotion:      ar.Subscribe(),
-		bannerSnowMotion:  ar.Subscribe(),
-		sidebarResize:     newSidebarResize(ar),
+		toolRenderers: registry,
+		ar:            ar,
+		cancel:        cancel,
+		ctx:           func() context.Context { return context.WithoutCancel(ctx) },
+		inputScope:    newInputScope(context.WithoutCancel(ctx), a),
+		sidebar:       sidebar.New(ar, pageCtx, sessionState),
+		messages:      messages.New(ar, sessionState, messages.WithToolRenderers(registry)),
+		app:           a,
+		keyMap:        defaultKeyMap(),
+		commandParser: commands.NewParser(),
+		sessionState:  sessionState,
+		banner:        newStartupBanner(ar),
+		sidebarResize: newSidebarResize(ar),
 	}
 
 	for _, opt := range opts {
@@ -267,14 +227,7 @@ func WithMarkdownDisplay(display *markdowntransform.Display) PageOption {
 
 // WithRunLifecycle observes accepted foreground work on the UI loop.
 func WithRunLifecycle(start, cancel func(), finish func(string)) PageOption {
-	return func(p *chatPage) { p.onRunStart, p.onRunCancel, p.onRunFinish = start, cancel, finish }
-}
-
-func (p *chatPage) startedRun() {
-	p.workStartedAt = time.Now()
-	if p.onRunStart != nil {
-		p.onRunStart()
-	}
+	return func(p *chatPage) { p.run.setCallbacks(start, cancel, finish) }
 }
 
 // WithLeanMode creates a lean chat page with no sidebar.
@@ -295,19 +248,19 @@ func WithHideSidebar() PageOption {
 
 // WithBannerInteraction enables pointer-driven motion on the startup wordmark.
 func WithBannerInteraction(enabled bool) PageOption {
-	return func(p *chatPage) { p.bannerInteractive = enabled }
+	return func(p *chatPage) { p.banner.interactive = enabled }
 }
 
 // WithBannerSnow lets snow fall around the startup wordmark.
 func WithBannerSnow(enabled bool) PageOption {
-	return func(p *chatPage) { p.bannerSnowEnabled = enabled }
+	return func(p *chatPage) { p.banner.snowEnabled = enabled }
 }
 
 // WithShowBanner controls whether the ASCII-art startup banner is drawn on
 // an empty conversation.
 func WithShowBanner(show bool) PageOption {
 	return func(p *chatPage) {
-		p.hideBanner = !show
+		p.banner.hidden = !show
 	}
 }
 
@@ -336,13 +289,13 @@ func WithSendMode(mode msgtypes.SendMode) PageOption {
 
 func WithInterruptMode(mode msgtypes.InterruptMode) PageOption {
 	return func(p *chatPage) {
-		p.interruptMode = mode
+		p.interrupt.setMode(mode)
 	}
 }
 
 // Init initializes the chat page
 func (p *chatPage) Init() tea.Cmd {
-	p.contentSessionID = ""
+	p.stream.resetContentSession()
 	var cmds []tea.Cmd
 
 	cmds = append(cmds, p.messages.Init())
@@ -373,7 +326,7 @@ func Cleanup(page Page) {
 	if p, ok := page.(*chatPage); ok {
 		p.ClearScrollbarPointer()
 		ResetSidebarGrip(p)
-		p.cancelBanner()
+		p.banner.cancel()
 		if p.messages != nil {
 			p.messages.StopAnimations()
 		}
@@ -381,10 +334,7 @@ func Cleanup(page Page) {
 			p.inputScope.close()
 		}
 		// Cancel detached foreground work without advancing the UI message queue.
-		if p.msgCancel != nil {
-			p.msgCancel()
-			p.msgCancel = nil
-		}
+		p.run.cancelDetached()
 		p.cancel()
 	}
 }
@@ -400,9 +350,7 @@ func (p *chatPage) UpdateEffects(msg tea.Msg) (Page, Effects) {
 	p.effects = &effects
 	defer func() { p.effects = nil }()
 	model, cmd := p.update(msg)
-	if (p.bannerTransition.Running() || p.bannerFlock.Displaced()) && !p.bannerVisible(p.computeSidebarLayout()) {
-		p.cancelBanner()
-	}
+	p.banner.cancelIfHidden(p.computeSidebarLayout, p.messagesViewEmpty)
 	// State changes (async sidebar updates, streaming indicators) can move
 	// child components without any resize. Child positions are only applied
 	// in SetSize, so reapply the geometry when the live layout drifted from
@@ -431,25 +379,8 @@ func (p *chatPage) update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		slog.Warn("Failed to persist session title", "title", msg.failedTitle, "error", msg.err)
 		return p, notification.ErrorCmd(fmt.Sprintf("Failed to set session title: %v", msg.err))
 	case animation.TickMsg:
-		before, after := msg.ElapsedBounds()
-		if p.bannerSnowMotion.IsActive() {
-			p.advanceSnow(after - before)
-			msg.MarkDirty()
-		}
-		if p.bannerMotion.IsActive() {
-			active, changed := p.bannerFlock.Step(after-before, p.bannerProgress(), p.computeSidebarLayout().chatWidth)
-			if !active && !p.bannerTransition.Running() {
-				p.bannerMotion.Stop()
-			}
-			if changed {
-				msg.MarkDirty()
-			}
-		}
+		p.banner.tick(msg, p.computeSidebarLayout)
 		p.sidebarResize.tick(msg)
-		if p.bannerTransition.Running() {
-			p.bannerTransition.Tick()
-			msg.MarkDirty()
-		}
 	case msgtypes.PlanSidebarDataMsg:
 		updated, cmd := p.sidebar.Update(msg)
 		p.sidebar = updated.(sidebar.Model)
@@ -459,7 +390,7 @@ func (p *chatPage) update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		return p, cmd
 
 	case tea.BlurMsg:
-		cmd := p.leaveBanner()
+		cmd := p.banner.leave()
 		ResetSidebarGrip(p)
 		return p, cmd
 
@@ -519,8 +450,7 @@ func (p *chatPage) update(msg tea.Msg) (layout.Model, tea.Cmd) {
 			return p, notification.WarningCmd("Session is read-only. No new messages can be sent.")
 		}
 		ctx, cancel := context.WithCancel(p.ctx())
-		p.msgCancel = cancel
-		p.startedRun()
+		p.run.begin(cancel, time.Now())
 		working := p.setWorking(true)
 		p.app.RunWithMessage(ctx, cancel, msg.Content)
 		return p, working
@@ -620,31 +550,24 @@ func (p *chatPage) update(msg tea.Msg) (layout.Model, tea.Cmd) {
 }
 
 func (p *chatPage) setWorking(working bool) tea.Cmd {
-	if working && p.workStartedAt.IsZero() {
-		p.workStartedAt = time.Now()
-	}
-	return p.updateWorkingStatus(working, 0)
+	changed := p.run.setWorking(working, time.Now())
+	return p.workingStatusCmd(changed, working, 0)
 }
 
 // finishWorkTurn settles elapsed wall time at the turn boundary, even when
 // working is already false because the user was answering an attention prompt.
 func (p *chatPage) finishWorkTurn() tea.Cmd {
-	var elapsed time.Duration
-	if !p.workStartedAt.IsZero() {
-		elapsed = time.Since(p.workStartedAt)
-		p.workStartedAt = time.Time{}
-	}
-	return p.updateWorkingStatus(false, elapsed)
+	changed, elapsed := p.run.finishTurn(time.Now())
+	return p.workingStatusCmd(changed, false, elapsed)
 }
 
-func (p *chatPage) updateWorkingStatus(working bool, elapsed time.Duration) tea.Cmd {
-	if working == p.working {
+func (p *chatPage) workingStatusCmd(changed, working bool, elapsed time.Duration) tea.Cmd {
+	if !changed {
 		if elapsed > 0 {
 			return p.messages.SetWorkStatus(working, elapsed)
 		}
 		return nil
 	}
-	p.working = working
 	return tea.Batch(p.messages.SetWorkStatus(working, elapsed), core.CmdHandler(msgtypes.WorkingStateChangedMsg{
 		Working:     working,
 		QueueLength: p.QueueLength(),
@@ -656,22 +579,11 @@ func (p *chatPage) updateWorkingStatus(working bool, elapsed time.Duration) tea.
 // the scrollable list; when stopping, it explicitly removes any lingering spinner.
 func (p *chatPage) setPendingResponse(pending bool) tea.Cmd {
 	if pending {
-		sender, label := p.pendingSpinnerContext()
+		sender, label := p.stream.pendingSpinnerContext()
 		return p.messages.AddAssistantMessage(sender, label)
 	}
 	p.messages.RemoveSpinner()
 	return nil
-}
-
-// pendingSpinnerContext labels the waiting spinner during delegation only.
-// Depth < 2 → empty (default playful spinner); nested → child + "parent → child".
-func (p *chatPage) pendingSpinnerContext() (sender, label string) {
-	n := len(p.agentStack)
-	if n < 2 {
-		return "", ""
-	}
-	child := p.agentStack[n-1]
-	return child, p.agentStack[n-2] + " → " + child
 }
 
 // Bindings returns key bindings for the chat page
@@ -682,397 +594,6 @@ func (p *chatPage) Bindings() []key.Binding {
 // Help returns help information
 func (p *chatPage) Help() help.KeyMap {
 	return core.NewSimpleHelp(p.Bindings())
-}
-
-// cancelStream cancels the current stream and cleans up associated state
-func (p *chatPage) cancelStream(showCancelMessage bool) tea.Cmd {
-	if p.msgCancel == nil {
-		return nil
-	}
-
-	p.msgCancel()
-	if p.onRunCancel != nil {
-		p.onRunCancel()
-	}
-	p.msgCancel = nil
-	p.streamCancelled = true
-	p.streamDepth = 0
-	p.agentStack = nil
-	p.sessionStreams.Reset()
-	p.contentIdentity.Reset()
-	p.setPendingResponse(false)
-	// Send StreamCancelledMsg to all components to handle cleanup
-	return tea.Batch(
-		core.CmdHandler(msgtypes.StreamCancelledMsg{ShowMessage: showCancelMessage}),
-		p.finishWorkTurn(),
-	)
-}
-
-func isBangCommand(content string) bool {
-	return strings.HasPrefix(content, "!")
-}
-
-// handleInterrupt processes an Esc key press during a running stream.
-// The behavior depends on interruptMode:
-//   - "always": opens a confirmation dialog
-//   - "double-tap": requires two Esc presses within 500ms
-//   - "none": cancels immediately
-func (p *chatPage) handleInterrupt() tea.Cmd {
-	switch p.interruptMode {
-	case "double-tap":
-		now := time.Now()
-		if !p.lastInterruptTime.IsZero() && now.Sub(p.lastInterruptTime) <= time.Second {
-			p.lastInterruptTime = time.Time{}
-			return p.cancelStream(true)
-		}
-		p.lastInterruptTime = now
-		return nil
-	case "none":
-		return p.cancelStream(true)
-	default:
-		return func() tea.Msg {
-			return dialog.OpenDialogMsg{Model: dialog.NewInterruptConfirmationDialog()}
-		}
-	}
-}
-
-func (p *chatPage) parseImmediateCommand(content string) (tea.Cmd, bool) {
-	if p.commandParser == nil {
-		return nil, false
-	}
-	return p.commandParser.Resolve(content)
-}
-
-func (p *chatPage) immediate(action tea.Msg) (layout.Model, tea.Cmd) {
-	cmd := core.CmdHandler(action)
-	if p.effects == nil {
-		return p, cmd
-	}
-	p.effects.Immediate = cmd
-	return p, nil
-}
-
-// handleSendMsg handles incoming messages from the editor. Depending on
-// state they are processed immediately, steered into the ongoing stream, or
-// queued until the current turn ends.
-func (p *chatPage) handleSendMsg(msg msgtypes.SendMsg) (layout.Model, tea.Cmd) {
-	// Immediate UI slash commands (e.g. /exit, /compact) run even in read-only
-	// mode. A BypassQueue message has already been resolved (e.g. an agent
-	// command or fork-mode skill re-dispatching itself) and must skip parsing:
-	// re-parsing would match the same command again and loop forever.
-	if !msg.BypassQueue {
-		switch strings.TrimSpace(msg.Content) {
-		case "exit", "quit", ":q":
-			return p.immediate(msgtypes.ExitSessionMsg{})
-		}
-
-		if cmd, messageOnly := p.parseImmediateCommand(msg.Content); cmd != nil {
-			if !messageOnly || p.effects == nil {
-				return p, cmd
-			}
-			action := cmd()
-			// Skills submit to this page even when its tab is hidden.
-			if resolved, ok := action.(msgtypes.SendMsg); ok && resolved.BypassQueue {
-				return p.handleSendMsg(resolved)
-			}
-			return p.immediate(action)
-		}
-	}
-
-	// Everything below hands work to the model, which read-only sessions must
-	// reject: normal input, bang commands, and resolved agent/skill commands
-	// flagged BypassQueue.
-	if p.app != nil && p.app.IsReadOnly() {
-		return p, notification.WarningCmd("Session is read-only. No new messages can be sent.")
-	}
-
-	// A shell command or a pending dialog can hold the startup queue while idle.
-	if !msg.BypassQueue && p.queue.hasStartupPending() {
-		cmd := p.enqueueMessage(msg)
-		return p, cmd
-	}
-	if msg.BypassQueue || isBangCommand(msg.Content) || !p.working {
-		cmd := p.processMessage(msg)
-		return p, cmd
-	}
-
-	// Alt+Enter explicitly requests a separate end-of-turn follow-up. When the
-	// agent is idle there is no active turn to follow, so process it normally.
-	if msg.FollowUp && p.working && p.app != nil {
-		cmd := p.tabLocal(p.followUpMessage(msg))
-		return p, cmd
-	}
-
-	// While the agent is working, the configured send mode decides the
-	// default: steer injects the message into the ongoing stream so the
-	// agent picks it up mid-turn without breaking the stream (issue #3547);
-	// queue holds it until the turn ends. Queue-flagged messages (internal
-	// fallbacks) always queue, and so do fork-mode skills — they spawn
-	// their own stream, which cannot attach to the running one.
-	if msg.Queue || p.app == nil || p.sendMode == msgtypes.SendModeQueue || p.isForkSkillCommand(msg.Content) {
-		cmd := p.enqueueMessage(msg)
-		return p, cmd
-	}
-
-	cmd := p.tabLocal(p.steerMessage(msg))
-	return p, cmd
-}
-
-// isForkSkillCommand reports whether content invokes a fork-mode skill.
-func (p *chatPage) isForkSkillCommand(content string) bool {
-	_, _, ok := p.app.SkillCommandFork(p.ctx(), content)
-	return ok
-}
-
-func (p *chatPage) handleEditUserMessage(msg msgtypes.EditUserMessageMsg) (layout.Model, tea.Cmd) {
-	if msg.SessionPosition < 0 || msg.MsgIndex < 0 {
-		return p, nil
-	}
-
-	p.editing = true
-	p.branchAtPosition = msg.SessionPosition
-
-	// Extract any attachments from the original session message
-	p.editAttachments = p.extractAttachmentsFromSession(msg.SessionPosition)
-
-	// Start inline editing in the messages component.
-	// Request focus switch to messages panel so the parent blurs the editor.
-	editCmd := p.messages.StartInlineEdit(msg.MsgIndex, msg.SessionPosition, msg.OriginalContent)
-	focusCmd := core.CmdHandler(msgtypes.RequestFocusMsg{Target: msgtypes.PanelMessages})
-
-	return p, tea.Batch(editCmd, focusCmd)
-}
-
-// handleInlineEditCommitted handles the commit of an inline edit, triggering a branch.
-func (p *chatPage) handleInlineEditCommitted(msg messages.InlineEditCommittedMsg) (layout.Model, tea.Cmd) {
-	if !p.editing {
-		return p, nil
-	}
-
-	p.editing = false
-	branchPosition := p.branchAtPosition
-	p.branchAtPosition = 0
-	attachments := p.editAttachments
-	p.editAttachments = nil
-
-	var cancelCmd tea.Cmd
-	if p.msgCancel != nil {
-		cancelCmd = p.cancelStream(false)
-	}
-
-	p.resetQueue()
-
-	parentID := ""
-	if sess := p.app.Session(); sess != nil {
-		parentID = sess.ID
-	}
-
-	branchCmd := core.CmdHandler(msgtypes.BranchFromEditMsg{
-		ParentSessionID:  parentID,
-		BranchAtPosition: branchPosition,
-		Content:          msg.Content,
-		Attachments:      attachments,
-	})
-
-	return p, tea.Batch(cancelCmd, branchCmd)
-}
-
-// handleInlineEditCancelled handles cancellation of an inline edit.
-func (p *chatPage) handleInlineEditCancelled(msg messages.InlineEditCancelledMsg) (layout.Model, tea.Cmd) {
-	p.editing = false
-	p.branchAtPosition = 0
-	p.editAttachments = nil
-
-	if msg.WasInSelectionMode {
-		// We were in keyboard selection mode before editing, stay in the messages panel.
-		// The messages component already restored its selection state.
-		return p, core.CmdHandler(msgtypes.RequestFocusMsg{Target: msgtypes.PanelMessages})
-	}
-	// We weren't in selection mode, return focus to the editor.
-	return p, core.CmdHandler(msgtypes.RequestFocusMsg{Target: msgtypes.PanelEditor})
-}
-
-// extractAttachmentsFromSession extracts attachments from a session message at the given position.
-// Legacy attachments are stored as text parts in MultiContent with format "Contents of <filename>: <dataURL>".
-// New attachments are stored as Document parts.
-func (p *chatPage) extractAttachmentsFromSession(position int) []msgtypes.Attachment {
-	sess := p.app.Session()
-	if sess == nil || position < 0 || position >= len(sess.Messages) {
-		return nil
-	}
-
-	item := sess.Messages[position]
-	if !item.IsMessage() || item.Message == nil {
-		return nil
-	}
-
-	msg := item.Message.Message
-	if len(msg.MultiContent) <= 1 {
-		// No attachments - only the main text content or nothing
-		return nil
-	}
-
-	var attachments []msgtypes.Attachment
-	const legacyPrefix = "Contents of "
-
-	// Skip the first part (main text content), look for attachment parts
-	for i := 1; i < len(msg.MultiContent); i++ {
-		part := msg.MultiContent[i]
-
-		if part.Type == chat.MessagePartTypeDocument && part.Document != nil {
-			content := part.Document.Source.InlineText
-			data := part.Document.Source.InlineData
-			mimeType := part.Document.MimeType
-
-			if content != "" || len(data) > 0 {
-				attachments = append(attachments, msgtypes.Attachment{
-					Name:     part.Document.Name,
-					Content:  content,
-					MimeType: mimeType,
-					Data:     data,
-				})
-			}
-			continue
-		}
-
-		if part.Type != chat.MessagePartTypeText {
-			continue
-		}
-		text := part.Text
-		rest, found := strings.CutPrefix(text, legacyPrefix)
-		if !found {
-			continue
-		}
-		// Parse "Contents of <filename>: <dataURL>"
-		before, after, ok := strings.Cut(rest, ": ")
-		if !ok {
-			continue
-		}
-		filename := before
-		content := after
-		if filename != "" && content != "" {
-			attachments = append(attachments, msgtypes.Attachment{
-				Name:    filename,
-				Content: content,
-			})
-		}
-	}
-
-	return attachments
-}
-
-// processMessage processes a message with the runtime
-func (p *chatPage) processMessage(msg msgtypes.SendMsg) tea.Cmd {
-	// Handle slash commands (e.g., /eval, /compact, /exit) BEFORE cancelling any ongoing stream.
-	// These are UI commands that shouldn't interrupt the running agent.
-	if !msg.BypassQueue {
-		if cmd, _ := p.parseImmediateCommand(msg.Content); cmd != nil {
-			return cmd
-		}
-	}
-
-	if isBangCommand(msg.Content) {
-		if id := p.app.RunBangCommand(p.ctx(), msg.Content[1:]); id != "" {
-			if p.shellCommands == nil {
-				p.shellCommands = make(map[string]bool)
-			}
-			p.shellCommands[id] = true
-		}
-		return p.messages.ScrollToBottom()
-	}
-
-	if p.msgCancel != nil {
-		p.msgCancel()
-	}
-
-	p.streamDepth = 0
-	p.agentStack = nil
-	p.sessionStreams.Reset()
-	p.contentIdentity.Reset()
-	p.sidebar.ResetStreamTracking()
-
-	ctx, cancel := context.WithCancel(p.ctx())
-	ctx = runtime.WithRecall(p.app.BeginOperation(ctx), msg.Recall)
-	p.msgCancel = cancel
-
-	// Start working state immediately to show the user something is happening.
-	// This provides visual feedback while the runtime loads tools and prepares the stream.
-	p.startedRun()
-	spinnerCmd := p.setWorking(true)
-	// Check if this is an agent command that needs resolution
-	// If so, show a loading message with the command description
-	var loadingCmd tea.Cmd
-	if command, ok := strings.CutPrefix(msg.Content, "/"); ok {
-		cmdName, _, _ := strings.Cut(command, " ")
-		if cmd, found := p.app.CurrentAgentCommands(ctx)[cmdName]; found {
-			loadingCmd = p.messages.AddLoadingMessage(cmd.DisplayText())
-		}
-	}
-
-	// Run command resolution and agent execution in a goroutine
-	// so the UI stays responsive while skill/agent commands are resolved.
-	go func() {
-		if skillName, task, ok := p.app.SkillCommandFork(ctx, msg.Content); ok {
-			// Fork-mode skill: run in an isolated sub-session.
-			p.app.RunSkillFork(ctx, cancel, skillName, task, msg.Attachments)
-			return
-		}
-		p.app.Run(ctx, cancel, p.app.ResolveInput(ctx, msg.Content), msg.Attachments)
-	}()
-
-	return tea.Batch(p.messages.ScrollToBottom(), spinnerCmd, loadingCmd)
-}
-
-// handleRetry re-runs the agent turn after an error, resuming the conversation
-// from the current session state without adding a new user message.
-func (p *chatPage) handleRetry() (layout.Model, tea.Cmd) {
-	if p.app == nil || p.app.IsReadOnly() {
-		return p, notification.WarningCmd("Session is read-only. No new messages can be sent.")
-	}
-
-	// Ignore retry requests while a turn is already in flight.
-	if p.working {
-		return p, nil
-	}
-
-	if p.msgCancel != nil {
-		p.msgCancel()
-	}
-
-	p.streamDepth = 0
-	p.agentStack = nil
-	p.sessionStreams.Reset()
-	p.contentIdentity.Reset()
-	p.sidebar.ResetStreamTracking()
-
-	var ctx context.Context
-	ctx, p.msgCancel = context.WithCancel(p.ctx())
-	ctx = p.app.BeginOperation(ctx)
-
-	p.startedRun()
-	spinnerCmd := p.setWorking(true)
-	p.app.Retry(ctx, p.msgCancel)
-
-	return p, tea.Batch(p.messages.ScrollToBottom(), spinnerCmd)
-}
-
-// CompactSession generates a summary and compacts the session history
-func (p *chatPage) CompactSession(additionalPrompt string) tea.Cmd {
-	// Cancel any active stream without showing cancellation message
-	cancelCmd := p.cancelStream(false)
-
-	var ctx context.Context
-	ctx, p.msgCancel = context.WithCancel(p.ctx())
-	ctx = p.app.BeginOperation(ctx)
-	p.startedRun()
-	p.app.CompactSession(ctx, p.msgCancel, additionalPrompt)
-
-	return tea.Batch(
-		cancelCmd,
-		p.setWorking(true),
-		p.setPendingResponse(true),
-		p.messages.ScrollToBottom(),
-	)
 }
 
 // SetSessionStarred updates the sidebar star indicator
@@ -1090,33 +611,11 @@ func (p *chatPage) SetSendMode(mode msgtypes.SendMode) {
 }
 
 func (p *chatPage) SetInterruptMode(mode msgtypes.InterruptMode) {
-	p.interruptMode = mode
+	p.interrupt.setMode(mode)
 }
 
 func (p *chatPage) SetShowBanner(show bool) {
-	p.hideBanner = !show
-	if !show {
-		p.cancelBanner()
-	}
-}
-
-func (p *chatPage) bannerVisible(sl sidebarLayout) bool {
-	return p.showStartupBanner && !p.hideBanner && sl.chatWidth >= tuibanner.Width && sl.chatHeight >= tuibanner.Height && p.messages.View() == ""
-}
-
-// StartStartupBanner animates only the first visible startup banner.
-func StartStartupBanner(page Page) tea.Cmd {
-	if p, ok := page.(*chatPage); ok && p.bannerVisible(p.computeSidebarLayout()) {
-		return p.bannerTransition.Start(2*time.Second, animation.Linear)
-	}
-	return nil
-}
-
-// CancelStartupBanner stops the animation without affecting the static banner.
-func CancelStartupBanner(page Page) {
-	if p, ok := page.(*chatPage); ok {
-		p.cancelBanner()
-	}
+	p.banner.setShow(show)
 }
 
 // SetCompactWorkLog groups this tab's agent activity into Work blocks, or restores
@@ -1175,7 +674,7 @@ func (p *chatPage) routedTimerCmd(timer sidebar.TransferTimer) tea.Cmd {
 
 // IsWorking returns whether the agent is currently working
 func (p *chatPage) IsWorking() bool {
-	return p.working
+	return p.run.isWorking()
 }
 
 // IsTitleEditing reports whether the page is editing its sidebar session title.

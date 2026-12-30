@@ -1,5 +1,7 @@
 {
   "name": "opencode",
+  "display_name": "OpenCode Zen",
+  "docs_slug": "opencode-zen",
   "auto_responses": true,
   "api_type": "openai",
   "base_url": "https://opencode.ai/zen/v1",

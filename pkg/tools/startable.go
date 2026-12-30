@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -72,7 +73,10 @@ func DescribeToolSet(ts ToolSet) string {
 	if u, ok := ts.(Unwrapper); ok {
 		ts = u.Unwrap()
 	}
-	return fmt.Sprintf("%T", ts)
+	if ts == nil {
+		return "<nil>"
+	}
+	return reflect.TypeOf(ts).String()
 }
 
 // failureStreak implements once-per-streak warning de-duplication. A streak
@@ -762,6 +766,54 @@ func (s *StartableToolSet) startLocked(ctx context.Context) (err error) {
 // StopIfStarted request, so a call may invoke — and block on — the
 // underlying Stop.
 func (s *StartableToolSet) Tools(ctx context.Context) ([]Tool, error) {
+	watch, ok := ctx.Value(listWatchKey{}).(listWatch)
+	// The children of a composite are listed in turn: each has its own limit.
+	if _, composite := As[Composite](s.ToolSet); composite || !ok {
+		return s.listTools(ctx)
+	}
+
+	// The toolsets inside this one share its limit and its report.
+	ctx, cancel := context.WithTimeout(context.WithValue(ctx, listWatchKey{}, nil), watch.timeout)
+	defer cancel()
+	type listing struct {
+		tools []Tool
+		err   error
+	}
+	done := make(chan listing, 1)
+	go func() {
+		ta, err := s.listTools(ctx)
+		done <- listing{ta, err}
+	}()
+	var l listing
+	select {
+	case l = <-done:
+	case <-ctx.Done():
+	}
+	if l.err == nil {
+		l.err = ctx.Err() // too late, even if the toolset did not notice
+	}
+	if l.err != nil {
+		watch.failed(s, l.err)
+	}
+	return l.tools, l.err
+}
+
+type listWatchKey struct{}
+
+type listWatch struct {
+	timeout time.Duration
+	failed  func(*StartableToolSet, error)
+}
+
+// WithListWatch returns a context that limits how long each
+// StartableToolSet.Tools call waits, even for a toolset that ignores the
+// cancellation. Calls that fail or time out are passed to failed, possibly
+// from several goroutines at once.
+func WithListWatch(ctx context.Context, timeout time.Duration, failed func(*StartableToolSet, error)) context.Context {
+	return context.WithValue(ctx, listWatchKey{}, listWatch{timeout, failed})
+}
+
+func (s *StartableToolSet) listTools(ctx context.Context) ([]Tool, error) {
 	s.listingMu.Lock()
 	if s.disposing {
 		s.listingMu.Unlock()
