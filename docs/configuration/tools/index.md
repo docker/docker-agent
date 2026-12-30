@@ -176,6 +176,14 @@ settings:
 Compatible servers expose event discovery, subscription, and cancellation tools.
 Events enter the agent's recall/steering queue. Push delivery supports stdio and
 Streamable HTTP; polling, webhooks, and legacy SSE are not supported.
+
+Over Streamable HTTP, a subscription argument whose input schema property has an
+`x-mcp-header` annotation is also sent as an `Mcp-Param-<name>` header on
+`events/stream` requests, replacing any configured header of that name. The
+annotation is valid only on `string`, `integer`, or `boolean` properties reached
+from the schema root through `properties`, with a header name that is unique
+(ignoring case). Events with invalid annotations are left out of event discovery
+and subscription, and a warning is logged.
 See [`examples/mcp-events`](https://github.com/docker/docker-agent/tree/main/examples/mcp-events)
 for runnable demos.
 
@@ -280,7 +288,7 @@ toolsets:
 | `backoff.jitter` | number | Fraction (0..1) of the computed delay applied as a uniform random offset. `0` disables jitter (default). |
 | `required` | boolean | Marks the toolset as critical. Today this is informational; a future eager-startup phase will refuse to start the agent when a required toolset cannot reach Ready. Defaults to `true` under `strict`, `false` otherwise. |
 | `startup_timeout` | duration | Cap on the initial connect+initialize duration. Enforced since v1.94.0: on expiry the toolset stays stopped and the runtime retries on the next turn. |
-| `call_timeout` | duration | Cap on an individual tool call, including one reconnect-retry. Enforced: on expiry the call is cancelled and surfaced to the model as a tool error; cancellation is propagated to the server. `0`/unset means no timeout — opt-in only, no profile default. |
+| `call_timeout` | duration | Cap on an individual tool call, including a reconnect and retry when the server [did not accept the call](../../tools/mcp/index.md#lifecycle-auto-restart-profiles). Enforced: on expiry the call is cancelled and surfaced to the model as a tool error; cancellation is propagated to the server. `0`/unset means no timeout — opt-in only, no profile default. |
 
 > [!NOTE]
 > **`required` is not yet enforced**
