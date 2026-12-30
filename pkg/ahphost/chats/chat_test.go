@@ -2079,6 +2079,7 @@ func TestDelayedCancelEffectDoesNotCancelReusedTurnID(t *testing.T) {
 	blocker := dialPeer(t, h, "blocker")
 	clientA := dialPeer(t, h, "client-a")
 	clientB := dialPeer(t, h, "client-b")
+	clientC := dialPeer(t, h, "client-c")
 	chat := createSession(t, client)
 	m := mirrorChat(t, client, chat)
 	backend := h.backend.chat(0)
@@ -2102,26 +2103,37 @@ func TestDelayedCancelEffectDoesNotCancelReusedTurnID(t *testing.T) {
 	}
 
 	// Cancel t1 (its cancel effect is delayed on clientA), truncate-all on clientB
-	// (removing t1 from state), and reuse turn ID "t1" for a replacement turn
-	// while the first stream is still blocked and the old cancel effect has not run.
-	ahptest.Dispatch(t, clientA, chat, &ahptypes.ChatTurnCancelledAction{
+	// (removing t1 from state), and reuse turn ID "t1" for a replacement turn on
+	// clientC so none of these head-of-line block behind client's first startTurn
+	// while blocker holds the effect queue.
+	cancelHandle := ahptest.Dispatch(t, clientA, chat, &ahptypes.ChatTurnCancelledAction{
 		Type: ahptypes.ActionTypeChatTurnCancelled, TurnId: "t1", Duration: 10,
 	})
-	m.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn == nil })
+	m.untilAccepted(t, "client-a", cancelHandle)
+	require.Nil(t, m.state.ActiveTurn)
 
-	ahptest.Dispatch(t, clientB, chat, &ahptypes.ChatTruncatedAction{
+	truncateHandle := ahptest.Dispatch(t, clientB, chat, &ahptypes.ChatTruncatedAction{
 		Type: ahptypes.ActionTypeChatTruncated,
 	})
-	m.until(t, func(s *ahptypes.ChatState) bool { return len(s.Turns) == 0 })
+	m.untilAccepted(t, "client-b", truncateHandle)
+	require.Empty(t, m.state.Turns)
 
-	startTurn(t, client, chat, "t1", "replacement")
-	m.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn != nil && s.ActiveTurn.Id == "t1" })
+	replacementHandle := startTurn(t, clientC, chat, "t1", "replacement")
+	m.untilAccepted(t, "client-c", replacementHandle)
+	require.NotNil(t, m.state.ActiveTurn)
+	require.Equal(t, "t1", m.state.ActiveTurn.Id)
 
-	// Release the blocked first stream (which emits a late event and runs Finish(true))
-	// and the delayed cancel effect; neither must affect the replacement t1.
-	close(releaseFirst)
+	// Unblock the effect queue and fence on clientA so the delayed cancel effect
+	// runs while the replacement "t1" is active, before releasing the blocked
+	// first stream (which emits a late event and runs Finish(true)).
 	drain()
+	pingCtx, cancelPing := context.WithTimeout(t.Context(), waitTimeout)
+	defer cancelPing()
+	require.NoError(t, clientA.Request(pingCtx, "ping", nil, nil))
+	close(releaseFirst)
+
 	m.until(t, turnEnded("t1"))
+	require.Empty(t, m.rejected)
 	require.Len(t, m.state.Turns, 1)
 	assert.Equal(t, ahptypes.TurnStateComplete, m.state.Turns[0].State)
 	assert.Equal(t, []string{"replacement", "reply"}, backend.historySnapshot())
