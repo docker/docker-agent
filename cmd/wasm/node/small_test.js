@@ -3,9 +3,8 @@
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const path = require("node:path");
 const { before, it } = require("node:test");
-const { bootDockerAgent } = require("./boot.js");
+const { bootDockerAgent, wasmPath } = require("./boot.js");
 
 // Without the Anthropic or OpenAI SDK optimization, the build exceeds 32 MiB.
 const sizeBudget = 32 * 1024 * 1024;
@@ -22,7 +21,7 @@ before(async () => {
 });
 
 it("stays within the size budget", () => {
-  const { size } = fs.statSync(path.join(__dirname, "..", "web", "docker-agent.wasm"));
+  const { size } = fs.statSync(wasmPath());
   assert.ok(size <= sizeBudget, `docker-agent.wasm is ${(size / 2 ** 20).toFixed(2)} MiB, over the ${sizeBudget / 2 ** 20} MiB budget`);
 });
 

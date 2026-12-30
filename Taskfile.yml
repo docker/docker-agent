@@ -234,6 +234,7 @@ tasks:
 
   prepare-wasm-small:
     internal: true
+    run: once
     sources:
       - go.mod
       - go.sum
@@ -247,32 +248,73 @@ tasks:
   # under `task test`, so CI calls this to avoid recompiling the e2e package.
   test-wasm-js:
     desc: Run portable runtime, tool and provider tests under GOOS=js (requires Node)
+    deps:
+      - test-wasm-js-default
+      - test-wasm-js-filtered
+      - test-wasm-js-rag
+      - test-wasm-js-cloud
+      - test-wasm-js-small
+
+  test-wasm-js-default:
+    internal: true
+    cmds:
+      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" ./cmd/wasm ./pkg/embeddedchat ./pkg/fuzzy/... ./pkg/tools/builtin/calculator ./pkg/tools/builtin/datetime ./pkg/tools/builtin/deferred ./pkg/tools/builtin/think ./pkg/tools/builtin/random ./pkg/tools/builtin/todo ./pkg/tools/builtin/memory ./pkg/memory/database/inmemory ./pkg/tools/codemode ./pkg/tools/toon ./pkg/rag ./pkg/rag/strategy
+
+  test-wasm-js-filtered:
+    internal: true
+    cmds:
+      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" pkg/model/provider/factory_js_openai_vendor_test.go
+      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" -run '^TestLimitLargeToolResults|^TestEnvironmentInfo' ./pkg/hooks/builtins
+      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" -run 'MemoryStorage|Conformance' ./pkg/tools/builtin/plan
+      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" -run 'Egress|TestWithOAuthTokenStore' ./pkg/httpclient ./pkg/tools/mcp
+
+  test-wasm-js-rag:
+    internal: true
+    cmds:
+      - GOOS=js GOARCH=wasm go test -tags docker_agent_wasm_rag -exec="{{.WASM_EXEC}}" ./cmd/wasm
+
+  test-wasm-js-cloud:
+    internal: true
+    cmds:
+      - GOOS=js GOARCH=wasm go test -tags docker_agent_wasm_cloud -exec="{{.WASM_EXEC}}" ./cmd/wasm ./pkg/model/provider/bedrock ./pkg/model/provider/gemini ./pkg/model/provider/anthropic/vertex ./pkg/model/provider/vertexai
+
+  test-wasm-js-small:
+    internal: true
     deps: [prepare-wasm-small]
     cmds:
-      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" ./cmd/wasm
-      - GOOS=js GOARCH=wasm go test -tags docker_agent_wasm_rag -exec="{{.WASM_EXEC}}" ./cmd/wasm
       - go test -mod=readonly -modfile=bin/wasm-small/small.mod github.com/anthropics/anthropic-sdk-go/internal/apijson github.com/openai/openai-go/v3/internal/apijson github.com/pb33f/ordered-map/v2
       - go test -mod=readonly -modfile=bin/wasm-small/small.mod -run '^Test(ChatCompletionParamsPreserveUnknown|DecisionInputMessagesWithoutType|ParamUnionListRoot|StandaloneParamUnion)' github.com/openai/openai-go/v3
       - GOOS=js GOARCH=wasm go test -mod=readonly -modfile=bin/wasm-small/small.mod -tags {{.WASM_SMALL_TAGS}} -run '^Test(SmallProfile|DemoProviders)' -exec="{{.WASM_EXEC}}" ./cmd/wasm
-      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" pkg/model/provider/factory_js_openai_vendor_test.go
-      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" -run '^TestLimitLargeToolResults|^TestEnvironmentInfo' ./pkg/hooks/builtins
-      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" ./pkg/embeddedchat ./pkg/fuzzy/... ./pkg/tools/builtin/calculator ./pkg/tools/builtin/datetime ./pkg/tools/builtin/deferred ./pkg/tools/builtin/think ./pkg/tools/builtin/random ./pkg/tools/builtin/todo ./pkg/tools/builtin/memory ./pkg/memory/database/inmemory ./pkg/tools/codemode ./pkg/tools/toon ./pkg/rag ./pkg/rag/strategy
-      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" -run 'MemoryStorage|Conformance' ./pkg/tools/builtin/plan
-      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" -run 'Egress|TestWithOAuthTokenStore' ./pkg/httpclient ./pkg/tools/mcp
-      - GOOS=js GOARCH=wasm go test -tags docker_agent_wasm_cloud -exec="{{.WASM_EXEC}}" ./cmd/wasm ./pkg/model/provider/bedrock ./pkg/model/provider/gemini ./pkg/model/provider/anthropic/vertex ./pkg/model/provider/vertexai
 
   test-wasm-bridge:
     desc: Build WASM variants and test their JavaScript API under Node
+    deps:
+      - test-wasm-bridge-default
+      - test-wasm-bridge-rag
+      - test-wasm-bridge-small
+
+  test-wasm-bridge-default:
+    internal: true
     cmds:
-      - GOOS=js GOARCH=wasm go build -tags docker_agent_wasm_rag -o cmd/wasm/web/docker-agent.wasm ./cmd/wasm
-      - node cmd/wasm/smoke_test.js
-      - node --test cmd/wasm/node/rag_test.js
-      - task: build-wasm-small
-      - node --test cmd/wasm/node/small_test.js
       - GOOS=js GOARCH=wasm go build -o cmd/wasm/web/docker-agent.wasm ./cmd/wasm
       - node --test cmd/wasm/web/events_test.js
-      - node cmd/wasm/smoke_test.js
-      - node --test cmd/wasm/node/bridge_test.js cmd/wasm/node/rag_off_test.js
+      - DOCKER_AGENT_WASM="" node cmd/wasm/smoke_test.js
+      - DOCKER_AGENT_WASM="" node --test cmd/wasm/node/bridge_test.js cmd/wasm/node/rag_off_test.js
+
+  test-wasm-bridge-rag:
+    internal: true
+    cmds:
+      - GOOS=js GOARCH=wasm go build -tags docker_agent_wasm_rag -o bin/wasm-bridge/rag.wasm ./cmd/wasm
+      - DOCKER_AGENT_WASM=bin/wasm-bridge/rag.wasm node cmd/wasm/smoke_test.js
+      - DOCKER_AGENT_WASM=bin/wasm-bridge/rag.wasm node --test cmd/wasm/node/rag_test.js
+
+  test-wasm-bridge-small:
+    internal: true
+    cmds:
+      - task: build-wasm-small
+        vars:
+          WASM_OUT: bin/wasm-small/docker-agent.wasm
+      - DOCKER_AGENT_WASM=bin/wasm-small/docker-agent.wasm node --test cmd/wasm/node/small_test.js
 
   warm-wasm-js-cache:
     desc: Compile WASM JS test targets without executing tests to warm the CI build cache
@@ -305,7 +347,7 @@ tasks:
       - go run ./scripts/wasmpack -o bin/wasm-small/packed.wasm bin/wasm-small/unpacked.wasm
       - >-
         wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext
-        --strip-debug --strip-producers bin/wasm-small/packed.wasm -o cmd/wasm/web/docker-agent.wasm
+        --strip-debug --strip-producers bin/wasm-small/packed.wasm -o {{.WASM_OUT | default "cmd/wasm/web/docker-agent.wasm" | shellQuote}}
 
   test-wasm-browser:
     desc: Test real browser fetch, tools and RAG (requires Chrome and openssl)
