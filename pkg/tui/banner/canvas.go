@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	uv "github.com/charmbracelet/ultraviolet"
+	"github.com/charmbracelet/x/ansi"
 )
 
 type ink struct {
@@ -59,6 +60,7 @@ func (c *Canvas) Render() string {
 		return c.base
 	}
 	screen := uv.NewScreenBuffer(c.viewport.Dx(), c.viewport.Dy())
+	screen.Method = ansi.GraphemeWidth
 	uv.NewStyledString(c.base).Draw(&screen, screen.Bounds())
 	for at, ink := range c.cells {
 		under := screen.CellAt(at.X, at.Y)
