@@ -232,6 +232,9 @@ func (r *DurableRuntime) endRun(ctx context.Context, sess *session.Session) erro
 	if err := r.runs.EndRun(ctx, sess.ID); err != nil {
 		return fmt.Errorf("dropping the run record of session %q: %w", sess.ID, err)
 	}
+	if durableModelRecoveryEnabled {
+		r.root().clearRunBudget(sess.ID)
+	}
 	return nil
 }
 
@@ -581,6 +584,8 @@ type checkpoint struct {
 	// Calls is what the dispatcher's journal keeps of the tool calls of
 	// Answer.
 	Calls map[string]toolexec.CallRecord `json:"calls,omitempty"`
+	// Budget is what this run has spent so far against each configured budget.
+	Budget map[string]budgetSpendState `json:"budget,omitempty"`
 
 	// warnings are what taking the run up has to tell. The stream emits them,
 	// since nobody reads it before ContinueStream returns.
@@ -595,8 +600,10 @@ type checkpoint struct {
 // nothing: it is what a runtime that is not durable works with, and every
 // method is a no-op on it.
 type runRecord struct {
-	r    *LocalRuntime
-	sess *session.Session
+	r          *LocalRuntime
+	sess       *session.Session
+	budget     *budgetSet
+	liveBudget *liveRunBudget
 	// lost is the first error that kept part of the run's transcript out of
 	// the store. It is not guarded by mu: transcript writes happen while mu
 	// is held.
@@ -619,15 +626,22 @@ func (r *LocalRuntime) newRunRecord(sess *session.Session, resume *checkpoint) *
 	if !durableModelRecoveryEnabled || r.runs == nil || sess.IsSubSession() {
 		return nil
 	}
+	root := r.root()
+	liveBudget := root.acquireRunBudget(sess.ID, resume)
+	var budget *budgetSet
+	if liveBudget != nil {
+		budget = liveBudget.budget
+	}
 	rec := &runRecord{
-		r:    r,
-		sess: sess,
-		cp:   checkpoint{Version: checkpointVersion, Phase: phaseStarting},
+		r:          r,
+		sess:       sess,
+		budget:     budget,
+		liveBudget: liveBudget,
+		cp:         checkpoint{Version: checkpointVersion, Phase: phaseStarting},
 	}
 	if resume != nil {
 		rec.cp = *resume
 	}
-	root := r.root()
 	root.modelSwitchMu.Lock()
 	defer root.modelSwitchMu.Unlock()
 	rec.cp.Session.ModelOverrides = root.settledModelOverrides(sess)
@@ -792,6 +806,9 @@ func (rec *runRecord) marshal() ([]byte, error) {
 	rec.cp.Session = sessionStateOf(rec.sess)
 	rec.cp.Session.ModelOverrides = overrides
 	rec.cp.Session.ConfiguredModels = configured
+	if durableModelRecoveryEnabled {
+		rec.cp.Budget = rec.budget.spendState()
+	}
 	return json.Marshal(rec.cp)
 }
 
@@ -935,13 +952,16 @@ func (rec *runRecord) settle(ctx context.Context) error {
 	var err error
 	switch {
 	case suspended:
+		rec.releaseBudget(true)
 		err = rec.r.runs.SuspendRun(ctx, rec.sess.ID)
 	case rec.failure() != nil:
 		// Whoever stops listening once the run has reported its error, the
 		// record stays: the run can be taken up from where it last stood.
+		rec.releaseBudget(true)
 		return nil
 	case cancelled:
 		// A run its host cancelled is over, whatever of it reached the store.
+		rec.releaseBudget(false)
 		err = rec.end(ctx)
 	default:
 		// Until the store holds the run's last words, the record is what
@@ -949,6 +969,7 @@ func (rec *runRecord) settle(ctx context.Context) error {
 		if err = rec.transcriptLost(); err == nil {
 			err = rec.end(ctx)
 		}
+		rec.releaseBudget(err != nil)
 		return err
 	}
 	if err != nil {
@@ -956,6 +977,13 @@ func (rec *runRecord) settle(ctx context.Context) error {
 		slog.WarnContext(ctx, "Failed to settle run record", "session_id", rec.sess.ID, "suspended", suspended, "error", err)
 	}
 	return nil
+}
+
+func (rec *runRecord) releaseBudget(keepForContinue bool) {
+	if !durableModelRecoveryEnabled || rec == nil {
+		return
+	}
+	rec.r.root().releaseRunBudget(rec.liveBudget, keepForContinue)
 }
 
 func (rec *runRecord) end(ctx context.Context) error {

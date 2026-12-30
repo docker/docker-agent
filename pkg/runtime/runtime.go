@@ -235,15 +235,22 @@ type LocalRuntime struct {
 	budgetsCfg   map[string]latest.BudgetConfig
 	agentBudgets map[string][]string
 
-	// budgetMu guards budget and budgetStarted. The first root stream or
-	// manual compaction installs the trackers; subsequent runs reuse them.
-	// Delegated and compaction work share the same wallets.
+	// budgetMu guards budget, budgetStarted, and runBudgets. The first root
+	// stream or manual compaction installs the trackers; subsequent non-durable
+	// runs reuse them. Delegated and compaction work share the same wallets.
 	budgetMu sync.Mutex
 	budget   *budgetSet
 	// budgetStarted distinguishes "not built yet" from "built, and there
 	// was nothing to budget" — without it a nil budget would be rebuilt on
 	// every message, and the reset bug would come back for unbudgeted runs.
 	budgetStarted bool
+	// runBudgets tracks live durable run budgets by root session ID so a
+	// same-runtime continuation shares one wallet with any background child
+	// that survived suspension.
+	runBudgets map[string]*liveRunBudget
+	// bgBudget links a background child runtime back to its durable run's
+	// live budget so closeBackgroundRuntime can release it.
+	bgBudget *liveRunBudget
 
 	// activeRootStreams tracks top-level RunStream loops. Recalls use this to
 	// preserve mid-turn steering while still waking the embedder once the parent
@@ -404,7 +411,7 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 		persist:    r.persist,
 		addMessage: r.addMessage,
 		withEvaluatorAccounting: func(ctx context.Context, sess *session.Session, a *agent.Agent, events EventSink) context.Context {
-			r.ensureBudget()
+			r.ensureBudgetFor(ctx)
 			return context.WithValue(ctx, evaluatorAccountingKey{}, &evaluatorAccounting{r: r, sess: sess, a: a, events: events})
 		},
 		enforceBudget:          r.enforceBudget,

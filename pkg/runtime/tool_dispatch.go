@@ -63,7 +63,7 @@ func (r *LocalRuntime) recallGenerationFrom(ctx context.Context) uint64 {
 // halts the *batch* but keeps the loop alive so the synthesised tool
 // error responses can be sent back to the model on the next turn.
 func (r *LocalRuntime) processToolCalls(ctx context.Context, sess *session.Session, caller *agent.Agent, calls []tools.ToolCall, agentTools []tools.Tool, events EventSink, journal toolexec.Journal) (stopRun bool, stopMessage string) {
-	r.ensureBudget()
+	r.ensureBudgetFor(ctx)
 	accounting := &evaluatorAccounting{r: r, sess: sess, a: caller, events: events}
 	ctx = context.WithValue(ctx, evaluatorAccountingKey{}, accounting)
 
@@ -123,7 +123,7 @@ func (r *LocalRuntime) processToolCalls(ctx context.Context, sess *session.Sessi
 	}
 	stopRun, stopMessage = d.Process(ctx, sess, calls, agentTools, &sinkEmitter{r: r, events: events, session: sess, caller: caller, detached: detached})
 	if accounting.used {
-		if breach := r.currentBudget().exceededFor(caller.Name()); breach != nil {
+		if breach := r.budgetFor(ctx).exceededFor(caller.Name()); breach != nil {
 			return true, breach.Message()
 		}
 	}

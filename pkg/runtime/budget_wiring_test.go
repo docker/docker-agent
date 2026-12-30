@@ -50,7 +50,7 @@ func TestRecordBudgetEmitsNonZeroReading(t *testing.T) {
 	sink := &collectSink{}
 
 	now = budgetEpoch.Add(30 * time.Second)
-	r.recordBudget(sess, a, &chat.Usage{InputTokens: 1000, OutputTokens: 200}, new(0.01), 30*time.Second, sink)
+	r.recordBudget(t.Context(), sess, a, &chat.Usage{InputTokens: 1000, OutputTokens: 200}, new(0.01), 30*time.Second, sink)
 
 	usages := sink.budgetUsages()
 	require.Len(t, usages, 1, "recordBudget must emit exactly one budget_usage event")
@@ -85,7 +85,7 @@ func TestRecordBudgetCacheTokensExceedNamedLimit(t *testing.T) {
 	sess := session.New()
 	a := agent.New("root", "test")
 	sink := &collectSink{}
-	r.recordBudget(sess, a, &chat.Usage{
+	r.recordBudget(t.Context(), sess, a, &chat.Usage{
 		InputTokens:       100,
 		OutputTokens:      50,
 		CachedInputTokens: 10000,
@@ -127,7 +127,7 @@ func TestRecordBudgetAccumulatesAcrossTurns(t *testing.T) {
 
 	for i := range 3 {
 		now = budgetEpoch.Add(time.Duration(i+1) * 10 * time.Second)
-		r.recordBudget(sess, a, &chat.Usage{InputTokens: 100, OutputTokens: 100}, new(0.001), 10*time.Second, sink)
+		r.recordBudget(t.Context(), sess, a, &chat.Usage{InputTokens: 100, OutputTokens: 100}, new(0.001), 10*time.Second, sink)
 	}
 
 	usages := sink.budgetUsages()
@@ -149,7 +149,7 @@ func TestRecordBudgetNilUsageIsNotSilentZero(t *testing.T) {
 	r.ensureBudget()
 
 	sink := &collectSink{}
-	r.recordBudget(session.New(), agent.New("root", "test"), nil, nil, time.Second, sink)
+	r.recordBudget(t.Context(), session.New(), agent.New("root", "test"), nil, nil, time.Second, sink)
 
 	usages := sink.budgetUsages()
 	require.Len(t, usages, 1)
@@ -168,11 +168,11 @@ func TestBudgetSurvivesAcrossMessages(t *testing.T) {
 
 	r.ensureBudget()
 	now = budgetEpoch.Add(10 * time.Second)
-	r.recordBudget(sess, a, &chat.Usage{InputTokens: 500, OutputTokens: 500}, new(0.02), 10*time.Second, sink)
+	r.recordBudget(t.Context(), sess, a, &chat.Usage{InputTokens: 500, OutputTokens: 500}, new(0.02), 10*time.Second, sink)
 
 	r.ensureBudget()
 	now = budgetEpoch.Add(20 * time.Second)
-	r.recordBudget(sess, a, &chat.Usage{InputTokens: 500, OutputTokens: 500}, new(0.02), 10*time.Second, sink)
+	r.recordBudget(t.Context(), sess, a, &chat.Usage{InputTokens: 500, OutputTokens: 500}, new(0.02), 10*time.Second, sink)
 
 	usages := sink.budgetUsages()
 	last := usages[len(usages)-1]
@@ -201,7 +201,7 @@ func TestEnforceBudgetEmitsCanonicalStopMessage(t *testing.T) {
 	sess := session.New()
 	a := agent.New("root", "test")
 	sink := &collectSink{}
-	r.recordBudget(sess, a, &chat.Usage{InputTokens: 100, OutputTokens: 100}, new(0.03), time.Second, sink)
+	r.recordBudget(t.Context(), sess, a, &chat.Usage{InputTokens: 100, OutputTokens: 100}, new(0.03), time.Second, sink)
 
 	require.Equal(t, iterationStop, r.enforceBudget(t.Context(), sess, a, sink))
 

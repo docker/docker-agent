@@ -107,6 +107,14 @@ type SessionSubAgentResolver interface {
 	SubAgentNames(sess *session.Session) []string
 }
 
+// TaskRetainer is an optional interface a [Runner] may implement to retain
+// per-run resources (such as a durable run's live budget) synchronously when a
+// background task is admitted, before its detached goroutine starts. The
+// returned release function is deferred inside the task goroutine.
+type TaskRetainer interface {
+	RetainTask(ctx context.Context) func()
+}
+
 // taskStatus represents the lifecycle state of a background agent task.
 type taskStatus int32
 
@@ -409,9 +417,16 @@ func (h *Handler) HandleRun(ctx context.Context, sess *session.Session, toolCall
 	h.tasks.Store(taskID, t)
 
 	releaseSession := sessioncleanup.Retain(ctx)
+	var releaseTask func()
+	if retainer, ok := h.runner.(TaskRetainer); ok {
+		releaseTask = retainer.RetainTask(ctx)
+	}
 	h.wg.Go(func() {
 		defer close(t.done)
 		defer h.releaseAdmission()
+		if releaseTask != nil {
+			defer releaseTask()
+		}
 		defer releaseSession()
 		defer cancel()
 

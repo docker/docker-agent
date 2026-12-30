@@ -826,6 +826,24 @@ func (d *delegationRunner) RunAgent(ctx context.Context, params agenttool.RunPar
 	return d.runCollecting(ctx, executionRuntime, params.ParentSession, cfg, params.OnContent)
 }
 
+// RetainTask implements agenttool.TaskRetainer so a durable run's live budget
+// stays retained from the moment HandleRun admits a background task until its
+// detached goroutine exits, closing the window before deriveBackground runs.
+func (d *delegationRunner) RetainTask(ctx context.Context) func() {
+	if !durableModelRecoveryEnabled {
+		return nil
+	}
+	entry := d.rt.liveRunBudgetFor(ctx)
+	if entry == nil {
+		return nil
+	}
+	root := d.rt.root()
+	root.attachBackgroundBudget(entry)
+	return sync.OnceFunc(func() {
+		root.detachBackgroundBudget(entry)
+	})
+}
+
 // SubAgentNames implements agenttool.SessionSubAgentResolver.
 func (r *LocalRuntime) SubAgentNames(sess *session.Session) []string {
 	return r.delegation.SubAgentNames(sess)
