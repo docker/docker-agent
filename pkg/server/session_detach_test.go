@@ -114,6 +114,7 @@ func TestDetachRuntime_TitleFinishingAfterDeleteIsNotPersisted(t *testing.T) {
 		directApp.Run(runCtx, runCancel, "hello", nil)
 		<-gen.entered
 		<-rt.started
+		waitSessionIdle(t, sm, sess.ID)
 
 		require.NoError(t, sm.DeleteSession(ctx, sess.ID))
 		close(gen.release)
