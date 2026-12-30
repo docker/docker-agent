@@ -1216,6 +1216,7 @@ func TestAddSessionTerminationRoundTrip(t *testing.T) {
 }
 
 func TestAddSession_PreservesStarred(t *testing.T) {
+	t.Parallel()
 	store, err := newSQLiteStoreForTest(t, filepath.Join(t.TempDir(), "sessions.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })

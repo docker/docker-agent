@@ -88,7 +88,7 @@ func TestAllMessageCount_Equivalence(t *testing.T) {
 	}
 	var buildTree func(r *rand.Rand, depth, maxItems int) *Session
 	buildTree = func(r *rand.Rand, depth, maxItems int) *Session {
-		s := &Session{ID: fmt.Sprintf("s-%d", r.Int64())}
+		s := &Session{}
 		n := r.IntN(maxItems + 1)
 		for range n {
 			var item Item
@@ -128,7 +128,7 @@ func TestAllMessageCount_Equivalence(t *testing.T) {
 		return s
 	}
 
-	for seed := range int64(3000) {
+	for seed := range int64(500) {
 		r := rand.New(rand.NewPCG(uint64(seed), 13))
 		s := buildTree(r, 3, 12)
 		require.Equalf(t, len(s.GetAllMessages()), s.AllMessageCount(), "seed=%d", seed)

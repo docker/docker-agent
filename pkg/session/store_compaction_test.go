@@ -10,17 +10,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/chat"
-	"github.com/docker/docker-agent/pkg/sqliteutil"
 )
 
 func newConcreteSQLiteStoreForCompactionTest(t *testing.T) *SQLiteSessionStore {
 	t.Helper()
-	db, err := sqliteutil.OpenDB(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
+	store, err := newSQLiteStoreForTest(t, filepath.Join(t.TempDir(), "sessions.db"))
 	require.NoError(t, err)
-	store, err := NewSQLiteSessionStoreFromDB(t.Context(), db)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	return store
+	return store.(*SQLiteSessionStore)
 }
 
 func newInMemoryStoreForCompactionTest(t *testing.T) Store {
@@ -34,6 +30,7 @@ func newSQLiteStoreForCompactionTest(t *testing.T) Store {
 }
 
 func TestPersistCompactionStoresResultingCost(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name  string
 		store func(*testing.T) Store
@@ -43,6 +40,7 @@ func TestPersistCompactionStoresResultingCost(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			store := tt.store(t)
 			sess := New(WithID("cost"), WithMessages([]Item{
 				NewMessageItem(&Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "prior", Cost: 1.25}}),
@@ -65,6 +63,7 @@ func TestPersistCompactionStoresResultingCost(t *testing.T) {
 }
 
 func TestPersistCompactionMissingRowUpsertsAcrossStores(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name  string
 		store func(*testing.T) Store
@@ -74,6 +73,7 @@ func TestPersistCompactionMissingRowUpsertsAcrossStores(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			store := tt.store(t)
 			sess := New(WithID("missing"))
 			sess.SetTokensAndCost(50, 10, 0.5)
@@ -92,6 +92,7 @@ func TestPersistCompactionMissingRowUpsertsAcrossStores(t *testing.T) {
 }
 
 func TestSQLitePersistCompactionSnapshotsConcurrentMetadata(t *testing.T) {
+	t.Parallel()
 	store := newConcreteSQLiteStoreForCompactionTest(t)
 	sess := New(WithID("race"))
 	require.NoError(t, store.AddSession(t.Context(), sess))
@@ -114,6 +115,7 @@ func TestSQLitePersistCompactionSnapshotsConcurrentMetadata(t *testing.T) {
 }
 
 func TestSQLitePersistCompactionRollsBackMetadataWhenSummaryInsertFails(t *testing.T) {
+	t.Parallel()
 	store := newConcreteSQLiteStoreForCompactionTest(t)
 	sess := New(WithID("rollback"))
 	sess.SetTokensAndCost(100, 20, 1.25)
@@ -180,9 +182,7 @@ func TestCompactionIDPreservedAcrossStoresCloneBranchAndJSON(t *testing.T) {
 	t.Run("sqlite persist, add summary, rewrite, and reopen", func(t *testing.T) {
 		t.Parallel()
 		dbPath := filepath.Join(t.TempDir(), "sessions.db")
-		db, err := sqliteutil.OpenDB(t.Context(), dbPath)
-		require.NoError(t, err)
-		store, err := NewSQLiteSessionStoreFromDB(t.Context(), db)
+		store, err := newSQLiteStoreForTest(t, dbPath)
 		require.NoError(t, err)
 
 		sess := New(WithID("sqlite-compaction-id"), WithMessages([]Item{
@@ -212,11 +212,8 @@ func TestCompactionIDPreservedAcrossStoresCloneBranchAndJSON(t *testing.T) {
 		require.NoError(t, store.AddSession(t.Context(), rewritten))
 		require.NoError(t, store.Close())
 
-		db2, err := sqliteutil.OpenDB(t.Context(), dbPath)
+		store2, err := newSQLiteStoreForTest(t, dbPath)
 		require.NoError(t, err)
-		store2, err := NewSQLiteSessionStoreFromDB(t.Context(), db2)
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, store2.Close()) })
 
 		for _, id := range []string{sess.ID, rewritten.ID} {
 			reopened, err := store2.GetSession(t.Context(), id)

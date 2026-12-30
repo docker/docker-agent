@@ -4,12 +4,17 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
+
+	"github.com/docker/docker-agent/pkg/sqliteutil"
 )
 
 // openMigrationsDB returns a fresh in-memory database with the migrations
@@ -175,4 +180,91 @@ func TestMigrationManager_EmptyMigrations_NoOp(t *testing.T) {
 
 	require.NoError(t, mgr.RunPendingMigrations(t.Context()))
 	require.NoError(t, mgr.checkForUnknownMigrations(t.Context()))
+}
+
+func TestMigrationManager_ConcurrentHandleAppliesLaterMigrationMidLoop(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	dbPath := filepath.Join(t.TempDir(), "concurrent-migrations.db")
+	db1, err := sqliteutil.OpenDB(ctx, dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqliteutil.CloseDB(db1) })
+
+	db2, err := sqliteutil.OpenDB(ctx, dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqliteutil.CloseDB(db2) })
+
+	require.NoError(t, NewMigrationManagerWithMigrations(db1, nil).createMigrationsTable(ctx))
+
+	inUpFunc := make(chan struct{})
+	resume := make(chan struct{})
+	var secondUpFuncCalled atomic.Bool
+
+	migrations1 := []Migration{
+		{
+			ID:    1,
+			Name:  "001_create_items",
+			UpSQL: `CREATE TABLE items (id INTEGER PRIMARY KEY)`,
+			UpFunc: func(ctx context.Context, _ *sql.DB) error {
+				close(inUpFunc)
+				select {
+				case <-resume:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			},
+		},
+		{
+			ID:    2,
+			Name:  "002_add_label_column",
+			UpSQL: `ALTER TABLE items ADD COLUMN label TEXT DEFAULT ''`,
+			UpFunc: func(_ context.Context, _ *sql.DB) error {
+				secondUpFuncCalled.Store(true)
+				return nil
+			},
+		},
+	}
+	migrations2 := []Migration{
+		{
+			ID:    1,
+			Name:  "001_create_items",
+			UpSQL: `CREATE TABLE items (id INTEGER PRIMARY KEY)`,
+		},
+		{
+			ID:    2,
+			Name:  "002_add_label_column",
+			UpSQL: `ALTER TABLE items ADD COLUMN label TEXT DEFAULT ''`,
+		},
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- NewMigrationManagerWithMigrations(db1, migrations1).RunPendingMigrations(ctx)
+	}()
+
+	select {
+	case <-inUpFunc:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for first handle to enter UpFunc")
+	}
+
+	// Second handle sees migration 1 already committed and applies migration 2.
+	require.NoError(t, NewMigrationManagerWithMigrations(db2, migrations2).RunPendingMigrations(ctx))
+
+	close(resume)
+	select {
+	case err := <-errCh:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for first handle to finish migrations")
+	}
+
+	assert.False(t, secondUpFuncCalled.Load(), "already-applied migration UpFunc must not run on first handle")
+
+	applied, err := NewMigrationManagerWithMigrations(db1, migrations2).GetAppliedMigrations(ctx)
+	require.NoError(t, err)
+	assert.Len(t, applied, 2)
 }
