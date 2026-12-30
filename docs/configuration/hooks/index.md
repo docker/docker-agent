@@ -781,6 +781,11 @@ Hook exit codes have special meaning:
 | `2`       | Blocking error — stop the operation    |
 | Other     | Failure — follows `on_error`; security guards fail closed |
 
+A `command` hook that exits `0` while a background process still holds its
+stdout or stderr open is also a failure: Docker Agent waits one second for them
+to close, then treats the run as an execution error. Redirect the output of
+background processes, for example `my-task >/dev/null 2>&1 &`.
+
 ## Per-hook options
 
 Hooks have a default timeout of 60 seconds. You can also give hooks a name, add environment variables, choose a working directory, and control how non-security hook failures behave:
