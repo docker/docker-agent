@@ -500,6 +500,11 @@ func (h *openAPIHandler) classifyParams(params openAPICallArgs) (string, url.Val
 			continue
 		}
 
+		// Some models (e.g. OpenAI) send null for optional parameters they leave out.
+		if value == nil {
+			continue
+		}
+
 		// Body parameter? (prefixed with "body_")
 		if after, ok := strings.CutPrefix(key, "body_"); ok {
 			bodyParams[after] = value

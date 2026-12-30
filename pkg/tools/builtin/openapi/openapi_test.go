@@ -2025,6 +2025,22 @@ func TestOpenAPIHandler_ForwardsArgumentsAsWritten(t *testing.T) {
 	}
 }
 
+func TestOpenAPIHandler_OmitsNullArguments(t *testing.T) {
+	t.Parallel()
+
+	var args openAPICallArgs
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"id": 1, "limit": null, "offset": 0, "all": false, "q": "",
+		"body_nickname": null, "body_age": 0, "body_sold": false, "body_note": ""
+	}`), &args))
+
+	path, query, body := (&openAPIHandler{path: "/items/{id}"}).classifyParams(args)
+
+	assert.Equal(t, "/items/1", path)
+	assert.Equal(t, url.Values{"offset": {"0"}, "all": {"false"}, "q": {""}}, query)
+	assert.Equal(t, map[string]any{"age": json.Number("0"), "sold": false, "note": ""}, body)
+}
+
 // The fetched spec picks the API server: a header read from the caller's
 // request reaches another origin than the spec's only when the operator lists
 // it, and never the origin a redirect leads to.
