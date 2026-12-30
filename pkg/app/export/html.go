@@ -488,8 +488,8 @@ func renderAssistantMessage(msg Message, toolResults map[string]string, showLabe
 		LabelName:        agentName,
 		LabelClasses:     "bg-tui-cyan/20 text-tui-cyan",
 		ShowLabel:        showLabel,
-		ChevronRightIcon: template.HTML(svgChevronRight), //nolint:gosec // constant SVG
-		ChevronDownIcon:  template.HTML(svgChevronDown),  //nolint:gosec // constant SVG
+		ChevronRightIcon: template.HTML(svgChevronRight),
+		ChevronDownIcon:  template.HTML(svgChevronDown),
 	}
 
 	// Reasoning content (if present)
@@ -544,9 +544,9 @@ func renderToolCall(name, args, result string) (string, error) {
 		Result:            result,
 		HasArguments:      args != "" && args != "{}" && args != "null",
 		HasResult:         result != "",
-		ChevronRightMuted: template.HTML(svgChevronRightMuted), //nolint:gosec // constant SVG
-		ChevronDownMuted:  template.HTML(svgChevronDownMuted),  //nolint:gosec // constant SVG
-		CheckCircle:       template.HTML(svgCheckCircle),       //nolint:gosec // constant SVG
+		ChevronRightMuted: template.HTML(svgChevronRightMuted),
+		ChevronDownMuted:  template.HTML(svgChevronDownMuted),
+		CheckCircle:       template.HTML(svgCheckCircle),
 	}
 
 	var buf bytes.Buffer

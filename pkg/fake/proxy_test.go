@@ -495,8 +495,8 @@ func TestGatedStreamCopy(t *testing.T) {
 					assert.True(t, rec.Flushed)
 					assert.Equal(t, []string{first}, events)
 					select {
-					case <-done:
-						t.Fatal("stream finished before the gate was released")
+					case err := <-done:
+						t.Fatalf("stream finished before the gate was released: %v", err)
 					default:
 					}
 

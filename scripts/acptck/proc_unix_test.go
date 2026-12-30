@@ -144,9 +144,11 @@ func TestRun_IgnoresStaleLeaseForUnrelatedSessionLeader(t *testing.T) {
 	require.NoError(t, unrelated.Start())
 
 	unrelatedPID := unrelated.Process.Pid
-	unrelatedDone := make(chan error, 1)
+	var unrelatedErr error
+	unrelatedDone := make(chan struct{})
 	go func() {
-		unrelatedDone <- unrelated.Wait()
+		defer close(unrelatedDone)
+		unrelatedErr = unrelated.Wait()
 	}()
 	t.Cleanup(func() {
 		_ = syscall.Kill(-unrelatedPID, syscall.SIGKILL)
@@ -174,8 +176,8 @@ func TestRun_IgnoresStaleLeaseForUnrelatedSessionLeader(t *testing.T) {
 	// The unrelated session leader must still be alive: cleanup must ignore
 	// stale lease files whose flock is not held.
 	select {
-	case err := <-unrelatedDone:
-		t.Fatalf("unrelated session leader %d was terminated by stale lease cleanup: %v", unrelatedPID, err)
+	case <-unrelatedDone:
+		t.Fatalf("unrelated session leader %d was terminated by stale lease cleanup: %v", unrelatedPID, unrelatedErr)
 	default:
 	}
 	assert.NoError(t, syscall.Kill(unrelatedPID, 0), "unrelated session leader %d must remain running", unrelatedPID)

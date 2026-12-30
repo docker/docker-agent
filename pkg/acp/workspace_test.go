@@ -317,8 +317,8 @@ func TestStopWaitsForSessionConstruction(t *testing.T) {
 		go func() { stopped <- a.Stop(t.Context()) }()
 		synctest.Wait()
 		select {
-		case <-stopped:
-			t.Fatal("Stop returned while a session was being constructed")
+		case err := <-stopped:
+			t.Fatalf("Stop returned while a session was being constructed: %v", err)
 		default:
 		}
 		close(release)
@@ -346,8 +346,8 @@ func TestCloseSessionDrainsBeforeStoppingToolsets(t *testing.T) {
 		synctest.Wait()
 		assert.Zero(t, ts.stops.Load())
 		select {
-		case <-stopped:
-			t.Fatal("Stop overlooked a closing session")
+		case err := <-stopped:
+			t.Fatalf("Stop overlooked a closing session: %v", err)
 		default:
 		}
 		close(rt.release)

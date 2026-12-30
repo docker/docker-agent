@@ -427,14 +427,14 @@ func TestLoadCancellationAndCloseJoinReplay(t *testing.T) {
 				}
 				synctest.Wait()
 				select {
-				case <-loaded:
-					t.Fatal("load returned before blocked write joined")
+				case err := <-loaded:
+					t.Fatalf("load returned before blocked write joined: %v", err)
 				default:
 				}
 				if mode != "request" {
 					select {
-					case <-closed:
-						t.Fatal("close returned before replay joined")
+					case err := <-closed:
+						t.Fatalf("close returned before replay joined: %v", err)
 					default:
 					}
 				}
