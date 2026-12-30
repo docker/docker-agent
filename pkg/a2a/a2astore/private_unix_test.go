@@ -15,6 +15,7 @@ import (
 // TestStoreFilesAreOwnerOnly checks a pre-existing permissive directory and
 // database are tightened, and that sidecars are private while SQLite is open.
 func TestStoreFilesAreOwnerOnly(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dir := filepath.Join(t.TempDir(), "a2a")
 	require.NoError(t, os.Mkdir(dir, 0o755))
@@ -50,6 +51,7 @@ func TestStoreFilesAreOwnerOnly(t *testing.T) {
 }
 
 func TestNewRejectsSymlinkedDir(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	target := filepath.Join(base, "target")
 	require.NoError(t, os.Mkdir(target, 0o755))

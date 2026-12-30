@@ -67,12 +67,14 @@ func runTeam(t *testing.T, rootStreams ...func() *mockStream) (final string, roo
 }
 
 func TestBugControlNoSubAgent(t *testing.T) {
+	t.Parallel()
 	final, calls := runTeam(t, func() *mockStream { return answerStream("root final answer") })
 	assert.EqualValues(t, 1, calls)
 	assert.Contains(t, final, "root final answer")
 }
 
 func TestBugSubAgentStopDoesNotEndTask(t *testing.T) {
+	t.Parallel()
 	final, calls := runTeam(t, transferStream, func() *mockStream { return answerStream("root final answer") })
 	assert.EqualValues(t, 2, calls, "root must be called again with the helper's result")
 	assert.Contains(t, final, "root final answer")
@@ -80,6 +82,7 @@ func TestBugSubAgentStopDoesNotEndTask(t *testing.T) {
 
 // One agent, no sub-agents: a skill with "context: fork" runs in a sub-session.
 func TestBugForkSkillStopDoesNotEndTask(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	file := filepath.Join(dir, "SKILL.md")
 	require.NoError(t, os.WriteFile(file, []byte("---\nname: review\ndescription: review\ncontext: fork\n---\nReview it.\n"), 0o600))
@@ -113,6 +116,7 @@ func TestBugForkSkillStopDoesNotEndTask(t *testing.T) {
 }
 
 func TestChildModelErrorDoesNotEndTask(t *testing.T) {
+	t.Parallel()
 	rootModel := &scriptedModel{mockProvider: mockProvider{id: modelsdev.NewID("test", "mock-model")}, streams: []func() *mockStream{
 		transferStream, func() *mockStream { return answerStream("root final answer") },
 	}}

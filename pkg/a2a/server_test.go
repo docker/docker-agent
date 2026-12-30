@@ -71,7 +71,7 @@ func TestRun_StopsOnContextCancel(t *testing.T) {
 	ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 
-	sessionDB := filepath.Join(t.TempDir(), "session.db")
+	sessionDB := newTestSessionDB(t)
 
 	done := make(chan error, 1)
 	go func() {
@@ -92,7 +92,7 @@ func TestRun_StopsOnContextCancel(t *testing.T) {
 		}
 		defer resp.Body.Close()
 		return resp.StatusCode == http.StatusOK
-	}, 30*time.Second, 20*time.Millisecond, "A2A server never started serving")
+	}, 30*time.Second, 5*time.Millisecond, "A2A server never started serving")
 
 	cancel()
 
@@ -127,7 +127,7 @@ func TestRun_LoopbackHostGuard(t *testing.T) {
 			ln, err := lc.Listen(ctx, "tcp4", tc.listenAddr)
 			require.NoError(t, err)
 
-			sessionDB := filepath.Join(t.TempDir(), "session.db")
+			sessionDB := newTestSessionDB(t)
 			done := make(chan error, 1)
 			go func() {
 				defer ln.Close()
