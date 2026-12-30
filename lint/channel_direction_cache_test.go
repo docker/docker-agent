@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"go/token"
 	"go/types"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/dgageot/rubocop-go/prog"
@@ -76,8 +74,7 @@ func TestChannelDirectionEscapeTypeCache(t *testing.T) {
 
 func TestChannelDirectionRepeatedEscapes(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	for name, src := range map[string]string{
+	program := loadProgramInMemory(t, map[string]string{
 		"go.mod": "module example.test\n\ngo 1.27\n",
 		"a_escape.go": `package p
 func escape(b Box) any { return b }
@@ -88,17 +85,13 @@ func directional(c chan int) { <-c }
  type Box struct { C chan int; Next *Box }
  func build(c chan int) Box { <-c; return Box{C: c} }
 `,
-	} {
-		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(src), 0o600))
-	}
-	program, err := prog.LoadDir(dir, "./...")
-	require.NoError(t, err)
+	})
 	first := &prog.Pass{Cop: ChannelDirection, Program: program}
-	ChannelDirection.Check(first)
+	analyzeChannelDirections(first, program.Packages)
 	require.Len(t, first.Offenses(), 1)
 	assert.Contains(t, first.Offenses()[0].Message, "parameter c can be receive-only")
 	assert.Equal(t, 4, first.Offenses()[0].Pos.Line)
 	second := &prog.Pass{Cop: ChannelDirection, Program: program}
-	ChannelDirection.Check(second)
+	analyzeChannelDirections(second, program.Packages)
 	assert.Equal(t, first.Offenses(), second.Offenses())
 }
