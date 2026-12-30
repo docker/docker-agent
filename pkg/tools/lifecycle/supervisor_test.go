@@ -1529,3 +1529,136 @@ func TestSupervisor_CrashLoopStopWinningRaceReportsStopped(t *testing.T) {
 			"Stop winning the race must leave the supervisor Stopped, not clobbered back to Failed")
 	})
 }
+
+type funcConnector struct {
+	fn func(context.Context) (lifecycle.Session, error)
+}
+
+func (c *funcConnector) Connect(ctx context.Context) (lifecycle.Session, error) {
+	return c.fn(ctx)
+}
+
+func TestSupervisor_StopInterruptsBackoffAndReconnect(t *testing.T) {
+	t.Parallel()
+
+	t.Run("interrupts restart backoff sleep immediately", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			sess := newFakeSession()
+			var connects atomic.Int32
+			conn := &funcConnector{fn: func(context.Context) (lifecycle.Session, error) {
+				if connects.Add(1) == 1 {
+					return sess, nil
+				}
+				return newFakeSession(), nil
+			}}
+
+			sup := lifecycle.New("backoff-stop", conn, lifecycle.Policy{
+				Restart: lifecycle.RestartOnFailure,
+				Backoff: lifecycle.Backoff{Initial: 30 * time.Second, Max: 30 * time.Second},
+			})
+
+			assert.NilError(t, sup.Start(t.Context()))
+			sess.waitParked(t)
+
+			// Trigger disconnect so watcher enters 30s backoff sleep.
+			sess.fail(errors.New("disconnect"))
+			synctest.Wait()
+
+			waitErrCh := make(chan error, 1)
+			go func() {
+				waitErrCh <- sup.RestartAndWaitIf(t.Context(), 30*time.Second, nil)
+			}()
+			synctest.Wait()
+
+			stopCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			start := time.Now()
+			assert.NilError(t, sup.Stop(stopCtx))
+			assert.ErrorIs(t, <-waitErrCh, lifecycle.ErrNotStarted)
+			assert.Equal(t, time.Duration(0), time.Since(start))
+			assert.Equal(t, int32(1), connects.Load())
+			assert.Equal(t, lifecycle.StateStopped, sup.State().State)
+			assert.NilError(t, sup.State().LastError)
+		})
+	})
+
+	for _, maxAttempts := range []int{5, 1} {
+		t.Run(fmt.Sprintf("cancels in-flight reconnect without clobbering stopped state (maxAttempts=%d)", maxAttempts), func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				firstSess := newFakeSession()
+				nextSess := newFakeSession()
+				connectEntered := make(chan struct{})
+				connectCanceled := make(chan struct{})
+				shutdownEntered := make(chan struct{})
+				var shutdownOnce sync.Once
+				releaseConnect := make(chan struct{})
+				var releaseOnce sync.Once
+				release := func() { releaseOnce.Do(func() { close(releaseConnect) }) }
+				defer release()
+
+				var connects atomic.Int32
+				var onFailedCalls atomic.Int32
+				conn := &funcConnector{fn: func(ctx context.Context) (lifecycle.Session, error) {
+					switch connects.Add(1) {
+					case 1:
+						return firstSess, nil
+					case 2:
+						close(connectEntered)
+						select {
+						case <-ctx.Done():
+							close(connectCanceled)
+						case <-releaseConnect:
+							return nil, errors.New("test cleanup")
+						}
+						// Wait until Stop has published StateStopped and entered Shutdown
+						// so the canceled reconnect error lands strictly after StateStopped.
+						select {
+						case <-shutdownEntered:
+						case <-releaseConnect:
+						}
+						return nil, ctx.Err()
+					default:
+						return nextSess, nil
+					}
+				}}
+
+				sup := lifecycle.New("reconnect-stop", conn, lifecycle.Policy{
+					Restart:     lifecycle.RestartOnFailure,
+					MaxAttempts: maxAttempts,
+					Backoff:     lifecycle.Backoff{Initial: time.Millisecond, Max: time.Millisecond},
+					OnFailed:    func(error) { onFailedCalls.Add(1) },
+					Shutdown: func(_ context.Context, teardown func() error) error {
+						shutdownOnce.Do(func() { close(shutdownEntered) })
+						return teardown()
+					},
+				})
+
+				assert.NilError(t, sup.Start(t.Context()))
+				firstSess.waitParked(t)
+
+				firstSess.fail(errors.New("disconnect"))
+				<-connectEntered
+
+				stopCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				assert.NilError(t, sup.Stop(stopCtx))
+				<-connectCanceled
+				assert.NilError(t, sup.Stop(t.Context()))
+
+				st := sup.State()
+				assert.Equal(t, lifecycle.StateStopped, st.State)
+				assert.NilError(t, st.LastError)
+				assert.Equal(t, 0, st.RestartCount)
+				assert.Equal(t, int32(0), onFailedCalls.Load())
+
+				// Confirm supervisor can start and stop cleanly again afterward.
+				assert.NilError(t, sup.Start(t.Context()))
+				nextSess.waitParked(t)
+				assert.NilError(t, sup.Stop(t.Context()))
+				assert.Equal(t, lifecycle.StateStopped, sup.State().State)
+			})
+		})
+	}
+}
