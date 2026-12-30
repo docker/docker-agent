@@ -2,7 +2,6 @@ package config
 
 import (
 	"fmt"
-	"os"
 	"testing"
 
 	"github.com/goccy/go-yaml"
@@ -13,10 +12,7 @@ import (
 
 func TestStreamIdleTimeoutSchema(t *testing.T) {
 	t.Parallel()
-	data, err := os.ReadFile(schemaFile)
-	require.NoError(t, err)
-	schema, err := gojsonschema.NewSchema(gojsonschema.NewBytesLoader(data))
-	require.NoError(t, err)
+	schema := compiledAgentSchema(t)
 	for _, field := range []string{"runtime:\n  stream_idle_timeout: %s\n", "models:\n  x:\n    provider: openai\n    model: gpt\n    stream_idle_timeout: %s\n"} {
 		for _, tc := range []struct {
 			value string
