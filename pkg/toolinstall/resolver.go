@@ -95,14 +95,16 @@ func safeInstall(ctx context.Context, command, version string, install installFu
 
 // doInstall performs the actual package resolution and installation.
 func doInstall(ctx context.Context, command, versionRef string) (string, error) {
+	return doInstallWithRegistry(ctx, SharedRegistry(), command, versionRef)
+}
+
+func doInstallWithRegistry(ctx context.Context, registry *Registry, command, versionRef string) (string, error) {
 	// Re-check bin dir under singleflight — another goroutine may have
 	// just finished installing while we were waiting.
 	binPath := filepath.Join(BinDir(), executableName(command))
 	if info, err := os.Stat(binPath); err == nil && isExecutable(info) {
 		return binPath, nil
 	}
-
-	registry := SharedRegistry()
 
 	pkg, version, err := lookupPackage(ctx, registry, command, versionRef)
 	if err != nil {

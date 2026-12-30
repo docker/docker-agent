@@ -5,6 +5,7 @@ package fzfalgo_test
 import (
 	"fmt"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -139,35 +140,53 @@ func posString(pos *[]int) string {
 func requireParity(t *testing.T, cases []corpusCase) {
 	t.Helper()
 
-	// Reused across calls on purpose: the backtrace guards against reading
-	// stale slab data, and reuse is what makes stale data exist.
-	sized := slabs{ours: fzfutil.MakeSlab(100*1024, 2048), theirs: util.MakeSlab(100*1024, 2048)}
-	// Too small for most inputs, so N*M > cap(I16) falls back to V1
-	tiny := slabs{ours: fzfutil.MakeSlab(64, 8), theirs: util.MakeSlab(64, 8)}
+	workers := min(runtime.GOMAXPROCS(0), len(cases))
+	if workers < 1 {
+		return
+	}
+	shardSize := (len(cases) + workers - 1) / workers
 
-	for _, c := range cases {
-		require.Equal(t, c.theirs.IsBytes(), c.ours.IsBytes())
-		require.Equal(t, c.theirs.MayFoldToAscii(), c.ours.MayFoldToASCII())
-		require.Equal(t, c.theirs.Length(), c.ours.Length())
+	for w := range workers {
+		start := w * shardSize
+		if start >= len(cases) {
+			break
+		}
+		shard := cases[start:min(start+shardSize, len(cases))]
 
-		for _, caseSensitive := range []bool{false, true} {
-			for _, normalize := range []bool{false, true} {
-				for _, forward := range []bool{false, true} {
-					for _, withPos := range []bool{false, true} {
-						requireSameMatch(t, c, caseSensitive, normalize, forward, withPos, slabs{})
-						requireSameMatch(t, c, caseSensitive, normalize, forward, withPos, sized)
-						requireSameMatch(t, c, caseSensitive, normalize, forward, withPos, tiny)
+		t.Run(fmt.Sprintf("shard-%d", w), func(t *testing.T) {
+			t.Parallel()
+
+			// Reused across calls on purpose: the backtrace guards against reading
+			// stale slab data, and reuse is what makes stale data exist.
+			sized := slabs{ours: fzfutil.MakeSlab(100*1024, 2048), theirs: util.MakeSlab(100*1024, 2048)}
+			// Too small for most inputs, so N*M > cap(I16) falls back to V1
+			tiny := slabs{ours: fzfutil.MakeSlab(64, 8), theirs: util.MakeSlab(64, 8)}
+
+			for _, c := range shard {
+				require.Equal(t, c.theirs.IsBytes(), c.ours.IsBytes())
+				require.Equal(t, c.theirs.MayFoldToAscii(), c.ours.MayFoldToASCII())
+				require.Equal(t, c.theirs.Length(), c.ours.Length())
+
+				for _, caseSensitive := range []bool{false, true} {
+					for _, normalize := range []bool{false, true} {
+						for _, forward := range []bool{false, true} {
+							for _, withPos := range []bool{false, true} {
+								requireSameMatch(t, c, caseSensitive, normalize, forward, withPos, slabs{})
+								requireSameMatch(t, c, caseSensitive, normalize, forward, withPos, sized)
+								requireSameMatch(t, c, caseSensitive, normalize, forward, withPos, tiny)
+							}
+						}
 					}
 				}
 			}
-		}
+		})
 	}
 }
 
 // Init mutates package state on both sides, so the schemes run in a fixed
 // order inside one test: uninitialized first, as pkg/fuzzy uses it.
 func TestFuzzyMatchV2ParityWithUpstream(t *testing.T) {
-	cases := randomCorpus(rand.New(rand.NewPCG(0x66_7a_66, 0x74_65_73_74)), 1500)
+	cases := randomCorpus(rand.New(rand.NewPCG(0x66_7a_66, 0x74_65_73_74)), parityCorpusSize)
 
 	t.Run("uninitialized", func(t *testing.T) {
 		requireParity(t, cases)

@@ -47,13 +47,10 @@ var topLevelConfigKeys = map[string]bool{
 func TestDocYAMLSnippetsAreValid(t *testing.T) {
 	t.Parallel()
 
-	schemaData, err := os.ReadFile(schemaFile)
-	require.NoError(t, err)
-	schema, err := gojsonschema.NewSchema(gojsonschema.NewBytesLoader(schemaData))
-	require.NoError(t, err)
+	schema := compiledAgentSchema(t)
 
 	snippetCount := 0
-	err = filepath.WalkDir("../../docs", func(path string, d fs.DirEntry, err error) error {
+	err := filepath.WalkDir("../../docs", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
