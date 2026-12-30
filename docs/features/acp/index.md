@@ -171,6 +171,10 @@ Cancellation takes precedence, and responses wait until runtime events have full
 
 Fatal root-runtime failures return JSON-RPC internal error `-32603` with `data.sessionId`, `data.runtimeCode`, and `data.error`. Budget termination is reported this way as `budget_exceeded`, not confused with an output-token or iteration limit. Diagnostic updates may already have streamed before the error response. Missing prompt/resume/load sessions return `-32002` (resource not found); invalid workspace parameters return `-32602` (invalid params).
 
+## Session Notices
+
+A client that sends a `clientCapabilities.session.notices` object (`{}` is enough) in `initialize` receives live runtime warnings, `/compact` warnings, and model fallbacks as `notice` session updates with `severity: "warning"`, a plain-text `title`, and an optional `description`. Other clients receive them as `agent_message_chunk` text. Errors are not sent as notices, and `session/load` does not replay notices.
+
 ## Steering
 
 A new `session/prompt` cancels the running turn. To add to a running turn without cancelling it, send a `_session/steering` request. This is the same extension that [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp) implements. `initialize` advertises it as `_meta.steering.supported: true`.
@@ -361,7 +365,7 @@ Message chunks carry agent-generated `messageId` values. Chunks and rich-content
 
 Logical IDs are stored with messages and survive SQLite persistence and JSON round-trips. ACP derives opaque display UUIDs from the owning session, logical message, and content/thought channel. Persisted messages therefore keep their display IDs across active and cold `session/load`, while copied messages in a different owning session have different IDs. Nested histories use each child's owning session, not the root notification destination. User input is identified by the agent; the pinned SDK's obsolete draft `session/prompt.messageId` and response `userMessageId` fields are not adopted or echoed.
 
-Older messages without logical IDs receive deterministic replay IDs based on their owning session and original history position. Those IDs remain stable only while the history's positions remain unchanged. Warnings, command results, and other transient display notices receive fresh IDs; replayed stored errors have position-based IDs and are not correlated to their original live notices. IDs do not guarantee durability: store failures and interrupted child output that was never persisted cannot be recovered by replay. Tool-call invocation IDs remain separate, opaque, and fresh during replay.
+Older messages without logical IDs receive deterministic replay IDs based on their owning session and original history position. Those IDs remain stable only while the history's positions remain unchanged. Command results, other transient display messages, and warnings sent as message chunks receive fresh IDs; replayed stored errors have position-based IDs and are not correlated to their original live notices. IDs do not guarantee durability: store failures and interrupted child output that was never persisted cannot be recovered by replay. Tool-call invocation IDs remain separate, opaque, and fresh during replay.
 
 Tool calls also expose the exact programmatic `name`, separately from their human-readable `title`, on starts, permission requests, updates, and known completions. Client MCP names remain generation-specific aliases; names do not confer permission or transfer approvals. Unknown orphan names and invalid/oversized names are omitted, not guessed or truncated. Historical names do not enable replay of stored tool arguments or derived locations.
 
