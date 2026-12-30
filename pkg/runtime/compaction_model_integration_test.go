@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
@@ -206,7 +207,11 @@ func TestRunStream_CompactionFiresAtEffectiveContextLimit(t *testing.T) {
 		rt, err := NewLocalRuntime(t.Context(), tm, WithSessionCompaction(true), WithModelStore(store))
 		require.NoError(t, err)
 
-		sess := session.New(session.WithUserMessage("Hi"))
+		sess := session.New(session.WithMessages([]session.Item{
+			session.NewMessageItem(session.UserMessage("earlier question")),
+			session.NewMessageItem(&session.Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "earlier answer"}}),
+			session.NewMessageItem(session.UserMessage("Hi")),
+		}))
 		sess.InputTokens = seeded
 
 		assert.Positive(t, countCompactionStarts(drainRunStream(t, rt, sess)),
@@ -221,7 +226,11 @@ func TestRunStream_CompactionFiresAtEffectiveContextLimit(t *testing.T) {
 		rt, err := NewLocalRuntime(t.Context(), tm, WithSessionCompaction(true), WithModelStore(store))
 		require.NoError(t, err)
 
-		sess := session.New(session.WithUserMessage("Hi"))
+		sess := session.New(session.WithMessages([]session.Item{
+			session.NewMessageItem(session.UserMessage("earlier question")),
+			session.NewMessageItem(&session.Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "earlier answer"}}),
+			session.NewMessageItem(session.UserMessage("Hi")),
+		}))
 		sess.InputTokens = seeded
 
 		assert.Zero(t, countCompactionStarts(drainRunStream(t, rt, sess)),

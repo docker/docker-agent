@@ -555,7 +555,12 @@ func TestCompactionWaitsForPendingObserverWrites(t *testing.T) {
 		root := agent.New("root", "test", agent.WithModel(prov))
 		rt := newNativeRuntime(t, root, WithSessionStore(store), WithSessionCompaction(true))
 		t.Cleanup(func() { require.NoError(t, rt.Close()) })
-		sess := session.New(session.WithUserMessage("already compacted"))
+		sess := session.New(session.WithMessages([]session.Item{
+			session.NewMessageItem(session.UserMessage("earlier question")),
+			session.NewMessageItem(&session.Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "earlier answer"}}),
+		}))
+		require.NoError(t, store.AddSession(t.Context(), sess.Clone()))
+		sess.AddMessage(session.UserMessage("already compacted"))
 		sess.SetUsage(95_000, 0)
 		observed := rt.RunStream(t.Context(), sess)
 		finished := make(chan struct{})
@@ -576,10 +581,10 @@ func TestCompactionWaitsForPendingObserverWrites(t *testing.T) {
 
 		saved, err := store.GetSession(t.Context(), sess.ID)
 		require.NoError(t, err)
-		require.GreaterOrEqual(t, len(saved.Messages), 2)
-		require.True(t, saved.Messages[0].IsMessage(), "the user message must precede the summary")
-		assert.Equal(t, "already compacted", saved.Messages[0].Message.Message.Content)
-		assert.Equal(t, "native summary", saved.Messages[1].Summary)
+		require.GreaterOrEqual(t, len(saved.Messages), 4)
+		require.True(t, saved.Messages[2].IsMessage(), "the user message must precede the summary")
+		assert.Equal(t, "already compacted", saved.Messages[2].Message.Message.Content)
+		assert.Equal(t, "native summary", saved.Messages[3].Summary)
 	})
 }
 

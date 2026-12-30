@@ -11,6 +11,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/compaction"
 	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/runtime/compactor"
 	"github.com/docker/docker-agent/pkg/session"
@@ -27,6 +28,7 @@ func TestBackgroundCompactionOverlapsAndPreservesTail(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, rt.Close()) })
 	sess := nativeTestSession()
+	sess.AddMessage(&session.Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "latest answer"}})
 	sess.ParentID = "parent-session"
 	sess.NonInteractive = true
 	sess.ExcludedTools = []string{"excluded"}
@@ -166,7 +168,7 @@ func TestBackgroundCompactionLLMAndPersistence(t *testing.T) {
 	b := &backgroundCompaction{done: done, cancel: jobCancel, snapshot: snapshot, agent: root}
 	go func() {
 		defer close(done)
-		b.result = rt.compaction.generate(ctx, snapshot, root, "", compactionReasonThreshold, b)
+		b.result = rt.compaction.generate(ctx, snapshot, root, "", compactionReasonThreshold, b, 0, compaction.Estimator{})
 	}()
 	<-done
 	require.NotNil(t, b.result)
@@ -202,6 +204,7 @@ func TestBackgroundCompactionScalesWithBlockingThreshold(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, rt.Close()) })
 
 		sess := nativeTestSession()
+		sess.AddMessage(&session.Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "latest answer"}})
 		c := newCompactionController(&rt.compaction, sess, EventSinkFunc(func(Event) {}), &userconfig.Settings{
 			BackgroundCompaction:          true,
 			BackgroundCompactionThreshold: 80,
@@ -235,6 +238,7 @@ func TestBackgroundCompactionScalesWithBlockingThreshold(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, rt.Close()) })
 
 		sess := nativeTestSession()
+		sess.AddMessage(&session.Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "latest answer"}})
 		c := newCompactionController(&rt.compaction, sess, EventSinkFunc(func(Event) {}), &userconfig.Settings{
 			BackgroundCompaction:          true,
 			BackgroundCompactionThreshold: 70,

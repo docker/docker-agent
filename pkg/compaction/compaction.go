@@ -348,11 +348,19 @@ func heuristicMessageTokens(msg *chat.Message) int64 {
 // the kept window on a user/assistant turn, we guarantee the kept
 // suffix begins on a clean conversational turn.
 func SplitIndexForKeep(messages []chat.Message, maxTokens int64) int {
+	return SplitIndexForKeepWithEstimator(messages, maxTokens, NewSliceEstimator(messages))
+}
+
+// SplitIndexForKeepWithEstimator is like [SplitIndexForKeep] but sizes
+// messages with a caller-supplied [Estimator] instead of recalibrating on
+// messages. A zero-value estimator falls back to [NewSliceEstimator].
+func SplitIndexForKeepWithEstimator(messages []chat.Message, maxTokens int64, estimator Estimator) int {
 	if len(messages) == 0 {
 		return 0
 	}
-
-	estimator := NewSliceEstimator(messages)
+	if estimator.scale <= 0 {
+		estimator = NewSliceEstimator(messages)
+	}
 	var tokens int64
 	lastValidBoundary := len(messages)
 	for i := range slices.Backward(messages) {

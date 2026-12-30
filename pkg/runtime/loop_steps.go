@@ -529,18 +529,17 @@ func (sr *streamRun) resolveTurnModel(ctx context.Context) (provider.Provider, m
 
 func (sr *streamRun) prepareModelTurn(ctx context.Context, entering bool, contextLimit int64) bool {
 	if entering {
-		sr.ls.compaction.BeforeTurn(ctx, sr.agent, contextLimit)
-
 		// Drain steer messages queued while idle or before the first model call.
 		if steered := sr.r.drainAndEmitSteered(ctx, sr.sess, sr.agent, sr.sink); steered.drained {
 			sr.ls.RetryOf = ""
 			if sr.r.applySteering(ctx, sr.sess, sr.agent, sr.ls, steered, sr.sink) {
 				return false
 			}
-			sr.ls.compaction.AfterMessages(ctx, sr.agent, contextLimit, steered.messageCountBefore)
 			// The run has new input: where it stands is no longer what is on record.
 			sr.recorded = false
 		}
+
+		sr.ls.compaction.BeforeTurn(ctx, sr.agent, contextLimit)
 
 		// Proactive compaction may have exhausted the budget since the first check.
 		if sr.r.enforceBudget(ctx, sr.sess, sr.agent, sr.sink) == iterationStop {

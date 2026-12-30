@@ -74,16 +74,26 @@ func summaryTokenBudget(contextLimit int64) int64 {
 }
 
 // keepTokenBudget returns the verbatim-keep budget for a compaction,
-// scaled to the context window so that the kept tail plus the summary
-// always leave the post-compaction session well under the compaction
-// threshold. A non-positive contextLimit (hook-supplied summaries may
-// run without a resolvable model definition) falls back to the
-// unscaled policy.
-func keepTokenBudget(contextLimit int64) int64 {
-	if contextLimit <= 0 {
-		return maxKeepTokens
+// scaled to the context window so that the kept tail plus summaryTokens
+// and any reserved tokens for preserved trailing messages fit within
+// keepLimit. A non-positive keepLimit (hook-supplied summaries may run
+// without a resolvable model definition) falls back to the unscaled policy.
+func keepTokenBudget(keepLimit, summaryTokens, reserveTokens int64) int64 {
+	budget := int64(maxKeepTokens)
+	if keepLimit > 0 {
+		budget = min(budget, keepLimit/5)
 	}
-	return min(maxKeepTokens, contextLimit/5)
+	if keepLimit <= 0 {
+		if reserveTokens > 0 {
+			return max(0, budget-reserveTokens)
+		}
+		return budget
+	}
+	if summaryTokens <= 0 && reserveTokens <= 0 {
+		return budget
+	}
+	available := keepLimit - max(summaryTokens, 0) - max(reserveTokens, 0)
+	return max(0, min(budget, available))
 }
 
 // Result is the structural outcome of running a compaction strategy.
@@ -146,6 +156,20 @@ type LLMArgs struct {
 	// Required: zero is rejected, since the LLM strategy needs a real
 	// number to work with.
 	ContextLimit int64
+	// ReserveTokens is the estimated token size of preserved trailing
+	// messages (such as a pending user prompt excluded from compaction)
+	// that will remain in the prompt alongside the summary and kept tail.
+	// When positive, the kept-tail budget is reduced so summary + kept
+	// tail + reserved tokens stay within the context window.
+	ReserveTokens int64
+	// KeepContextLimit optionally caps the context window used to size
+	// the kept-tail budget when the conversation model has a smaller
+	// window than the summary model. Zero falls back to ContextLimit.
+	KeepContextLimit int64
+	// Estimator optionally supplies the token estimator used to size the
+	// kept tail so it matches the scale used to compute ReserveTokens.
+	// Zero value recalibrates on the compaction input.
+	Estimator compaction.Estimator
 	// RunAgent runs the synthesized compaction agent against the
 	// synthesized child session. Required.
 	RunAgent RunAgent
@@ -233,6 +257,12 @@ func RunLLM(ctx context.Context, args LLMArgs) (result *Result, err error) {
 
 	compactionAgent := agent.New(args.Agent.Name(), "", agent.WithModel(summaryModel), agent.WithStreamIdleTimeout(args.Agent.StreamIdleTimeout()))
 
+	keepLimit := args.ContextLimit
+	if args.KeepContextLimit > 0 && args.KeepContextLimit < keepLimit {
+		keepLimit = args.KeepContextLimit
+	}
+	keepBudget := keepTokenBudget(keepLimit, summaryTokenBudget(args.ContextLimit), args.ReserveTokens)
+
 	// conversationBudget caps the conversation handed to the summarizer;
 	// zero means "whatever fits ContextLimit".
 	var (
@@ -243,7 +273,7 @@ func RunLLM(ctx context.Context, args LLMArgs) (result *Result, err error) {
 		overflowErr        error
 	)
 	for attempt := 0; ; attempt++ {
-		messages, firstKeptEntry, conversationTokens := extractMessages(args.Session, compactionAgent, args.ContextLimit, args.AdditionalPrompt, conversationBudget)
+		messages, firstKeptEntry, conversationTokens := extractMessages(args.Session, compactionAgent, args.ContextLimit, keepBudget, args.Estimator, args.AdditionalPrompt, conversationBudget)
 
 		// The first and last entries are the synthesized compaction
 		// system/user prompts; anything between them is the conversation to
@@ -346,9 +376,17 @@ func runUsage(sess *session.Session, seedLen int) (string, chat.Usage) {
 // a hook supplies its own summary so the kept-tail policy stays
 // consistent across the two strategies.
 func ComputeFirstKeptEntry(sess *session.Session, contextLimit int64) int {
+	return ComputeFirstKeptEntryWithReserve(sess, contextLimit, summaryTokenBudget(contextLimit), 0, compaction.Estimator{})
+}
+
+// ComputeFirstKeptEntryWithReserve is like [ComputeFirstKeptEntry] but
+// reduces the kept-tail budget to leave room for summaryTokens and
+// reserveTokens of preserved trailing messages (such as a pending user
+// prompt), sizing the kept tail with estimator when non-zero.
+func ComputeFirstKeptEntryWithReserve(sess *session.Session, contextLimit, summaryTokens, reserveTokens int64, estimator compaction.Estimator) int {
 	messages, sessIndices, itemCount := sess.CompactionInput()
 	messages = builtins.BoundToolMessages(messages)
-	return firstKeptSessionIndex(sessIndices, itemCount, compaction.SplitIndexForKeep(messages, keepTokenBudget(contextLimit)))
+	return firstKeptSessionIndex(sessIndices, itemCount, compaction.SplitIndexForKeepWithEstimator(messages, keepTokenBudget(contextLimit, summaryTokens, reserveTokens), estimator))
 }
 
 // extractMessages returns the messages to send to the compaction
@@ -368,11 +406,11 @@ func ComputeFirstKeptEntry(sess *session.Session, contextLimit int64) int {
 // are dropped from the front of the to-compact list to make room. A
 // positive conversationBudget tightens that budget further. The third
 // return value is the estimated size of the conversation actually sent.
-func extractMessages(sess *session.Session, _ *agent.Agent, contextLimit int64, additionalPrompt string, conversationBudget int64) ([]chat.Message, int, int64) {
+func extractMessages(sess *session.Session, _ *agent.Agent, contextLimit, keepBudget int64, keepEstimator compaction.Estimator, additionalPrompt string, conversationBudget int64) ([]chat.Message, int, int64) {
 	messages, sessIndices, itemCount := sess.CompactionInput()
 	messages = builtins.BoundToolMessages(messages)
 
-	splitIdx := compaction.SplitIndexForKeep(messages, keepTokenBudget(contextLimit))
+	splitIdx := compaction.SplitIndexForKeepWithEstimator(messages, keepBudget, keepEstimator)
 	firstKeptEntry := firstKeptSessionIndex(sessIndices, itemCount, splitIdx)
 	messages = messages[:splitIdx]
 
