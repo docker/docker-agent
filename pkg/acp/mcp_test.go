@@ -21,7 +21,6 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
-	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/permissions"
@@ -110,7 +109,7 @@ func clientServerSpec(t *testing.T, name, value string) acpsdk.McpServer {
 // Callers must defer Stop so subprocesses exit before TempDir cleanup runs.
 func clientMCPAgent(t *testing.T) *Agent {
 	t.Helper()
-	a := NewAgent(nil, &config.RuntimeConfig{}, session.NewInMemorySessionStore())
+	a := NewAgent(nil, testRuntimeConfig(), session.NewInMemorySessionStore())
 	a.team = team.New()
 	a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 		model := &mockProvider{id: modelsdev.NewID("test", "mcp")}
@@ -377,7 +376,7 @@ func TestClientMCPSwapRetiresOldHandlersAtPublication(t *testing.T) {
 func TestClientMCPCleanupFailureBlocksQueuedPrompt(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		a := NewAgent(nil, nil, session.NewInMemorySessionStore())
+		a := NewAgent(nil, testRuntimeConfig(), session.NewInMemorySessionStore())
 		a.team = team.New()
 		s := &Session{id: "failed", sess: session.New(), rt: &fakeRuntime{}}
 		_, _, err := registerTestSession(t.Context(), a, s)
@@ -519,7 +518,7 @@ func TestClientMCPLongToolNamesDispatchExactly(t *testing.T) {
 
 func TestClientMCPFailedSessionRejectsAlreadyAdmittedResume(t *testing.T) {
 	t.Parallel()
-	a := NewAgent(nil, nil, session.NewInMemorySessionStore())
+	a := NewAgent(nil, testRuntimeConfig(), session.NewInMemorySessionStore())
 	a.team = team.New()
 	s := &Session{id: "failed", sess: session.New(), rt: &fakeRuntime{}, clientMCP: &clientMCPTools{}}
 	_, _, err := registerTestSession(t.Context(), a, s)

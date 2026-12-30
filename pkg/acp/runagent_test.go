@@ -191,12 +191,13 @@ func (s *escapingMediaStream) Recv() (chat.MessageStreamResponse, error) {
 func (*escapingMediaStream) Close() {}
 
 func TestPrompt_EscapingGeneratedMediaCompletesWithoutElicitation(t *testing.T) {
+	t.Parallel()
 	workspace := t.TempDir()
 	external := filepath.Join(t.TempDir(), "cat.png")
 	store := session.NewInMemorySessionStore()
 	root := agentpkg.New("root", "You are a test agent", agentpkg.WithModel(&escapingMediaProvider{requested: external}))
 	rt, err := runtime.New(t.Context(), team.New(team.WithAgents(root)),
-		runtime.WithSessionCompaction(false), runtime.WithSessionStore(store))
+		runtime.WithSessionCompaction(false), runtime.WithSessionStore(store), runtime.WithModelStore(testEmptyModelsStore))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, rt.Close()) })
 	rt.(runtime.ElicitationRequestSubscriber).OnElicitationRequest(func(runtime.Event) { t.Error("generated media escape must not elicit") })
@@ -1037,7 +1038,7 @@ func TestRunAgent_AlwaysAllowKeepsOtherToolsGated(t *testing.T) {
 			tools.Tool{Name: "allowed_tool", Parameters: map[string]any{"type": "object"}, Handler: handler},
 			tools.Tool{Name: "other_tool", Parameters: map[string]any{"type": "object"}, Handler: handler},
 		))
-		rt, err := runtime.New(t.Context(), team.New(team.WithAgents(root)), runtime.WithSessionCompaction(false))
+		rt, err := runtime.New(t.Context(), team.New(team.WithAgents(root)), runtime.WithSessionCompaction(false), runtime.WithModelStore(testEmptyModelsStore))
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, rt.Close()) })
 

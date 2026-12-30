@@ -4,7 +4,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -17,12 +16,12 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/promptattach"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 )
 
@@ -102,10 +101,8 @@ func TestPromptAudioProviderFilteringPersistenceAndCache(t *testing.T) {
 			require.NoError(t, err)
 			c.Store(promptattach.AudioNote, "cached text-only answer")
 			root := agent.New("root", "test", agent.WithModel(prov), agent.WithCache(c))
-			store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-			require.NoError(t, err)
-			defer func() { require.NoError(t, store.Close()) }()
-			rt, err := runtime.New(t.Context(), team.New(team.WithAgents(root)), runtime.WithSessionStore(store), runtime.WithSessionCompaction(false))
+			store := sqlitestoretest.OpenMemory(t)
+			rt, err := runtime.New(t.Context(), team.New(team.WithAgents(root)), runtime.WithSessionStore(store), runtime.WithSessionCompaction(false), runtime.WithModelStore(testEmptyModelsStore))
 			require.NoError(t, err)
 			defer func() { require.NoError(t, rt.Close()) }()
 			a, s, _ := newPromptTestAgent(t, &fakeRuntime{})
@@ -158,9 +155,7 @@ func TestPromptAudioProviderFilteringPersistenceAndCache(t *testing.T) {
 
 func TestAudioCapabilityAndColdLoadReplay(t *testing.T) {
 	t.Parallel()
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, store.Close()) }()
+	store := sqlitestoretest.OpenMemory(t)
 	a := clientMCPAgent(t)
 	a.team = nil
 	a.agentSource = config.NewBytesSource("test", nil)
@@ -232,7 +227,7 @@ func TestAudioReplayBoundsAndExclusions(t *testing.T) {
 func TestPromptAudioWireToProvider(t *testing.T) {
 	t.Parallel()
 	prov := &audioTestProvider{contentTestProvider: contentTestProvider{mockProvider: mockProvider{id: modelsdev.NewID("test", "audio")}}, audio: true}
-	rt, err := runtime.New(t.Context(), team.New(team.WithAgents(agent.New("root", "test", agent.WithModel(prov)))), runtime.WithSessionCompaction(false))
+	rt, err := runtime.New(t.Context(), team.New(team.WithAgents(agent.New("root", "test", agent.WithModel(prov)))), runtime.WithSessionCompaction(false), runtime.WithModelStore(testEmptyModelsStore))
 	require.NoError(t, err)
 	defer func() { require.NoError(t, rt.Close()) }()
 	a, _, _ := newPromptTestAgent(t, rt)

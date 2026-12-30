@@ -9,7 +9,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/agent"
-	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
@@ -21,7 +20,7 @@ func TestResumeUsesCurrentLimits(t *testing.T) {
 	store := session.NewInMemorySessionStore()
 	saved := session.New(session.WithWorkingDir(t.TempDir()), session.WithMaxIterations(50))
 	require.NoError(t, store.AddSession(t.Context(), saved))
-	a := NewAgent(nil, &config.RuntimeConfig{}, store)
+	a := NewAgent(nil, testRuntimeConfig(), store)
 	a.team = team.New()
 	a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 		root := agent.New("root", "", agent.WithModel(&mockProvider{id: modelsdev.NewID("test", "limits")}),

@@ -108,7 +108,7 @@ func TestPromptModelFinishReasons(t *testing.T) {
 						{Choices: []chat.MessageStreamChoice{{FinishReason: finish}}, Usage: usage},
 					}}
 					prov := &mockProvider{id: modelsdev.NewID("test", "finish"), stream: stream}
-					rt, err := runtime.New(t.Context(), team.New(team.WithAgents(agent.New("root", "test", agent.WithModel(prov)))), runtime.WithSessionCompaction(false))
+					rt, err := runtime.New(t.Context(), team.New(team.WithAgents(agent.New("root", "test", agent.WithModel(prov)))), runtime.WithSessionCompaction(false), runtime.WithModelStore(testEmptyModelsStore))
 					require.NoError(t, err)
 					t.Cleanup(func() { require.NoError(t, rt.Close()) })
 					a, _, _ := newPromptTestAgent(t, rt)
@@ -242,7 +242,7 @@ func (*failureProvider) CreateChatCompletionStream(context.Context, []chat.Messa
 func TestPromptFatalModelError(t *testing.T) {
 	t.Parallel()
 	prov := &failureProvider{mockProvider{id: modelsdev.NewID("test", "failure")}}
-	rt, err := runtime.New(t.Context(), team.New(team.WithAgents(agent.New("root", "test", agent.WithModel(prov)))), runtime.WithSessionCompaction(false))
+	rt, err := runtime.New(t.Context(), team.New(team.WithAgents(agent.New("root", "test", agent.WithModel(prov)))), runtime.WithSessionCompaction(false), runtime.WithModelStore(testEmptyModelsStore))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, rt.Close()) })
 	a, _, peer := newPromptTestAgent(t, rt)
@@ -271,7 +271,7 @@ func TestPromptIterationLimitOutcome(t *testing.T) {
 						return tools.ResultSuccess("done"), nil
 					},
 				}))
-				rt, err := runtime.New(t.Context(), team.New(team.WithAgents(root)), runtime.WithSessionCompaction(false))
+				rt, err := runtime.New(t.Context(), team.New(team.WithAgents(root)), runtime.WithSessionCompaction(false), runtime.WithModelStore(testEmptyModelsStore))
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, rt.Close()) })
 				f := newRunAgentFixtureWithPermissions(t, &fakeRuntime{}, &captureWriter{}, func(req acpsdk.RequestPermissionRequest) any {
@@ -321,7 +321,7 @@ func TestPromptFinalFollowupOverridesEarlierFinishReason(t *testing.T) {
 					{Choices: []chat.MessageStreamChoice{{FinishReason: chat.FinishReasonStop}}},
 				}},
 			}}
-			rt, err := runtime.New(t.Context(), team.New(team.WithAgents(agent.New("root", "test", agent.WithModel(prov)))), runtime.WithSessionCompaction(false))
+			rt, err := runtime.New(t.Context(), team.New(team.WithAgents(agent.New("root", "test", agent.WithModel(prov)))), runtime.WithSessionCompaction(false), runtime.WithModelStore(testEmptyModelsStore))
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, rt.Close()) })
 			require.NoError(t, rt.FollowUp(t.Context(), runtime.QueuedMessage{Content: "follow up"}))
@@ -395,7 +395,7 @@ func (p *recoveringOutcomeProvider) CreateChatCompletionStream(context.Context, 
 func TestPromptCompactionDiagnosticDoesNotOverrideRecovery(t *testing.T) {
 	t.Parallel()
 	prov := &recoveringOutcomeProvider{mockProvider: mockProvider{id: modelsdev.NewID("test", "recovery")}}
-	rt, err := runtime.New(t.Context(), team.New(team.WithAgents(agent.New("root", "test", agent.WithModel(prov)))), runtime.WithSessionCompaction(true))
+	rt, err := runtime.New(t.Context(), team.New(team.WithAgents(agent.New("root", "test", agent.WithModel(prov)))), runtime.WithSessionCompaction(true), runtime.WithModelStore(testEmptyModelsStore))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, rt.Close()) })
 	a, _, peer := newPromptTestAgent(t, rt)
@@ -413,7 +413,7 @@ func TestPromptNaturalStopAtIterationCap(t *testing.T) {
 		{Choices: []chat.MessageStreamChoice{{Delta: chat.MessageDelta{Content: "done"}}}},
 		{Choices: []chat.MessageStreamChoice{{FinishReason: chat.FinishReasonStop}}},
 	}}}
-	rt, err := runtime.New(t.Context(), team.New(team.WithAgents(agent.New("root", "test", agent.WithModel(prov)))), runtime.WithSessionCompaction(false))
+	rt, err := runtime.New(t.Context(), team.New(team.WithAgents(agent.New("root", "test", agent.WithModel(prov)))), runtime.WithSessionCompaction(false), runtime.WithModelStore(testEmptyModelsStore))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, rt.Close()) })
 	a, s, peer := newPromptTestAgent(t, rt)

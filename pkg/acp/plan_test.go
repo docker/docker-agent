@@ -77,7 +77,7 @@ func TestPromptTodoStorageClearsDisplayedPlan(t *testing.T) {
 		)
 	}
 	root := agent.New("root", "test", agent.WithModel(prov), agent.WithToolSets(todo.New(todo.WithStorage(storage))))
-	rt, err := runtime.New(t.Context(), team.New(team.WithAgents(root)), runtime.WithSessionCompaction(false))
+	rt, err := runtime.New(t.Context(), team.New(team.WithAgents(root)), runtime.WithSessionCompaction(false), runtime.WithModelStore(testEmptyModelsStore))
 	require.NoError(t, err)
 	defer func() { require.NoError(t, rt.Close()) }()
 	a, s, peer := newPromptTestAgent(t, rt)

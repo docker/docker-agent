@@ -3,6 +3,7 @@ package acp
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"os"
@@ -20,9 +21,9 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
-	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/config/types"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	"github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
@@ -75,7 +76,7 @@ func assertStrictCompactionUpdateWire(t *testing.T, payload map[string]any, want
 
 func initializeCompactionAgent(t *testing.T, store session.Store, wd string, loadTeam func(context.Context, string) (*teamloader.LoadResult, error), advertiseCompaction bool) (*Agent, *captureWriter) {
 	t.Helper()
-	a := NewAgent(nil, &config.RuntimeConfig{}, store)
+	a := NewAgent(nil, testRuntimeConfig(), store)
 	a.loadTeam = loadTeam
 	out := &captureWriter{}
 	captureReplay(t, a, out)
@@ -273,11 +274,7 @@ func TestCompactionLiveAndSQLiteReopenReplayOrderAndMatchingID(t *testing.T) {
 
 	openStore := func(t *testing.T) *session.SQLiteSessionStore {
 		t.Helper()
-		db, err := sqliteutil.OpenDB(t.Context(), dbPath)
-		require.NoError(t, err)
-		st, err := session.NewSQLiteSessionStoreFromDB(t.Context(), db)
-		require.NoError(t, err)
-		return st
+		return sqlitestoretest.OpenFile(t, dbPath)
 	}
 
 	prov := &scriptedCompactionProvider{
@@ -505,20 +502,30 @@ func TestCompactionResumeDoesNotReplay(t *testing.T) {
 	}
 }
 
+func openSeededCompactionSQLiteDB(t *testing.T, dbPath string) (*sql.DB, *session.SQLiteSessionStore) {
+	t.Helper()
+
+	sqlitestoretest.SeedFile(t, dbPath)
+	db, err := sqliteutil.OpenDB(t.Context(), dbPath)
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), "PRAGMA synchronous = OFF")
+	require.NoError(t, err)
+	store, err := session.NewSQLiteSessionStoreFromDB(t.Context(), db)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	return db, store
+}
+
 func TestCompactionLegacySQLiteRowsReplayStableOpaqueID(t *testing.T) {
 	t.Parallel()
 
 	dbPath := filepath.Join(t.TempDir(), "legacy-acp.db")
 	wd := t.TempDir()
-	db, err := sqliteutil.OpenDB(t.Context(), dbPath)
-	require.NoError(t, err)
-	store, err := session.NewSQLiteSessionStoreFromDB(t.Context(), db)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	db, store := openSeededCompactionSQLiteDB(t, dbPath)
 
 	sess := session.New(session.WithID("legacy-session-secret-id"), session.WithWorkingDir(wd))
 	require.NoError(t, store.AddSession(t.Context(), sess))
-	_, err = store.AddMessage(t.Context(), sess.ID, session.UserMessage("turn 1"))
+	_, err := store.AddMessage(t.Context(), sess.ID, session.UserMessage("turn 1"))
 	require.NoError(t, err)
 
 	// Insert pre-change plain summary row (compaction_id defaults to '').
@@ -600,11 +607,7 @@ func TestCompactionLegacySQLiteIDsSurviveDeletedChildSubsession(t *testing.T) {
 
 	dbPath := filepath.Join(t.TempDir(), "legacy-shift.db")
 	wd := t.TempDir()
-	db, err := sqliteutil.OpenDB(t.Context(), dbPath)
-	require.NoError(t, err)
-	store, err := session.NewSQLiteSessionStoreFromDB(t.Context(), db)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	db, store := openSeededCompactionSQLiteDB(t, dbPath)
 
 	sess := session.New(session.WithID("legacy-shift-root"), session.WithWorkingDir(wd))
 	child := session.New(session.WithID("legacy-shift-child"), session.WithWorkingDir(wd))
@@ -613,7 +616,7 @@ func TestCompactionLegacySQLiteIDsSurviveDeletedChildSubsession(t *testing.T) {
 	require.NoError(t, store.AddSession(t.Context(), sess))
 
 	// Insert two legacy summary rows after the child sub-session (compaction_id = '').
-	_, err = db.ExecContext(t.Context(),
+	_, err := db.ExecContext(t.Context(),
 		`INSERT INTO session_items (session_id, position, item_type, summary_text) VALUES (?, 1, 'summary', 'LEGACY_A')`,
 		sess.ID)
 	require.NoError(t, err)
@@ -919,7 +922,7 @@ func TestCompactionStalledTeardownWriteReleasesTurnAndWriter(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				wd := t.TempDir()
 				store := session.NewInMemorySessionStore()
-				a := NewAgent(nil, &config.RuntimeConfig{}, store)
+				a := NewAgent(nil, testRuntimeConfig(), store)
 				a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 					return &teamloader.LoadResult{Team: team.New()}, nil
 				}
@@ -1054,7 +1057,7 @@ func TestCompactionStalledTeardownWriteReleasesTurnAndWriter(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			wd := t.TempDir()
 			store := session.NewInMemorySessionStore()
-			a := NewAgent(nil, &config.RuntimeConfig{}, store)
+			a := NewAgent(nil, testRuntimeConfig(), store)
 			a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 				return &teamloader.LoadResult{Team: team.New()}, nil
 			}
@@ -1151,7 +1154,7 @@ func TestCompactionStalledTeardownWriteReleasesTurnAndWriter(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			wd := t.TempDir()
 			store := session.NewInMemorySessionStore()
-			a := NewAgent(nil, &config.RuntimeConfig{}, store)
+			a := NewAgent(nil, testRuntimeConfig(), store)
 			a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 				return &teamloader.LoadResult{Team: team.New()}, nil
 			}
@@ -1449,7 +1452,7 @@ func TestCompactionStalledEarlierFrameReleasesTurnByDeadline(t *testing.T) {
 			t.Parallel()
 			wd := t.TempDir()
 			store := session.NewInMemorySessionStore()
-			a := NewAgent(nil, &config.RuntimeConfig{}, store)
+			a := NewAgent(nil, testRuntimeConfig(), store)
 			a.compactionTeardownTimeout = 50 * time.Millisecond
 			a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 				return &teamloader.LoadResult{Team: team.New()}, nil
@@ -1594,7 +1597,7 @@ func TestCompactionLiveMarkerQueuedBehindEarlierFrameSurvivesCancel(t *testing.T
 			t.Parallel()
 			wd := t.TempDir()
 			store := session.NewInMemorySessionStore()
-			a := NewAgent(nil, &config.RuntimeConfig{}, store)
+			a := NewAgent(nil, testRuntimeConfig(), store)
 			a.compactionTeardownTimeout = 2 * time.Second
 			a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 				return &teamloader.LoadResult{Team: team.New()}, nil
@@ -1763,7 +1766,7 @@ func TestCompactionExpiredMarkerDoesNotFailHealthyConnection(t *testing.T) {
 	t.Parallel()
 
 	store := session.NewInMemorySessionStore()
-	a := NewAgent(nil, &config.RuntimeConfig{}, store)
+	a := NewAgent(nil, testRuntimeConfig(), store)
 	a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 		return &teamloader.LoadResult{Team: team.New()}, nil
 	}
@@ -1923,7 +1926,7 @@ func TestCompactionAbsentCapabilityDoesNotArmTeardownWatchdog(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		wd := t.TempDir()
 		store := session.NewInMemorySessionStore()
-		a := NewAgent(nil, &config.RuntimeConfig{}, store)
+		a := NewAgent(nil, testRuntimeConfig(), store)
 		a.compactionTeardownTimeout = 20 * time.Millisecond
 		a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 			return &teamloader.LoadResult{Team: team.New()}, nil

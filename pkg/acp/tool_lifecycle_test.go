@@ -159,7 +159,7 @@ func TestToolLifecycleRuntimeRejectAndPolicyDeny(t *testing.T) {
 				if mode != "unavailable" {
 					agent.WithTools(tool)(root)
 				}
-				rt, err := runtime.New(t.Context(), team.New(team.WithAgents(root)), runtime.WithSessionCompaction(false))
+				rt, err := runtime.New(t.Context(), team.New(team.WithAgents(root)), runtime.WithSessionCompaction(false), runtime.WithModelStore(testEmptyModelsStore))
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, rt.Close()) })
 				f := newRunAgentFixtureWithPermissions(t, &fakeRuntime{}, &captureWriter{}, func(acpsdk.RequestPermissionRequest) any { synctest.Wait(); return permissionSelected(mode) })
@@ -568,7 +568,7 @@ func TestToolLifecycleStreamsLiveOutputBeforeToolFinishes(t *testing.T) {
 		}}
 		root := agent.New("root", "test", agent.WithModel(prov), agent.WithRedactSecrets(false), agent.WithTools(tool))
 		tm := team.New(team.WithAgents(root))
-		rt, err := runtime.New(t.Context(), tm, runtime.WithSessionCompaction(false))
+		rt, err := runtime.New(t.Context(), tm, runtime.WithSessionCompaction(false), runtime.WithModelStore(testEmptyModelsStore))
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, rt.Close()) })
 
@@ -680,7 +680,7 @@ func TestToolLifecycleWithholdsLiveOutputForTransformJSON(t *testing.T) {
 			}),
 		)
 		tm := team.New(team.WithAgents(root))
-		rt, err := runtime.New(t.Context(), tm, runtime.WithSessionCompaction(false))
+		rt, err := runtime.New(t.Context(), tm, runtime.WithSessionCompaction(false), runtime.WithModelStore(testEmptyModelsStore))
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, rt.Close()) })
 
@@ -781,7 +781,7 @@ func TestToolLifecycleWithholdsLiveOutputWhenRedactSecretsApplies(t *testing.T) 
 				}}
 				root := agent.New("root", "test", tc.agentOpts(prov, tool)...)
 				tm := team.New(team.WithAgents(root))
-				rt, err := runtime.New(t.Context(), tm, runtime.WithSessionCompaction(false))
+				rt, err := runtime.New(t.Context(), tm, runtime.WithSessionCompaction(false), runtime.WithModelStore(testEmptyModelsStore))
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, rt.Close()) })
 
