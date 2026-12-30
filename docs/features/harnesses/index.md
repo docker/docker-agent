@@ -229,6 +229,10 @@ confirmed tiers for a configured `model` via `agy models`:
   effort switching is disabled rather than offering tiers the CLI would reject.
   Any `effort` set directly in YAML is still forwarded as `--effort`.
 
+## Working Directory
+
+The CLI runs in the session's working directory: the worktree of a `--worktree` run, the directory a resumed session was created in, or the directory of a TUI tab. If that directory no longer exists, the turn fails. The CLI never runs somewhere else instead.
+
 ## What Does NOT Work
 
 Harness agents bypass the Docker Agent model pipeline entirely. As a result:

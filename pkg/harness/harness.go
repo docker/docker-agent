@@ -112,5 +112,20 @@ func NonBlockingDiscovery(ctx context.Context) bool {
 	return nb
 }
 
+type workingDirKey struct{}
+
+// WithWorkingDir makes Run and Resume start the harness in dir instead of the
+// directory of the process. A Provider has to honor [WorkingDir].
+func WithWorkingDir(ctx context.Context, dir string) context.Context {
+	return context.WithValue(ctx, workingDirKey{}, dir)
+}
+
+// WorkingDir returns the directory set with [WithWorkingDir], or "" for the one
+// of the process.
+func WorkingDir(ctx context.Context) string {
+	dir, _ := ctx.Value(workingDirKey{}).(string)
+	return dir
+}
+
 // Factory builds the Provider for a harness configuration.
 type Factory func(cfg *latest.HarnessConfig) (Provider, error)

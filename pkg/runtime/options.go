@@ -133,7 +133,8 @@ func WithSessionStore(store session.Store) Opt {
 	}
 }
 
-// WithWorkingDir sets the working directory for hooks execution
+// WithWorkingDir sets the working directory for hooks execution, and for
+// harness agents in a session that has none
 func WithWorkingDir(dir string) Opt {
 	return func(r *LocalRuntime) {
 		r.workingDir = dir
