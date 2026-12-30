@@ -87,6 +87,42 @@ tasks:
     cmds:
       - CHECK_MODELS_DEV_LIVE=1 go test -count=1 -run TestExamplesAgainstLiveModelsDev ./pkg/config/
 
+  install-acp-tck:
+    desc: One-time networked setup for offline ACP v1 checks (downloads Go deps, builds docker-agent and acptck runner, installs pinned acp-tck v0.6.0 into .cache/acp-tck-venv; requires Python >= 3.14)
+    cmds:
+      - go mod download
+      - task: build
+      - mkdir -p .cache/bin
+      - go build -ldflags="-s -w" -o .cache/bin/acptck{{exeExt}} ./scripts/acptck
+      - |
+        set -eu
+        VENV_DIR=".cache/acp-tck-venv"
+        PIN="git+https://github.com/agentclientprotocol/acp-tck.git@9ac481c8f418471fe53cc3305990cba219f8345c"
+        mkdir -p .cache
+        if command -v uv >/dev/null 2>&1; then
+          uv venv --clear "$VENV_DIR"
+          uv pip install --python "$VENV_DIR" "$PIN"
+        else
+          python3 -m venv --clear "$VENV_DIR"
+          if [ -f "$VENV_DIR/Scripts/python.exe" ]; then
+            VENV_PY="$VENV_DIR/Scripts/python.exe"
+          else
+            VENV_PY="$VENV_DIR/bin/python"
+          fi
+          "$VENV_PY" -m pip install --upgrade pip
+          "$VENV_PY" -m pip install "$PIN"
+        fi
+
+  check-acp-tck:
+    desc: Run offline ACP v1 compatibility check using pre-built .cache/bin/acptck, ./bin/docker-agent, and pre-installed acp-tck (no network or Go toolchain access)
+    cmds:
+      - |
+        if [ ! -f ".cache/bin/acptck{{exeExt}}" ]; then
+          echo "acptck runner not built at .cache/bin/acptck{{exeExt}}; run 'task install-acp-tck' once with network access first." >&2
+          exit 2
+        fi
+        ./.cache/bin/acptck{{exeExt}} --binary ./bin/docker-agent{{exeExt}} {{.CLI_ARGS}}
+
   check-plan-cross:
     desc: Cross-compile the plan storage and host plans packages for every file-lock build-tag variant (plus the plan-consuming CLI and TUI packages on windows)
     cmds:
