@@ -8,6 +8,5 @@
   "token_env_vars": [
     "OAKLM_API_KEY"
   ],
-  "models_dev_absent": true,
-  "priority": 500
+  "models_dev_absent": true
 }

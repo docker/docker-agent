@@ -8,7 +8,7 @@ canonical: https://docs.docker.com/ai/docker-agent/providers/oaklm/
 
 ## Overview
 
-[OakLM](https://oaklm.com) is an OpenAI-compatible inference API for text models
+[OakLM](https://oaklm.com) is an OpenAI-compatible inference API for models
 such as DeepSeek, GLM, Kimi, Gemini, Qwen, MiniMax, Grok and Mistral. It passes
 each request to a company that runs the model, so that company also receives
 your prompts. See [OakLM's privacy policy](https://oaklm.com/privacy) before you
@@ -75,8 +75,8 @@ Use an ID from the response unchanged as the `model` value, for example
 [model page](https://oaklm.com/models) lists all of them.
 
 Docker Agent does not import context limits or attachment capabilities for
-OakLM models. All OakLM models are text-only, so image and PDF attachments are
-dropped, with a warning logged once per model.
+OakLM models. Most OakLM models read images, but Docker Agent drops image and
+PDF attachments for them, with a warning logged once per model.
 
 ## How It Works
 
