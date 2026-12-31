@@ -2025,6 +2025,27 @@ func TestOpenAPIHandler_ForwardsArgumentsAsWritten(t *testing.T) {
 	}
 }
 
+func TestOpenAPIHandler_PreservesNullInPatchBody(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPatch, r.Method)
+		assert.Empty(t, r.URL.RawQuery)
+		assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		assert.JSONEq(t, `{"nickname":null}`, string(body))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+
+	h := &openAPIHandler{baseURL: server.URL, path: "/users/1", method: http.MethodPatch, allowPrivateIPs: true}
+	var args openAPICallArgs
+	require.NoError(t, json.Unmarshal([]byte(`{"limit":null,"body_nickname":null}`), &args))
+	_, err := h.callTool(t.Context(), args)
+	require.NoError(t, err)
+}
+
 func TestOpenAPITool_NullArguments(t *testing.T) {
 	t.Parallel()
 
