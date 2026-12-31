@@ -86,9 +86,9 @@ Use an ID from the response unchanged as the `model` value, for example
 
 Docker Agent does not import context limits or attachment capabilities for
 OakLM models. By default it treats them as text-only and drops attachments, with
-a warning logged once per model. Most OakLM models read images, and the
-[model page](https://oaklm.com/models) names the ones that do not. For a model
-that does, set `capabilities: {image: true}` on the named model, as above, to
+a warning logged once per model. Most OakLM models read images. The
+[OakLM docs](https://oaklm.com/docs) name the ones that do not, and the model list
+above shows it under `input_modalities`. For a model that reads images, set `capabilities: {image: true}` on the named model, as above, to
 keep image attachments. Leave `pdf` off, because the API does not accept PDF
 files. See
 [Attachment Capability Overrides](../../configuration/models/index.md#attachment-capability-overrides).
