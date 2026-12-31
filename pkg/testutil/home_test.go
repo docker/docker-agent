@@ -190,3 +190,43 @@ func TestSetenvRestoresUnsetVariable(t *testing.T) {
 	_, set := os.LookupEnv(name)
 	assert.False(t, set)
 }
+
+func TestSetHomeIsolatesState(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	paths.SetRoot("")
+
+	home := t.TempDir()
+	SetHome(t, home)
+
+	assert.Equal(t, home, os.Getenv("HOME"))
+	assert.Equal(t, home, os.Getenv("USERPROFILE"))
+	for _, name := range xdgVariables {
+		assert.Empty(t, os.Getenv(name), name)
+	}
+	requireInsideHome(t, home, paths.GetConfigDir())
+	requireInsideHome(t, home, paths.GetDataDir())
+	requireInsideHome(t, home, paths.GetCacheDir())
+}
+
+func TestRunWithTempHomeClearsXDGConfigAndData(t *testing.T) {
+	useHome(t)
+	config := t.TempDir()
+	data := t.TempDir()
+	cache := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", config)
+	t.Setenv("XDG_DATA_HOME", data)
+	t.Setenv("XDG_CACHE_HOME", cache)
+
+	RunWithTempHome(func() int {
+		assert.Empty(t, os.Getenv("XDG_CONFIG_HOME"))
+		assert.Empty(t, os.Getenv("XDG_DATA_HOME"))
+		assert.NotEqual(t, cache, os.Getenv("XDG_CACHE_HOME"))
+		return 0
+	})
+
+	assert.Equal(t, config, os.Getenv("XDG_CONFIG_HOME"))
+	assert.Equal(t, data, os.Getenv("XDG_DATA_HOME"))
+	assert.Equal(t, cache, os.Getenv("XDG_CACHE_HOME"))
+}
