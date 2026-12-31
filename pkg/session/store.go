@@ -495,13 +495,15 @@ func (s *InMemorySessionStore) AddSubSession(_ context.Context, parentSessionID 
 // Messages are stored separately. Compaction computes cost from the new summary.
 func (s *Session) storeSnapshotLocked(cost float64) *Session {
 	return &Session{
-		ID:                  s.ID,
-		Origin:              s.Origin,
-		Title:               s.Title,
-		titleSource:         normalizeTitleSource(s.Title, s.titleSource),
-		titleVersion:        s.titleVersion,
-		titleAutoAttempts:   s.titleAutoAttempts,
-		titleRefined:        s.titleRefined,
+		ID:     s.ID,
+		Origin: s.Origin,
+		Title:  s.Title,
+		titleMeta: titleMetadata{
+			source:       normalizeTitleSource(s.Title, s.titleMeta.source),
+			version:      s.titleMeta.version,
+			autoAttempts: s.titleMeta.autoAttempts,
+			refined:      s.titleMeta.refined,
+		},
 		CreatedAt:           s.CreatedAt,
 		ToolsApproved:       s.ToolsApproved,
 		SafetyPolicy:        s.SafetyPolicy,
@@ -518,8 +520,9 @@ func (s *Session) storeSnapshotLocked(cost float64) *Session {
 		Permissions:         s.Permissions.Clone(),
 		Attributes:          maps.Clone(s.Attributes),
 		AgentModelOverrides: cloneStringMap(s.AgentModelOverrides),
+		modelOverrideRev:    maps.Clone(s.modelOverrideRev),
 		CustomModelsUsed:    slices.Clone(s.CustomModelsUsed),
-		InstructionContext:  cloneInstructionContext(s.InstructionContext),
+		InstructionContext:  s.InstructionContext.Clone(),
 		ParentID:            s.ParentID,
 	}
 }
@@ -628,18 +631,19 @@ type SQLiteSessionStore struct {
 // sessionSelectColumns is the canonical SELECT list for the sessions table.
 // The column order matches what scanSession expects; all read paths use this
 // constant so that adding a column requires updating exactly one place.
-const sessionSelectColumns = `id, origin, tools_approved, safety_policy, input_tokens, output_tokens, title, title_source, title_version, title_auto_attempts, title_refined, cost, send_user_message, max_iterations, working_dir, created_at, starred, permissions, agent_model_overrides, custom_models_used, thinking, parent_id, instruction_context, attributes`
+const sessionSelectColumns = `id, origin, tools_approved, safety_policy, input_tokens, output_tokens, title, title_source, title_version, title_auto_attempts, title_refined, cost, send_user_message, max_iterations, working_dir, created_at, starred, permissions, agent_model_overrides, agent_model_override_revs, custom_models_used, thinking, parent_id, instruction_context, attributes`
 
 // sessionPersistedFields holds the encoded form of a Session's JSON-bearing
 // columns plus the SQL representation of parent_id (nil for the empty
 // string, which keeps the foreign key constraint happy).
 type sessionPersistedFields struct {
-	PermissionsJSON         string
-	AgentModelOverridesJSON string
-	CustomModelsUsedJSON    string
-	InstructionContextJSON  string
-	AttributesJSON          string
-	ParentID                any // string or nil
+	PermissionsJSON            string
+	AgentModelOverridesJSON    string
+	AgentModelOverrideRevsJSON string
+	CustomModelsUsedJSON       string
+	InstructionContextJSON     string
+	AttributesJSON             string
+	ParentID                   any // string or nil
 }
 
 // sessionPersistedFieldsOf marshals the JSON-bearing columns of session and
@@ -674,6 +678,15 @@ func sessionPersistedFieldsOf(session *Session) (sessionPersistedFields, error) 
 			return f, err
 		}
 		f.AgentModelOverridesJSON = string(overridesBytes)
+	}
+
+	f.AgentModelOverrideRevsJSON = "{}"
+	if len(session.modelOverrideRev) > 0 {
+		revsBytes, err := json.Marshal(session.modelOverrideRev)
+		if err != nil {
+			return f, err
+		}
+		f.AgentModelOverrideRevsJSON = string(revsBytes)
 	}
 
 	f.CustomModelsUsedJSON = "[]"
@@ -854,32 +867,33 @@ func scanSession(scanner interface {
 },
 ) (*Session, error) {
 	var (
-		sess                    Session
-		safetyPolicy            sql.NullString
-		titleSource             string
-		workingDir              sql.NullString
-		permissionsJSON         sql.NullString
-		parentID                sql.NullString
-		agentModelOverridesJSON string
-		customModelsUsedJSON    string
-		instructionContextJSON  sql.NullString
-		attributesJSON          sql.NullString
-		createdAtStr            string
-		thinking                bool // discarded
+		sess                       Session
+		safetyPolicy               sql.NullString
+		titleSource                string
+		workingDir                 sql.NullString
+		permissionsJSON            sql.NullString
+		parentID                   sql.NullString
+		agentModelOverridesJSON    string
+		agentModelOverrideRevsJSON string
+		customModelsUsedJSON       string
+		instructionContextJSON     sql.NullString
+		attributesJSON             sql.NullString
+		createdAtStr               string
+		thinking                   bool // discarded
 	)
 
 	err := scanner.Scan(
 		&sess.ID, &sess.Origin, &sess.ToolsApproved, &safetyPolicy, &sess.InputTokens, &sess.OutputTokens,
-		&sess.Title, &titleSource, &sess.titleVersion, &sess.titleAutoAttempts, &sess.titleRefined,
+		&sess.Title, &titleSource, &sess.titleMeta.version, &sess.titleMeta.autoAttempts, &sess.titleMeta.refined,
 		&sess.Cost, &sess.SendUserMessage, &sess.MaxIterations,
 		&workingDir, &createdAtStr, &sess.Starred, &permissionsJSON,
-		&agentModelOverridesJSON, &customModelsUsedJSON, &thinking, &parentID, &instructionContextJSON, &attributesJSON,
+		&agentModelOverridesJSON, &agentModelOverrideRevsJSON, &customModelsUsedJSON, &thinking, &parentID, &instructionContextJSON, &attributesJSON,
 	)
 	if err != nil {
 		return nil, err
 	}
 
-	sess.titleSource = normalizeTitleSource(sess.Title, TitleSource(titleSource))
+	sess.titleMeta.source = normalizeTitleSource(sess.Title, TitleSource(titleSource))
 
 	sess.CreatedAt = parseCreatedAt(createdAtStr)
 	sess.SafetyPolicy = SafetyPolicy(safetyPolicy.String)
@@ -897,6 +911,13 @@ func scanSession(scanner interface {
 		if err := json.Unmarshal([]byte(agentModelOverridesJSON), &sess.AgentModelOverrides); err != nil {
 			return nil, err
 		}
+	}
+
+	if agentModelOverrideRevsJSON != "" && agentModelOverrideRevsJSON != "{}" {
+		if err := json.Unmarshal([]byte(agentModelOverrideRevsJSON), &sess.modelOverrideRev); err != nil {
+			return nil, err
+		}
+		advanceModelOverrideRev(sess.modelOverrideRev)
 	}
 
 	if customModelsUsedJSON != "" && customModelsUsedJSON != "[]" {
@@ -960,6 +981,7 @@ type sessionItemRow struct {
 	model          string
 	usageJSON      string
 	unpriced       bool
+	compactionID   string
 }
 
 // loadSessionItems loads all items for a session from session_items.
@@ -967,7 +989,7 @@ type sessionItemRow struct {
 // resolving sub-sessions (q is s.db in both cases today).
 func (s *SQLiteSessionStore) loadSessionItems(ctx context.Context, q querier, sessionID string) ([]Item, error) {
 	rows, err := q.QueryContext(ctx,
-		`SELECT id, position, item_type, agent_name, message_json, implicit, subsession_id, summary_text, COALESCE(first_kept_entry, 0), cost, COALESCE(model, ''), COALESCE(usage_json, ''), unpriced
+		`SELECT id, position, item_type, agent_name, message_json, implicit, subsession_id, summary_text, COALESCE(first_kept_entry, 0), cost, COALESCE(model, ''), COALESCE(usage_json, ''), unpriced, COALESCE(compaction_id, '')
 		 FROM session_items WHERE session_id = ? ORDER BY position`, sessionID)
 	if err != nil {
 		return nil, err
@@ -979,7 +1001,7 @@ func (s *SQLiteSessionStore) loadSessionItems(ctx context.Context, q querier, se
 	var rawRows []sessionItemRow
 	for rows.Next() {
 		var row sessionItemRow
-		if err := rows.Scan(&row.id, &row.position, &row.itemType, &row.agentName, &row.messageJSON, &row.implicit, &row.subsessionID, &row.summaryText, &row.firstKeptEntry, &row.cost, &row.model, &row.usageJSON, &row.unpriced); err != nil {
+		if err := rows.Scan(&row.id, &row.position, &row.itemType, &row.agentName, &row.messageJSON, &row.implicit, &row.subsessionID, &row.summaryText, &row.firstKeptEntry, &row.cost, &row.model, &row.usageJSON, &row.unpriced, &row.compactionID); err != nil {
 			return nil, err
 		}
 		rawRows = append(rawRows, row)
@@ -1027,7 +1049,10 @@ func (s *SQLiteSessionStore) loadSessionItems(ctx context.Context, q querier, se
 			items = append(items, Item{SubSession: subSession})
 
 		case "summary":
-			item := Item{Summary: row.summaryText.String, FirstKeptEntry: row.firstKeptEntry, Cost: row.cost, Model: row.model, Unpriced: row.unpriced}
+			item := Item{CompactionID: row.compactionID, Summary: row.summaryText.String, FirstKeptEntry: row.firstKeptEntry, Cost: row.cost, Model: row.model, Unpriced: row.unpriced}
+			if row.compactionID == "" {
+				item.RowID = row.id
+			}
 			if row.usageJSON != "" {
 				var usage chat.Usage
 				if err := json.Unmarshal([]byte(row.usageJSON), &usage); err != nil {
@@ -1278,6 +1303,10 @@ func (s *SQLiteSessionStore) updateSessionTx(ctx context.Context, tx *sql.Tx, se
 	snapshot := session.storeSnapshotLocked(session.persistenceCostLocked())
 	session.mu.RUnlock()
 
+	if err := mergeNewerStoredModelOverridesTx(ctx, tx, snapshot); err != nil {
+		return err
+	}
+
 	fields, err := sessionPersistedFieldsOf(snapshot)
 	if err != nil {
 		return err
@@ -1288,9 +1317,9 @@ func (s *SQLiteSessionStore) updateSessionTx(ctx context.Context, tx *sql.Tx, se
 			id, origin, tools_approved, safety_policy, input_tokens, output_tokens,
 			title, title_source, title_version, title_auto_attempts, title_refined,
 			cost, send_user_message, max_iterations, working_dir, created_at, starred, permissions,
-			agent_model_overrides, custom_models_used, thinking, parent_id, instruction_context, attributes
+			agent_model_overrides, agent_model_override_revs, custom_models_used, thinking, parent_id, instruction_context, attributes
 		)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
 		   title = CASE
 		     WHEN sessions.title_source = 'manual' AND excluded.title_source != 'manual' THEN sessions.title
@@ -1318,6 +1347,7 @@ func (s *SQLiteSessionStore) updateSessionTx(ctx context.Context, tx *sql.Tx, se
 		   starred = excluded.starred,
 		   permissions = excluded.permissions,
 		   agent_model_overrides = excluded.agent_model_overrides,
+		   agent_model_override_revs = excluded.agent_model_override_revs,
 		   custom_models_used = excluded.custom_models_used,
 		   thinking = excluded.thinking,
 		   parent_id = excluded.parent_id,
@@ -1325,10 +1355,10 @@ func (s *SQLiteSessionStore) updateSessionTx(ctx context.Context, tx *sql.Tx, se
 		   attributes = excluded.attributes
 		 WHERE sessions.origin = excluded.origin`,
 		snapshot.ID, snapshot.Origin, snapshot.ToolsApproved, string(snapshot.SafetyPolicy), snapshot.InputTokens, snapshot.OutputTokens,
-		snapshot.Title, string(snapshot.titleSource), snapshot.titleVersion, snapshot.titleAutoAttempts, snapshot.titleRefined,
+		snapshot.Title, string(snapshot.titleMeta.source), snapshot.titleMeta.version, snapshot.titleMeta.autoAttempts, snapshot.titleMeta.refined,
 		snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations, snapshot.WorkingDir,
 		snapshot.CreatedAt.Format(time.RFC3339), snapshot.Starred, fields.PermissionsJSON, fields.AgentModelOverridesJSON,
-		fields.CustomModelsUsedJSON, false, fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON)
+		fields.AgentModelOverrideRevsJSON, fields.CustomModelsUsedJSON, false, fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON)
 	if err != nil {
 		return err
 	}
@@ -1625,30 +1655,79 @@ func subSessionItemKey(item Item) (string, error) {
 	return string(encoded), err
 }
 
-// addSessionTx inserts a session within a transaction.
-func (s *SQLiteSessionStore) addSessionTx(ctx context.Context, tx *sql.Tx, session *Session) error {
-	fields, err := sessionPersistedFieldsOf(session)
+// mergeNewerStoredModelOverridesTx preserves any per-agent model override
+// already committed in SQLite with a strictly higher revision than snapshot's
+// incoming revision (including agents absent from snapshot.modelOverrideRev),
+// so an out-of-order write cannot overwrite or erase a newer host selection.
+func mergeNewerStoredModelOverridesTx(ctx context.Context, tx *sql.Tx, snapshot *Session) error {
+	var existingOverridesJSON, existingRevsJSON string
+	err := tx.QueryRowContext(ctx,
+		`SELECT agent_model_overrides, agent_model_override_revs FROM sessions WHERE id = ? AND origin = ?`,
+		snapshot.ID, snapshot.Origin,
+	).Scan(&existingOverridesJSON, &existingRevsJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
+	if existingRevsJSON == "" || existingRevsJSON == "{}" {
+		return nil
+	}
+	var existingRevs map[string]uint64
+	if err := json.Unmarshal([]byte(existingRevsJSON), &existingRevs); err != nil {
+		return err
+	}
+	var existingOverrides map[string]string
+	if existingOverridesJSON != "" && existingOverridesJSON != "{}" {
+		if err := json.Unmarshal([]byte(existingOverridesJSON), &existingOverrides); err != nil {
+			return err
+		}
+	}
+	for name, existingRev := range existingRevs {
+		if existingRev <= snapshot.modelOverrideRev[name] {
+			continue
+		}
+		if snapshot.modelOverrideRev == nil {
+			snapshot.modelOverrideRev = make(map[string]uint64)
+		}
+		snapshot.modelOverrideRev[name] = existingRev
+		if ref, ok := existingOverrides[name]; ok {
+			if snapshot.AgentModelOverrides == nil {
+				snapshot.AgentModelOverrides = make(map[string]string)
+			}
+			snapshot.AgentModelOverrides[name] = ref
+		} else {
+			delete(snapshot.AgentModelOverrides, name)
+		}
+	}
+	return nil
+}
+
+// addSessionTx inserts a session within a transaction.
+func (s *SQLiteSessionStore) addSessionTx(ctx context.Context, tx *sql.Tx, session *Session) error {
 	session.mu.RLock()
-	cost := session.persistenceCostLocked()
-	titleState := session.titleStateLocked()
+	snapshot := session.storeSnapshotLocked(session.persistenceCostLocked())
 	session.mu.RUnlock()
+
+	fields, err := sessionPersistedFieldsOf(snapshot)
+	if err != nil {
+		return err
+	}
 
 	_, err = tx.ExecContext(ctx,
 		`INSERT INTO sessions (
 			id, origin, tools_approved, safety_policy, input_tokens, output_tokens,
 			title, title_source, title_version, title_auto_attempts, title_refined,
 			cost, send_user_message, max_iterations, working_dir, created_at, starred, permissions,
-			agent_model_overrides, custom_models_used, thinking, parent_id, instruction_context, attributes
+			agent_model_overrides, agent_model_override_revs, custom_models_used, thinking, parent_id, instruction_context, attributes
 		)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		session.ID, session.Origin, session.ToolsApproved, string(session.SafetyPolicy), session.InputTokens, session.OutputTokens,
-		titleState.Title, string(titleState.Source), titleState.Version, titleState.AutoAttempts, titleState.Refined,
-		cost, session.SendUserMessage, session.MaxIterations,
-		session.WorkingDir, session.CreatedAt.Format(time.RFC3339), session.Starred,
-		fields.PermissionsJSON, fields.AgentModelOverridesJSON, fields.CustomModelsUsedJSON, false,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		snapshot.ID, snapshot.Origin, snapshot.ToolsApproved, string(snapshot.SafetyPolicy), snapshot.InputTokens, snapshot.OutputTokens,
+		snapshot.Title, string(snapshot.titleMeta.source), snapshot.titleMeta.version, snapshot.titleMeta.autoAttempts, snapshot.titleMeta.refined,
+		snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations,
+		snapshot.WorkingDir, snapshot.CreatedAt.Format(time.RFC3339), snapshot.Starred,
+		fields.PermissionsJSON, fields.AgentModelOverridesJSON, fields.AgentModelOverrideRevsJSON, fields.CustomModelsUsedJSON, false,
 		fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON)
 	return err
 }
@@ -1685,9 +1764,9 @@ func (s *SQLiteSessionStore) addItemTx(ctx context.Context, tx *sql.Tx, sessionI
 			return err
 		}
 		_, err = tx.ExecContext(ctx,
-			`INSERT INTO session_items (session_id, position, item_type, summary_text, first_kept_entry, cost, model, usage_json, message_json, unpriced)
-			 VALUES (?, ?, 'summary', ?, ?, ?, ?, ?, ?, ?)`,
-			sessionID, position, item.Summary, item.FirstKeptEntry, item.Cost, item.Model, usageJSON, compactionJSON, item.Unpriced)
+			`INSERT INTO session_items (session_id, position, item_type, summary_text, first_kept_entry, cost, model, usage_json, message_json, unpriced, compaction_id)
+			 VALUES (?, ?, 'summary', ?, ?, ?, ?, ?, ?, ?, ?)`,
+			sessionID, position, item.Summary, item.FirstKeptEntry, item.Cost, item.Model, usageJSON, compactionJSON, item.Unpriced, item.CompactionID)
 		return err
 
 	case item.AuxiliaryUsage != nil:
@@ -1778,18 +1857,18 @@ func (s *SQLiteSessionStore) PersistCompaction(ctx context.Context, compacted *S
 			id, origin, tools_approved, safety_policy, input_tokens, output_tokens,
 			title, title_source, title_version, title_auto_attempts, title_refined,
 			cost, send_user_message, max_iterations, working_dir, created_at, starred, permissions,
-			agent_model_overrides, custom_models_used, thinking, parent_id, instruction_context, attributes
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			agent_model_overrides, agent_model_override_revs, custom_models_used, thinking, parent_id, instruction_context, attributes
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			input_tokens = excluded.input_tokens,
 			output_tokens = excluded.output_tokens,
 			cost = excluded.cost
 		WHERE sessions.origin = excluded.origin`,
 		snapshot.ID, snapshot.Origin, snapshot.ToolsApproved, string(snapshot.SafetyPolicy), snapshot.InputTokens, snapshot.OutputTokens,
-		snapshot.Title, string(snapshot.titleSource), snapshot.titleVersion, snapshot.titleAutoAttempts, snapshot.titleRefined,
+		snapshot.Title, string(snapshot.titleMeta.source), snapshot.titleMeta.version, snapshot.titleMeta.autoAttempts, snapshot.titleMeta.refined,
 		snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations, snapshot.WorkingDir,
 		snapshot.CreatedAt.Format(time.RFC3339), snapshot.Starred, fields.PermissionsJSON, fields.AgentModelOverridesJSON,
-		fields.CustomModelsUsedJSON, false, fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON)
+		fields.AgentModelOverrideRevsJSON, fields.CustomModelsUsedJSON, false, fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON)
 	if err != nil {
 		return err
 	}
@@ -1802,9 +1881,9 @@ func (s *SQLiteSessionStore) PersistCompaction(ctx context.Context, compacted *S
 	}
 
 	_, err = tx.ExecContext(ctx,
-		`INSERT INTO session_items (session_id, position, item_type, summary_text, first_kept_entry, cost, model, usage_json, message_json, unpriced)
-		 VALUES (?, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?), 'summary', ?, ?, ?, ?, ?, ?, ?)`,
-		snapshot.ID, snapshot.ID, item.Summary, item.FirstKeptEntry, item.Cost, item.Model, usageJSON, compactionJSON, item.Unpriced)
+		`INSERT INTO session_items (session_id, position, item_type, summary_text, first_kept_entry, cost, model, usage_json, message_json, unpriced, compaction_id)
+		 VALUES (?, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?), 'summary', ?, ?, ?, ?, ?, ?, ?, ?)`,
+		snapshot.ID, snapshot.ID, item.Summary, item.FirstKeptEntry, item.Cost, item.Model, usageJSON, compactionJSON, item.Unpriced, item.CompactionID)
 	if err != nil {
 		return err
 	}
@@ -1826,9 +1905,9 @@ func (s *SQLiteSessionStore) AddSummary(ctx context.Context, sessionID string, i
 		return err
 	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO session_items (session_id, position, item_type, summary_text, first_kept_entry, cost, model, usage_json, message_json, unpriced)
-		 VALUES (?, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?), 'summary', ?, ?, ?, ?, ?, ?, ?)`,
-		sessionID, sessionID, item.Summary, item.FirstKeptEntry, item.Cost, item.Model, usageJSON, compactionJSON, item.Unpriced)
+		`INSERT INTO session_items (session_id, position, item_type, summary_text, first_kept_entry, cost, model, usage_json, message_json, unpriced, compaction_id)
+		 VALUES (?, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?), 'summary', ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sessionID, sessionID, item.Summary, item.FirstKeptEntry, item.Cost, item.Model, usageJSON, compactionJSON, item.Unpriced, item.CompactionID)
 	if err != nil {
 		return err
 	}

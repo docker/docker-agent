@@ -30,15 +30,15 @@ func TestBackgroundAgentStatusPreservesForegroundState(t *testing.T) {
 			p.SetSize(140, 40)
 			_, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			p.msgCancel = cancel
-			p.working = working
+			p.run.msgCancel = cancel
+			p.run.working = working
 			p.queue.queued = []queuedMessage{{content: "queued"}}
 			for _, running := range []bool{true, false} {
 				handled, _ := p.handleRuntimeEvent(runtime.BackgroundAgentStatus("child", "worker", running))
 				require.True(t, handled)
-				assert.Equal(t, working, p.working)
-				assert.NotNil(t, p.msgCancel)
-				assert.Zero(t, p.streamDepth)
+				assert.Equal(t, working, p.run.working)
+				assert.NotNil(t, p.run.msgCancel)
+				assert.Zero(t, p.stream.depth)
 				assert.Len(t, p.queue.queued, 1)
 				assert.Equal(t, "root", ss.CurrentAgentName())
 				if running {

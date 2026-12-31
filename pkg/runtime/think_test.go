@@ -17,7 +17,6 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/httpclient"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/think"
@@ -84,9 +83,7 @@ func TestThinkRetentionReloadCloneFork(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "session.db")
 			store := session.NewInMemorySessionStore()
 			if kind == "sqlite" {
-				var err error
-				store, err = sqlitestore.New(t.Context(), path)
-				require.NoError(t, err)
+				store = openFileSQLiteStore(t, path)
 			}
 			prov := &queueProvider{streams: []chat.MessageStream{
 				thinkStream("first"), thinkStop(), thinkStream("second"), thinkStop(),
@@ -105,9 +102,7 @@ func TestThinkRetentionReloadCloneFork(t *testing.T) {
 			require.NoError(t, store.UpdateSession(t.Context(), stale))
 			if kind == "sqlite" {
 				require.NoError(t, store.Close())
-				var err error
-				store, err = sqlitestore.New(t.Context(), path)
-				require.NoError(t, err)
+				store = openFileSQLiteStore(t, path)
 			}
 			t.Cleanup(func() { require.NoError(t, store.Close()) })
 			reloaded, err := store.GetSession(t.Context(), sess.ID)
@@ -309,9 +304,7 @@ func TestThinkCodeModeDistinctInstances(t *testing.T) {
 
 func TestThinkParallelReloadedConversations(t *testing.T) {
 	t.Parallel()
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	store := openMemorySQLiteStore(t)
 	root := session.New(session.WithOrigin("a2a"), session.WithUserMessage("start"))
 	root.ToolsApproved = true
 	require.NoError(t, store.UpdateSession(t.Context(), root))
@@ -387,9 +380,7 @@ func TestThinkResumedChildDelegates(t *testing.T) {
 			t.Parallel()
 			store := session.NewInMemorySessionStore()
 			if kind == "sqlite" {
-				var err error
-				store, err = sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-				require.NoError(t, err)
+				store = openMemorySQLiteStore(t)
 			}
 			t.Cleanup(func() { require.NoError(t, store.Close()) })
 			recorded := &thinkRecordingStore{Store: store, roots: make(map[string]string)}
@@ -461,9 +452,7 @@ func TestThinkOverlappingConversationIsolation(t *testing.T) {
 			t.Parallel()
 			store := session.NewInMemorySessionStore()
 			if kind == "sqlite" {
-				var err error
-				store, err = sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-				require.NoError(t, err)
+				store = openMemorySQLiteStore(t)
 			}
 			t.Cleanup(func() { require.NoError(t, store.Close()) })
 			recorded := &thinkRecordingStore{Store: store, roots: make(map[string]string)}

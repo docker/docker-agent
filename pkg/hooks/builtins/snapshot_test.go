@@ -2,7 +2,6 @@ package builtins_test
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -11,23 +10,19 @@ import (
 
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
-	"github.com/docker/docker-agent/pkg/paths"
 )
 
 func TestSnapshotBuiltinUndoSurvivesStreamEnd(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not available")
-	}
-	paths.SetDataDir(t.TempDir())
-	t.Cleanup(func() { paths.SetDataDir("") })
+	t.Parallel()
+	dir := initCommittedGitRepo(t)
+	dataDir := t.TempDir()
 
 	r := hooks.NewRegistry()
-	ctrl, err := builtins.RegisterSnapshot(r, true)
+	ctrl, err := builtins.RegisterSnapshotForTest(r, true, dataDir)
 	require.NoError(t, err)
 	fn, ok := r.LookupBuiltin(builtins.Snapshot)
 	require.True(t, ok)
 
-	dir := snapshotBuiltinRepo(t)
 	_, err = fn(t.Context(), &hooks.Input{
 		SessionID:     "s",
 		Cwd:           dir,
@@ -69,10 +64,10 @@ func TestSnapshotBuiltinUndoSurvivesStreamEnd(t *testing.T) {
 	}, nil)
 	require.NoError(t, err)
 
-	entries, err := os.ReadDir(filepath.Join(paths.GetDataDir(), "snapshot"))
+	entries, err := os.ReadDir(filepath.Join(dataDir, "snapshot"))
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
-	require.DirExists(t, filepath.Join(paths.GetDataDir(), "snapshot", entries[0].Name()))
+	require.DirExists(t, filepath.Join(dataDir, "snapshot", entries[0].Name()))
 
 	files, restored, err := ctrl.UndoLast(t.Context(), "s", dir)
 	require.NoError(t, err)
@@ -82,19 +77,15 @@ func TestSnapshotBuiltinUndoSurvivesStreamEnd(t *testing.T) {
 }
 
 func TestSnapshotBuiltinListAndReset(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not available")
-	}
-	paths.SetDataDir(t.TempDir())
-	t.Cleanup(func() { paths.SetDataDir("") })
+	t.Parallel()
+	dir := initCommittedGitRepo(t)
+	dataDir := t.TempDir()
 
 	r := hooks.NewRegistry()
-	ctrl, err := builtins.RegisterSnapshot(r, true)
+	ctrl, err := builtins.RegisterSnapshotForTest(r, true, dataDir)
 	require.NoError(t, err)
 	fn, ok := r.LookupBuiltin(builtins.Snapshot)
 	require.True(t, ok)
-
-	dir := snapshotBuiltinRepo(t)
 
 	// Initially: no checkpoints.
 	assert.Empty(t, ctrl.List("s"))
@@ -154,19 +145,16 @@ func TestSnapshotBuiltinListAndReset(t *testing.T) {
 }
 
 func TestSnapshotBuiltinResetKeepBeyondHistoryIsNoop(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not available")
-	}
-	paths.SetDataDir(t.TempDir())
-	t.Cleanup(func() { paths.SetDataDir("") })
+	t.Parallel()
+	dir := initCommittedGitRepo(t)
+	dataDir := t.TempDir()
 
 	r := hooks.NewRegistry()
-	ctrl, err := builtins.RegisterSnapshot(r, true)
+	ctrl, err := builtins.RegisterSnapshotForTest(r, true, dataDir)
 	require.NoError(t, err)
 	fn, ok := r.LookupBuiltin(builtins.Snapshot)
 	require.True(t, ok)
 
-	dir := snapshotBuiltinRepo(t)
 	_, err = fn(t.Context(), &hooks.Input{
 		SessionID:     "s",
 		Cwd:           dir,
@@ -195,24 +183,4 @@ func TestSnapshotBuiltinResetKeepBeyondHistoryIsNoop(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, restored)
 	require.Len(t, ctrl.List("s"), 1)
-}
-
-func snapshotBuiltinRepo(t *testing.T) string {
-	t.Helper()
-	dir := t.TempDir()
-	runGitForSnapshotBuiltin(t, dir, "init")
-	runGitForSnapshotBuiltin(t, dir, "config", "user.email", "test@example.com")
-	runGitForSnapshotBuiltin(t, dir, "config", "user.name", "Test User")
-	runGitForSnapshotBuiltin(t, dir, "config", "commit.gpgsign", "false")
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "base.txt"), []byte("base"), 0o644))
-	runGitForSnapshotBuiltin(t, dir, "add", ".")
-	runGitForSnapshotBuiltin(t, dir, "commit", "-m", "init")
-	return dir
-}
-
-func runGitForSnapshotBuiltin(t *testing.T, dir string, args ...string) {
-	t.Helper()
-	cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
-	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, string(out))
 }

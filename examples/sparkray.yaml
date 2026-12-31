@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=../agent-schema.json
+
+models:
+  sparkray_model:
+    provider: sparkray
+    model: deepseek/v4.1-flash/chat
+
+agents:
+  root:
+    model: sparkray_model
+    description: Assistant using SparkRay
+    instruction: |
+      You are a helpful assistant.
+    toolsets:
+      # File access is limited to the directory the agent runs in.
+      - type: filesystem
+        allow_list:
+          - "."
+      - type: think

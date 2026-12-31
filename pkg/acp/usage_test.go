@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -16,11 +15,12 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/types"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/teamloader"
 	"github.com/docker/docker-agent/pkg/tools"
@@ -259,9 +259,8 @@ func TestUsageRealRuntimeDelegation(t *testing.T) {
 func TestUsageBackgroundRuntimeRecordsWithoutClientIO(t *testing.T) {
 	t.Parallel()
 	a := clientMCPAgent(t)
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, store.Close()) }()
+	a.runConfig = &config.RuntimeConfig{ModelsDevStoreOverride: testEmbeddedModelsStore()}
+	store := sqlitestoretest.OpenMemory(t)
 	a.sessionStore = store
 	a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 		worker := agent.New("worker", "test", agent.WithModel(&mockProvider{id: modelsdev.NewID("openai", "gpt-4o"), stream: usageStream(nil, 100, 50)}))

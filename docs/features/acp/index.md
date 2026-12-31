@@ -136,6 +136,11 @@ Configuration changes require an idle session: running, queued, or draining fore
 
 ACP advertises supported commands when a session is created or resumed, at turn start, and when agent information changes. Discovery reads command metadata only; it does not start tools or expand command instructions.
 
+The command list for a new session is held back until the `session/new` response
+is sent. If the lists held for pending sessions would exceed 1 MiB in total, the
+new one is dropped; ACP advertises the list again at the start of the next model
+turn.
+
 | Command | Behavior |
 | --- | --- |
 | `/compact [instructions]` | Runs manual compaction of the root session using the existing runtime hooks and persistence. Reports applied, skipped, or failed rather than starting an ordinary model turn. |
@@ -165,6 +170,16 @@ Commands share the session's normal turn admission, cancellation, and cleanup. M
 Cancellation takes precedence, and responses wait until runtime events have fully drained. Child-session outcomes, recoverable compaction diagnostics, warnings, and model fallbacks do not by themselves fail the root prompt. A later successful response supersedes an earlier model stop during a continued turn.
 
 Fatal root-runtime failures return JSON-RPC internal error `-32603` with `data.sessionId`, `data.runtimeCode`, and `data.error`. Budget termination is reported this way as `budget_exceeded`, not confused with an output-token or iteration limit. Diagnostic updates may already have streamed before the error response. Missing prompt/resume/load sessions return `-32002` (resource not found); invalid workspace parameters return `-32602` (invalid params).
+
+## Session Notices
+
+A client that sends a `clientCapabilities.session.notices` object (`{}` is enough) in `initialize` receives live runtime warnings, `/compact` warnings, and model fallbacks as `notice` session updates with `severity: "warning"`, a plain-text `title`, and an optional `description`. Other clients receive them as `agent_message_chunk` text. Errors are not sent as notices, and `session/load` does not replay notices.
+
+## Compaction Markers
+
+A client that sends a `clientCapabilities.session.compaction` object in `initialize` receives a `compaction_update` with `status: "completed"` and a `compactionId` each time a compaction of the root session is saved, whether automatic or from `/compact`. The update carries no summary text. Sub-session compactions are not reported, and failed or skipped compactions send no marker. If the client stops reading and a marker cannot be delivered in time, the connection is closed.
+
+`session/load` replays these markers at their place in the history, with the same IDs. Compactions saved by older versions get replay-only IDs.
 
 ## Steering
 
@@ -302,7 +317,7 @@ Resuming a registered session while a foreground prompt is running, queued, or d
 
 Replay reads a captured copy of persisted history, including partial replies and errors saved before a failed turn. It does not call the model, execute historical tools, request permission, rerun hooks, or fetch attachment content. Requested MCP servers are set up as part of reconnection, as with resume. Foreground prompts and competing reconnects are rejected while a load holds the reservation; a load also rejects a running, queued, or draining foreground prompt without canceling it. Detached background work is not frozen by this reservation.
 
-Visible user/assistant messages, stored reasoning, tool results, and errors retain stored item order. Nested sessions replay at their stored positions; original cross-session streaming interleaving is not recoverable. System/implicit messages, internal compaction summaries, evaluations, and provider-private state are excluded. Historical tools use fresh opaque IDs and terminal status from stored results. Missing results use `failed` with an explicit unknown-outcome notice, not an assertion that execution failed. Historical arguments and derived locations are omitted because stored arguments can predate input transforms/redaction. Tool-result attachments, transient edit diffs, and plan snapshots are not reconstructed from raw output.
+Visible user/assistant messages, stored reasoning, tool results, and errors retain stored item order. Nested sessions replay at their stored positions; original cross-session streaming interleaving is not recoverable. System/implicit messages, internal compaction summaries, evaluations, and provider-private state are excluded; clients that support compaction receive [compaction markers](#compaction-markers) instead of summaries. Historical tools use fresh opaque IDs and terminal status from stored results. Missing results use `failed` with an explicit unknown-outcome notice, not an assertion that execution failed. Historical arguments and derived locations are omitted because stored arguments can predate input transforms/redaction. Tool-result attachments, transient edit diffs, and plan snapshots are not reconstructed from raw output.
 
 Text is chunked into UTF-8-safe updates; tool output is limited to a 64 KiB prefix with a truncation notice. Stored inline binary attachments up to 512 KiB can be replayed; user audio within that bound is replayed as audio blocks with MIME parameters preserved. Larger blobs, external file/artifact references, remote image URLs, and assistant audio use unavailable-content notices without I/O. Replay notifications are capped at 1 MiB of JSON-encoded session payload, leaving room below the transport frame limit. This is a persisted transcript view, not lossless recovery of every live notification or original resource URI.
 
@@ -356,7 +371,7 @@ Message chunks carry agent-generated `messageId` values. Chunks and rich-content
 
 Logical IDs are stored with messages and survive SQLite persistence and JSON round-trips. ACP derives opaque display UUIDs from the owning session, logical message, and content/thought channel. Persisted messages therefore keep their display IDs across active and cold `session/load`, while copied messages in a different owning session have different IDs. Nested histories use each child's owning session, not the root notification destination. User input is identified by the agent; the pinned SDK's obsolete draft `session/prompt.messageId` and response `userMessageId` fields are not adopted or echoed.
 
-Older messages without logical IDs receive deterministic replay IDs based on their owning session and original history position. Those IDs remain stable only while the history's positions remain unchanged. Warnings, command results, and other transient display notices receive fresh IDs; replayed stored errors have position-based IDs and are not correlated to their original live notices. IDs do not guarantee durability: store failures and interrupted child output that was never persisted cannot be recovered by replay. Tool-call invocation IDs remain separate, opaque, and fresh during replay.
+Older messages without logical IDs receive deterministic replay IDs based on their owning session and original history position. Those IDs remain stable only while the history's positions remain unchanged. Command results, other transient display messages, and warnings sent as message chunks receive fresh IDs; replayed stored errors have position-based IDs and are not correlated to their original live notices. IDs do not guarantee durability: store failures and interrupted child output that was never persisted cannot be recovered by replay. Tool-call invocation IDs remain separate, opaque, and fresh during replay.
 
 Tool calls also expose the exact programmatic `name`, separately from their human-readable `title`, on starts, permission requests, updates, and known completions. Client MCP names remain generation-specific aliases; names do not confer permission or transfer approvals. Unknown orphan names and invalid/oversized names are omitted, not guessed or truncated. Historical names do not enable replay of stored tool arguments or derived locations.
 
@@ -447,9 +462,9 @@ Rejected, policy-denied, or unavailable tools can produce a terminal result with
 
 ACP assigns fresh IDs rather than exposing runtime IDs directly. Correlation distinguishes agent names and supports sequential runtime-ID reuse, including across turns. The runtime does not yet provide enough identity to disambiguate simultaneous identical IDs from two sub-sessions of the same agent.
 
-On interruption, ACP drains runtime events before finishing the prompt. Known results retain their actual status and output; visible calls with no result receive a best-effort failed update explaining that side effects may have occurred. Cancellation still determines the prompt's `cancelled` stop reason. Notification failure cannot undo tool execution, and the transport does not guarantee a hard timeout for blocked writes. Terminal write failures are not retried because delivery may have been partial.
+On interruption, ACP drains runtime events before finishing the prompt. Known results retain their actual status and output, except that a result too large for the remaining 2 MiB budget is reported with its status only; visible calls with no result receive a best-effort failed update explaining that side effects may have occurred. Cancellation still determines the prompt's `cancelled` stop reason. Notification failure cannot undo tool execution, and the transport does not guarantee a hard timeout for blocked writes. Terminal write failures are not retried because delivery may have been partial.
 
-Partial tool arguments are not streamed by this adapter, avoiding unapproved partial input. While a tool call is `in_progress`, incremental tool output is streamed via `tool_call_update` text notifications, bounded to the trailing 64 KiB on a UTF-8 boundary (incomplete trailing UTF-8 sequences are held until complete, and live text is withheld when a matching `tool_response_transform` filter such as `redact_secrets` or `transform_json` requires the complete response). Completed and failed results replace any streamed content with the final response, including eligible file diffs.
+Partial tool arguments are not streamed by this adapter, avoiding unapproved partial input. While a tool call is `in_progress`, incremental tool output is streamed via `tool_call_update` text notifications, bounded to the trailing 64 KiB on a UTF-8 boundary (incomplete trailing UTF-8 sequences are held until complete, and live text is withheld when a matching `tool_response_transform` filter such as `redact_secrets` or `transform_json` requires the complete response). Each prompt also has a 2 MiB budget for the tool output it keeps in memory: the live output of its active calls and the results held while an interruption drains. Live updates that would exceed it are skipped. During normal completion, completed and failed results replace any streamed content with the final response, including eligible file diffs; the budget does not limit that response.
 
 ## Tool Locations and File Diffs
 

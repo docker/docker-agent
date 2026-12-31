@@ -99,3 +99,5 @@ agents:
       - type: shell
       - type: think
 ```
+
+See [`examples/fireworks.yaml`](https://github.com/docker/docker-agent/blob/main/examples/fireworks.yaml) for a starter configuration.

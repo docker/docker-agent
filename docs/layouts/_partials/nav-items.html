@@ -1,0 +1,30 @@
+{{- /* Return the flat list of nav items (dict "title" ... "url" ...) for a nav.yml section.
+       Sections with auto_section discover regular pages in that Hugo section, pinning
+       pin_first first and sorting the rest by lowercase UTF-8 byte order of LinkTitle
+       then URL (hex-encoded so Hugo's language collator matches LC_ALL=C byte order). */ -}}
+{{- $items := slice -}}
+{{- if .auto_section -}}
+  {{- $pinned := slice -}}
+  {{- $rest := slice -}}
+  {{- $pinFirst := .pin_first | default "" -}}
+  {{- range where site.RegularPages "Section" .auto_section -}}
+    {{- $url := printf "/%s/" (strings.Trim .Path "/") -}}
+    {{- $entry := dict "title" .LinkTitle "url" $url "sortKey" (printf "%x00%x" (strings.ToLower .LinkTitle) $url) -}}
+    {{- if and $pinFirst (eq $url $pinFirst) -}}
+      {{- $pinned = $pinned | append $entry -}}
+    {{- else -}}
+      {{- $rest = $rest | append $entry -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $items = $pinned | append (sort $rest "sortKey") -}}
+{{- else -}}
+  {{- range .items -}}
+    {{- $items = $items | append . -}}
+  {{- end -}}
+  {{- range .groups -}}
+    {{- range .items -}}
+      {{- $items = $items | append . -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- return $items -}}

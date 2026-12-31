@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/fsx"
@@ -94,7 +95,8 @@ func TestWatchFileChangesReconcilesCreatedDirectory(t *testing.T) {
 	t.Cleanup(func() {
 		cancel()
 		select {
-		case <-done:
+		case err := <-done:
+			assert.ErrorIs(t, err, context.Canceled)
 		case <-time.After(5 * time.Second):
 			t.Error("watcher failed to stop")
 		}

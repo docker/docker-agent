@@ -15,12 +15,12 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	"github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/teamloader"
 	"github.com/docker/docker-agent/pkg/tools"
@@ -153,15 +153,7 @@ func TestACPSessionPersistence(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 
-	// Create a temp SQLite session DB
-	dbPath := filepath.Join(t.TempDir(), "session.db")
-	sessStore, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
-
-	// Close the store at the end
-	if closer, ok := sessStore.(io.Closer); ok {
-		defer closer.Close()
-	}
+	sessStore := sqlitestoretest.OpenMemory(t)
 
 	// Create a mock provider that returns a simple assistant message
 	stream := &mockStream{
@@ -187,7 +179,7 @@ func TestACPSessionPersistence(t *testing.T) {
 	root := agent.New("root", "You are a test agent", agent.WithModel(prov))
 	tm := team.New(team.WithAgents(root))
 
-	acpAgent := NewAgent(nil, &config.RuntimeConfig{}, sessStore)
+	acpAgent := NewAgent(nil, testRuntimeConfig(), sessStore)
 	acpAgent.team = team.New()
 	acpAgent.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 		return &teamloader.LoadResult{Team: tm}, nil

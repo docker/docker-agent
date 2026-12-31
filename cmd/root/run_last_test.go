@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/session"
 )
 
@@ -38,7 +40,7 @@ func TestRunLastFlagConfig(t *testing.T) {
 }
 
 func TestRunLastWithRecordedThinking(t *testing.T) {
-	t.Setenv("DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND", "")
+	t.Parallel()
 	envFile := filepath.Join(t.TempDir(), ".env")
 	require.NoError(t, os.WriteFile(envFile, []byte("OPENAI_API_KEY=DUMMY\n"), 0o600))
 	configPath, err := filepath.Abs("../../e2e/testdata/basic_with_thinking.yaml")
@@ -46,18 +48,28 @@ func TestRunLastWithRecordedThinking(t *testing.T) {
 	cassettePath, err := filepath.Abs("../../e2e/testdata/cassettes/TestExec_OpenAI_WithThinkingBudget.yaml")
 	require.NoError(t, err)
 	for _, outputJSON := range []bool{false, true} {
-		args := []string{
-			"run", "--exec", "--last", "--env-from-file", envFile, "--fake", cassettePath,
-			"--session-db", filepath.Join(t.TempDir(), "session.db"), configPath, "What's 2+2?",
-		}
-		if outputJSON {
-			args = append(args, "--json")
-		}
-		var out, diagnostics bytes.Buffer
-		require.NoError(t, Execute(t.Context(), nil, &out, &diagnostics, args...))
-		assert.Equal(t, "4\n", out.String())
-		if outputJSON {
-			assert.True(t, json.Valid(out.Bytes()))
-		}
+		t.Run("json="+strconv.FormatBool(outputJSON), func(t *testing.T) {
+			t.Parallel()
+			sessionDB := seedTestSessionDB(t, filepath.Join(t.TempDir(), "session.db"))
+			args := []string{
+				"--exec", "--last", "--env-from-file", envFile, "--fake", cassettePath,
+				"--session-db", sessionDB, configPath, "What's 2+2?",
+			}
+			if outputJSON {
+				args = append(args, "--json")
+			}
+			var out, diagnostics bytes.Buffer
+			cmd := newRunCmd(func(f *runExecFlags) {
+				f.runConfig.ModelsDevStoreOverride = modelsdev.NewDatabaseStore(&modelsdev.Database{})
+			})
+			cmd.SetOut(&out)
+			cmd.SetErr(&diagnostics)
+			cmd.SetArgs(args)
+			require.NoError(t, cmd.ExecuteContext(t.Context()))
+			assert.Equal(t, "4\n", out.String())
+			if outputJSON {
+				assert.True(t, json.Valid(out.Bytes()))
+			}
+		})
 	}
 }

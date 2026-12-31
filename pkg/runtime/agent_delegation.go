@@ -579,6 +579,11 @@ func (d *delegationRunner) runForwarding(ctx context.Context, parent *session.Se
 func (d *delegationRunner) runCollecting(ctx context.Context, executionRuntime *LocalRuntime, parent *session.Session, cfg SubSessionConfig, onContent func(string)) *agenttool.RunResult {
 	r := d.rt
 	ctx = withBackgroundAgent(ctx)
+	ctx = context.WithValue(ctx, modelSwitchCallKey{}, modelSwitchCall{})
+	if executionRuntime.delegation.isolatedWorktree || executionRuntime.team != r.root().team {
+		r.seedIsolatedModelOverrides(executionRuntime, configuredModelAgentsFrom(ctx), parent.Root().ID)
+		ctx = withConfiguredModelAgents(ctx, nil)
+	}
 	var s *session.Session
 	defer func() {
 		closeBackgroundRuntime(ctx, executionRuntime, cfg.workspace != nil)
@@ -656,6 +661,10 @@ func (d *delegationRunner) runCollecting(ctx context.Context, executionRuntime *
 	for event := range events {
 		d.forwardUsage(ctx, event)
 	}
+	usageCtx := context.WithoutCancel(ctx)
+	if r.root().runs != nil {
+		r.discardPendingModelSwitches(usageCtx, s.Root(), s.ID)
+	}
 
 	// Emit one authoritative final snapshot before the child
 	// is attached: AddLiveSubSession marks it live-attached, so the parent's
@@ -667,7 +676,6 @@ func (d *delegationRunner) runCollecting(ctx context.Context, executionRuntime *
 	// Check that before resolving the context limit — the model lookup is
 	// pure overhead for a snapshot that is never emitted.
 	finalUsage := SessionUsage(s, 0)
-	usageCtx := context.WithoutCancel(ctx)
 	if finalUsage.ContextLength > 0 || finalUsage.Cost > 0 {
 		// usageCtx: the context-limit lookup must still resolve for a
 		// cancelled task.

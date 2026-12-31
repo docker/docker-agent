@@ -57,6 +57,17 @@ The host budgets 64 MiB for materialized queued prompts across all sessions.
 If a new message or edit would exceed that budget, the host rejects it and keeps
 any previously accepted version.
 
+It also budgets 64 MiB, across all sessions, for accepted client actions that it
+has not finished carrying out. An action that would exceed that budget is
+rejected with `host action effect queue byte budget exceeded` and changes
+nothing.
+
+Turns, resumes, and truncations that are still waiting to run, for example
+behind a turn that is winding down, have a separate 64 MiB budget across all
+sessions. A request that would exceed it is rejected with
+`host runner work byte budget exceeded`. An already queued message stays queued
+and starts once enough of the budget is free.
+
 ## Session settings
 
 `resolveSessionConfig` describes one setting, `safety`: how tool calls are

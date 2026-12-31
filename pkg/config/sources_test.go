@@ -165,8 +165,7 @@ func writeZeroFile(path string, size int64) error {
 	if err != nil {
 		return err
 	}
-	_, copyErr := io.CopyN(file, zeroReader{}, size)
-	return errors.Join(copyErr, file.Close())
+	return errors.Join(file.Truncate(size), file.Close())
 }
 
 func TestURLSource_Read_HTTPError(t *testing.T) {
@@ -929,6 +928,29 @@ func TestURLSource_CapturesEncryptedConfigField(t *testing.T) {
 	// The client opts in to the encrypted config on trusted Docker URLs
 	// (httptest binds to 127.0.0.1, treated as trusted).
 	assert.Equal(t, "true", gotSendEncrypted, "sendEncrypted=true must be sent to a trusted Docker URL")
+}
+
+func TestURLSource_CapturesEncryptedConfigField_EscapedKey(t *testing.T) {
+	paths.SetDataDir(t.TempDir())
+	t.Cleanup(func() { paths.SetDataDir("") })
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// Double-quoted YAML key with a Unicode escape for the first underscore
+		// still decodes to encrypted_agent_config and must be captured and stripped.
+		_, _ = w.Write([]byte(testConfigBody + "\"encrypted\\u005fagent_config\": ENCRYPTED-BLOB\n"))
+	}))
+	t.Cleanup(server.Close)
+
+	source := newURLSourceForTest(server.URL, nil)
+	data, err := source.Read(t.Context())
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "encrypted_agent_config")
+	assert.NotContains(t, string(data), "ENCRYPTED-BLOB")
+	assert.Contains(t, string(data), "version:")
+
+	ecs, ok := source.(EncryptedConfigSource)
+	require.True(t, ok, "urlSource must implement EncryptedConfigSource")
+	assert.Equal(t, "ENCRYPTED-BLOB", ecs.EncryptedConfig())
 }
 
 func TestURLWithSendEncrypted(t *testing.T) {

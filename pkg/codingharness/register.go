@@ -59,11 +59,16 @@ func (p provider) SupportedEffortLevels(ctx context.Context) (harness.EffortCapa
 }
 
 func (p provider) Run(ctx context.Context, prompt string, handle func(harness.Event)) error {
-	return baseharness.Run(ctx, p.Provider, prompt, adapt(handle))
+	return baseharness.Run(inWorkingDir(ctx), p.Provider, prompt, adapt(handle))
 }
 
 func (p provider) Resume(ctx context.Context, sessionID, prompt string, handle func(harness.Event)) error {
-	return baseharness.Resume(ctx, p.Provider, sessionID, prompt, adapt(handle))
+	return baseharness.Resume(inWorkingDir(ctx), p.Provider, sessionID, prompt, adapt(handle))
+}
+
+// inWorkingDir hands the turn's directory over to the library that starts the CLI.
+func inWorkingDir(ctx context.Context) context.Context {
+	return baseharness.WithWorkingDir(ctx, harness.WorkingDir(ctx))
 }
 
 func adapt(handle func(harness.Event)) func(baseharness.Event) {

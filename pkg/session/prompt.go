@@ -55,14 +55,19 @@ func (s *Session) PromptMessages(a *agent.Agent, state *InstructionContextState,
 		ExtraSystemMessages: extraSystemMessages,
 		Snapshot: func() internalprompt.History {
 			items := ConversationItems(s.snapshotItems())
-			summaryMessages, startIndex, summary := s.buildSessionSummaryMessages(items)
-			lastSummary = summary
+			w := LatestSummaryWindow(items, s.now())
+			lastSummary = w.Summary
 			itemCount = len(items)
+
+			var summaryMessages []chat.Message
+			if w.Index >= 0 {
+				summaryMessages = []chat.Message{w.Message}
+			}
 
 			var instructionInitial []chat.Message
 			var instructionUpdates []internalprompt.Update
 			if state != nil {
-				initial, updates := instructionMessages(state)
+				initial, updates := state.Messages()
 				instructionInitial = initial
 				if len(updates) > 0 {
 					instructionUpdates = make([]internalprompt.Update, len(updates))
@@ -77,7 +82,7 @@ func (s *Session) PromptMessages(a *agent.Agent, state *InstructionContextState,
 
 			return internalprompt.History{
 				SummaryMessages: summaryMessages,
-				HistoryStart:    startIndex,
+				HistoryStart:    w.StartIndex,
 				ItemCount:       len(items),
 				MessageAt: func(i int) *chat.Message {
 					if i >= 0 && i < len(items) && items[i].IsMessage() && !chat.IsUsageOnlyMessage(&items[i].Message.Message) {

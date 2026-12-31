@@ -1,5 +1,6 @@
 {
   "name": "google",
+  "display_name": "Google Gemini",
   "api_type": "google",
   "default_model": "gemini-4-hydrogen",
   "base_url": "https://generativelanguage.googleapis.com",

@@ -2,6 +2,43 @@ package runtime
 
 import "context"
 
+func (c *streamControl) togglePause() bool {
+	c.pauseMu.Lock()
+	defer c.pauseMu.Unlock()
+	if c.pauseCh != nil {
+		close(c.pauseCh)
+		c.pauseCh = nil
+		return false
+	}
+	c.pauseCh = make(chan struct{})
+	return true
+}
+
+func (c *streamControl) isPaused() bool {
+	c.pauseMu.Lock()
+	defer c.pauseMu.Unlock()
+	return c.pauseCh != nil
+}
+
+func (c *streamControl) pauseChannel() <-chan struct{} {
+	c.pauseMu.Lock()
+	defer c.pauseMu.Unlock()
+	return c.pauseCh
+}
+
+func (c *streamControl) waitIfPaused(ctx context.Context) error {
+	ch := c.pauseChannel()
+	if ch == nil {
+		return nil
+	}
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // TogglePause toggles whether runStreamLoop pauses at iteration boundaries.
 // Returns true if now paused. The pause takes effect as soon as the in-flight
 // LLM request and its tool calls complete.
@@ -13,40 +50,16 @@ import "context"
 // wakes every goroutine waiting in waitIfPaused. A background task's runtime
 // pauses with the runtime that started it (see root).
 func (r *LocalRuntime) TogglePause(context.Context) (bool, error) {
-	p := r.root()
-	p.pauseMu.Lock()
-	defer p.pauseMu.Unlock()
-	if p.pauseCh != nil {
-		close(p.pauseCh)
-		p.pauseCh = nil
-		return false, nil
-	}
-	p.pauseCh = make(chan struct{})
-	return true, nil
+	return r.root().control.togglePause(), nil
 }
 
 // isPaused reports whether /pause is currently armed (the run loop will
 // block at the next iteration boundary).
 func (r *LocalRuntime) isPaused() bool {
-	p := r.root()
-	p.pauseMu.Lock()
-	defer p.pauseMu.Unlock()
-	return p.pauseCh != nil
+	return r.root().control.isPaused()
 }
 
 // waitIfPaused blocks until the runtime is resumed or ctx is cancelled.
 func (r *LocalRuntime) waitIfPaused(ctx context.Context) error {
-	p := r.root()
-	p.pauseMu.Lock()
-	ch := p.pauseCh
-	p.pauseMu.Unlock()
-	if ch == nil {
-		return nil
-	}
-	select {
-	case <-ch:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return r.root().control.waitIfPaused(ctx)
 }

@@ -22,7 +22,6 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/rulebased"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 )
 
@@ -136,9 +135,7 @@ func TestRoutedPricing(t *testing.T) {
 			rtOpts := []Opt{WithTelemetry(rec), WithModelStore(store), WithSessionCompaction(false), WithBudget(&latest.BudgetConfig{MaxCost: 100})}
 			dbPath := filepath.Join(t.TempDir(), "sessions.db")
 			if tc.reload {
-				sessions, err := sqlitestore.New(t.Context(), dbPath)
-				require.NoError(t, err)
-				t.Cleanup(func() { assert.NoError(t, sessions.Close()) })
+				sessions := openFileSQLiteStore(t, dbPath)
 				rtOpts = append(rtOpts, WithSessionStore(sessions))
 			}
 			rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), rtOpts...)
@@ -237,9 +234,7 @@ func TestRoutedPricing(t *testing.T) {
 				assert.Equal(t, int64(5_000), records[turn].OutputTokens)
 			}
 			if tc.reload {
-				reopened, err := sqlitestore.New(t.Context(), dbPath)
-				require.NoError(t, err)
-				t.Cleanup(func() { assert.NoError(t, reopened.Close()) })
+				reopened := openFileSQLiteStore(t, dbPath)
 				loaded, err := reopened.GetSession(t.Context(), sess.ID)
 				require.NoError(t, err)
 				var assistants int

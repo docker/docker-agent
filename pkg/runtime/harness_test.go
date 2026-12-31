@@ -22,7 +22,6 @@ import (
 	"github.com/docker/docker-agent/pkg/paths"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/testutil"
 	"github.com/docker/docker-agent/pkg/tools"
@@ -52,8 +51,8 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	for _, name := range []string{"codex", "claude"} {
-		script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\ncat %q\nif [ -f %q ]; then exit \"$(cat %q)\"; fi\n",
-			filepath.Join(dir, name+".args"), filepath.Join(dir, name+".out"),
+		script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" > %q\npwd -P > %q\ncat %q\nif [ -f %q ]; then exit \"$(cat %q)\"; fi\n",
+			filepath.Join(dir, name+".args"), filepath.Join(dir, name+".cwd"), filepath.Join(dir, name+".out"),
 			filepath.Join(dir, name+".exit"), filepath.Join(dir, name+".exit"))
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
 			panic(err)
@@ -91,6 +90,7 @@ func useHarnessShim(t *testing.T, name, out string) {
 	t.Helper()
 	require.NoError(t, os.WriteFile(filepath.Join(harnessBinDir, name+".out"), []byte(out), 0o600))
 	require.NoError(t, os.RemoveAll(filepath.Join(harnessBinDir, name+".args")))
+	require.NoError(t, os.RemoveAll(filepath.Join(harnessBinDir, name+".cwd")))
 	require.NoError(t, os.RemoveAll(filepath.Join(harnessBinDir, name+".exit")))
 	t.Setenv("PATH", harnessBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
@@ -274,9 +274,7 @@ func TestHarnessSubSessionIDSurvivesReconstruction(t *testing.T) {
 {"type":"item.completed","item":{"type":"agent_message","text":"done"}}
 {"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}
 `)
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	store := openMemorySQLiteStore(t)
 	parent := session.New(session.WithID("parent"))
 	require.NoError(t, store.AddSession(t.Context(), parent))
 
@@ -648,8 +646,7 @@ func TestHarnessCostKnownnessSurvivesSQLiteReload(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			dbPath := filepath.Join(t.TempDir(), "sessions.db")
-			store, err := sqlitestore.New(t.Context(), dbPath)
-			require.NoError(t, err)
+			store := openFileSQLiteStore(t, dbPath)
 			root := agent.New("root", "test", agent.WithHarness(&latest.HarnessConfig{Type: "codex"}))
 			rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
 				WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithSessionStore(store),
@@ -664,9 +661,7 @@ func TestHarnessCostKnownnessSurvivesSQLiteReload(t *testing.T) {
 				}
 			}
 			require.NoError(t, store.Close())
-			reopened, err := sqlitestore.New(t.Context(), dbPath)
-			require.NoError(t, err)
-			t.Cleanup(func() { assert.NoError(t, reopened.Close()) })
+			reopened := openFileSQLiteStore(t, dbPath)
 			loaded, err := reopened.GetSession(t.Context(), sess.ID)
 			require.NoError(t, err)
 			messages := loaded.OwnMessages()
@@ -676,4 +671,56 @@ func TestHarnessCostKnownnessSurvivesSQLiteReload(t *testing.T) {
 			assert.InDelta(t, tc.wantCost, loaded.TotalCost(), 1e-9)
 		})
 	}
+}
+
+// The directory of the session decides, not that of the process: --worktree,
+// a resumed session and a second tab all leave the process where it is.
+func TestHarnessAgentRunsInSessionWorkingDir(t *testing.T) {
+	if stdruntime.GOOS == "windows" {
+		t.Skip("shell script shim test")
+	}
+	const out = `{"type":"thread.started","thread_id":"thread-123"}
+{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}
+`
+	shimDir := func() string {
+		t.Helper()
+		cwd, err := os.ReadFile(filepath.Join(harnessBinDir, "codex.cwd"))
+		require.NoError(t, err)
+		return strings.TrimSpace(string(cwd))
+	}
+	newDir := func() string {
+		t.Helper()
+		dir, err := filepath.EvalSymlinks(t.TempDir())
+		require.NoError(t, err)
+		return dir
+	}
+
+	useHarnessShim(t, "codex", out)
+	dir := newDir()
+	store := session.NewInMemorySessionStore()
+	sess := session.New(session.WithUserMessage("first question"), session.WithWorkingDir(dir))
+	require.Empty(t, routedErrors(collectRuntimeEvents(t, newHarnessRuntimeWithStore(t, "codex", store), sess)))
+	assert.Equal(t, dir, shimDir())
+
+	useHarnessShim(t, "codex", out)
+	loaded, err := store.GetSession(t.Context(), sess.ID)
+	require.NoError(t, err)
+	loaded.AddMessage(session.UserMessage("follow up"))
+	require.Empty(t, routedErrors(collectRuntimeEvents(t, newHarnessRuntimeWithStore(t, "codex", store), loaded)))
+	assert.Contains(t, harnessShimArgs(t), "resume\nthread-123\n")
+	assert.Equal(t, dir, shimDir())
+
+	useHarnessShim(t, "codex", out)
+	other := newDir()
+	rt := newHarnessRuntime(t, "codex")
+	WithWorkingDir(other)(rt)
+	require.Empty(t, routedErrors(collectRuntimeEvents(t, rt, session.New(session.WithUserMessage("no session directory")))))
+	assert.Equal(t, other, shimDir())
+
+	useHarnessShim(t, "codex", out)
+	gone := session.New(session.WithUserMessage("removed worktree"), session.WithWorkingDir(filepath.Join(dir, "gone")))
+	errs := routedErrors(collectRuntimeEvents(t, newHarnessRuntime(t, "codex"), gone))
+	require.Len(t, errs, 1)
+	assert.Contains(t, errs[0].Error, "no such file or directory")
+	assert.NoFileExists(t, filepath.Join(harnessBinDir, "codex.args"), "the program must not run somewhere else")
 }

@@ -167,7 +167,7 @@ func TestCloseCachesCleanupFailures(t *testing.T) {
 				store := session.NewInMemorySessionStore()
 				sess := session.New()
 				require.NoError(t, store.AddSession(t.Context(), sess))
-				a := NewAgent(nil, nil, store)
+				a := NewAgent(nil, testRuntimeConfig(), store)
 				a.team = team.New()
 				boom := errors.New("cleanup boom")
 				rt := &barrierRuntime{started: make(chan struct{}), release: make(chan struct{})}
@@ -219,7 +219,7 @@ func TestCloseCancelsAndJoinsColdSessionRead(t *testing.T) {
 		sess := session.New()
 		require.NoError(t, store.AddSession(t.Context(), sess))
 		blocked := &blockingReadStore{Store: store, started: make(chan struct{}), release: make(chan struct{}), canceled: make(chan struct{})}
-		a := NewAgent(nil, nil, blocked)
+		a := NewAgent(nil, testRuntimeConfig(), blocked)
 		a.team = team.New()
 		a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 			t.Error("canceled storage read must not start a team load")
@@ -249,7 +249,7 @@ func TestCloseJoinsCanceledTeamConstruction(t *testing.T) {
 		store := session.NewInMemorySessionStore()
 		sess := session.New()
 		require.NoError(t, store.AddSession(t.Context(), sess))
-		a := NewAgent(nil, nil, store)
+		a := NewAgent(nil, testRuntimeConfig(), store)
 		a.team = team.New()
 		loaded, ts := loadedLifecycleTeam(t)
 		loading, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -282,7 +282,7 @@ func TestCloseJoinsCanceledTeamConstruction(t *testing.T) {
 func TestStopCancelsInitializationOutsideAgentLock(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		a := NewAgent(config.NewBytesSource("test", nil), nil, session.NewInMemorySessionStore())
+		a := NewAgent(config.NewBytesSource("test", nil), testRuntimeConfig(), session.NewInMemorySessionStore())
 		loaded, ts := loadedLifecycleTeam(t)
 		loading, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
 		a.loadTeam = func(ctx context.Context, _ string) (*teamloader.LoadResult, error) {
@@ -314,7 +314,7 @@ func TestStopCancelsInitializationOutsideAgentLock(t *testing.T) {
 func TestConcurrentStopJoinsValidationTeamCleanup(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		a := NewAgent(nil, nil, session.NewInMemorySessionStore())
+		a := NewAgent(nil, testRuntimeConfig(), session.NewInMemorySessionStore())
 		boom := errors.New("validation stop failed")
 		ts := &barrierToolset{started: make(chan struct{}), release: make(chan struct{}), err: boom}
 		a.team = barrierTeam(t, ts).Team
@@ -334,7 +334,7 @@ func TestConcurrentStopJoinsValidationTeamCleanup(t *testing.T) {
 
 func TestUnknownLifecycleRequestsDoNotAccumulate(t *testing.T) {
 	t.Parallel()
-	a := NewAgent(nil, nil, session.NewInMemorySessionStore())
+	a := NewAgent(nil, testRuntimeConfig(), session.NewInMemorySessionStore())
 	a.team = team.New()
 	for i := range 25 {
 		sid := strconv.Itoa(i)
@@ -357,7 +357,7 @@ func TestLosingResumeCleansCandidateBeforeReplacingRoots(t *testing.T) {
 				store := session.NewInMemorySessionStore()
 				sess := session.New()
 				require.NoError(t, store.AddSession(t.Context(), sess))
-				a := NewAgent(nil, nil, store)
+				a := NewAgent(nil, testRuntimeConfig(), store)
 				a.team = team.New()
 				oldRoot := t.TempDir()
 				winner := &Session{id: sess.ID, sess: sess, rt: &fakeRuntime{}, additionalDirs: []string{oldRoot}}
@@ -408,7 +408,7 @@ func TestCloseCancelsQueuedLoadWithoutStartingIt(t *testing.T) {
 		store := session.NewInMemorySessionStore()
 		sess := session.New()
 		require.NoError(t, store.AddSession(t.Context(), sess))
-		a := NewAgent(nil, nil, store)
+		a := NewAgent(nil, testRuntimeConfig(), store)
 		a.team = team.New()
 		a.loadGate <- struct{}{}
 		a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
@@ -466,7 +466,7 @@ func TestStopDrainsStoreUsersBeforeOwnerClosesStore(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		store := &listingStore{Store: session.NewInMemorySessionStore(), started: make(chan struct{}), canceled: make(chan struct{}), release: make(chan struct{})}
-		a := NewAgent(nil, nil, store)
+		a := NewAgent(nil, testRuntimeConfig(), store)
 		listed := make(chan error, 1)
 		go func() {
 			_, err := a.ListSessions(t.Context(), acpsdk.ListSessionsRequest{})
@@ -538,7 +538,7 @@ func TestCloseRetainsPendingToolsetStopFailure(t *testing.T) {
 		store := session.NewInMemorySessionStore()
 		sess := session.New()
 		require.NoError(t, store.AddSession(t.Context(), sess))
-		a := NewAgent(nil, nil, store)
+		a := NewAgent(nil, testRuntimeConfig(), store)
 		a.team = team.New()
 		boom := errors.New("late stop failed")
 		ts := &startingToolset{started: make(chan struct{}), release: make(chan struct{}), err: boom}
@@ -611,7 +611,7 @@ func TestCloseCancelsAndJoinsRealBackgroundAgent(t *testing.T) {
 		rootProvider := &backgroundLaunchProvider{mockProvider: mockProvider{id: modelsdev.NewID("test", "root")}}
 		root := agent.New("root", "test", agent.WithModel(rootProvider), agent.WithSubAgents(worker), agent.WithToolSets(agenttool.New()))
 		tm := team.New(team.WithAgents(root, worker))
-		rt, err := runtime.New(t.Context(), tm, runtime.WithSessionCompaction(false))
+		rt, err := runtime.New(t.Context(), tm, runtime.WithSessionCompaction(false), runtime.WithModelStore(testEmptyModelsStore))
 		require.NoError(t, err)
 		a, s, _ := newPromptTestAgent(t, rt)
 		s.team = tm
@@ -635,7 +635,7 @@ func TestCloseToolsetTimeoutDoesNotPermitResume(t *testing.T) {
 		store := session.NewInMemorySessionStore()
 		sess := session.New()
 		require.NoError(t, store.AddSession(t.Context(), sess))
-		a := NewAgent(nil, nil, store)
+		a := NewAgent(nil, testRuntimeConfig(), store)
 		a.team = team.New()
 		ts := &startingToolset{started: make(chan struct{}), release: make(chan struct{})}
 		root := agent.New("root", "", agent.WithToolSets(ts))

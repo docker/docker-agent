@@ -3,22 +3,29 @@ package root
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
+	"sync"
 	"testing"
+	"testing/fstest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/app"
 	"github.com/docker/docker-agent/pkg/cli"
 	"github.com/docker/docker-agent/pkg/paths"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/teamloader"
 	"github.com/docker/docker-agent/pkg/tui"
+	"github.com/docker/docker-agent/pkg/tui/service/tuistate"
+	"github.com/docker/docker-agent/pkg/userconfig"
 	"github.com/docker/docker-agent/pkg/worktree"
 )
 
@@ -167,33 +174,237 @@ func gitHead(t *testing.T, dir string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// initTestRepo creates a throwaway git repository with one commit and returns
-// its (symlink-resolved) root.
-func initTestRepo(t *testing.T) string {
+var testGitRepoTemplate struct {
+	once sync.Once
+	fsys fstest.MapFS
+	skip bool
+	err  error
+}
+
+func buildTestGitRepoTemplate(t *testing.T) {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not available")
+		testGitRepoTemplate.skip = true
+		return
 	}
-	dir, err := filepath.EvalSymlinks(t.TempDir())
-	require.NoError(t, err)
+	dir := t.TempDir()
+	ctx := t.Context()
 	for _, args := range [][]string{
 		{"init"},
 		{"config", "user.email", "test@example.com"},
 		{"config", "user.name", "Test User"},
 		{"config", "commit.gpgsign", "false"},
 	} {
-		out, err := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...).CombinedOutput()
-		require.NoError(t, err, string(out))
+		if out, err := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			testGitRepoTemplate.err = fmt.Errorf("git %v: %w: %s", args, err, strings.TrimSpace(string(out)))
+			return
+		}
 	}
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("A"), 0o644))
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("A"), 0o644); err != nil {
+		testGitRepoTemplate.err = err
+		return
+	}
 	for _, args := range [][]string{
 		{"add", "."},
 		{"commit", "-m", "init"},
 	} {
-		out, err := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...).CombinedOutput()
-		require.NoError(t, err, string(out))
+		if out, err := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			testGitRepoTemplate.err = fmt.Errorf("git %v: %w: %s", args, err, strings.TrimSpace(string(out)))
+			return
+		}
 	}
+
+	template := make(fstest.MapFS)
+	testGitRepoTemplate.err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		key := filepath.ToSlash(rel)
+		if d.IsDir() {
+			template[key] = &fstest.MapFile{Mode: fs.ModeDir | 0o755}
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		template[key] = &fstest.MapFile{
+			Data: data,
+			Mode: info.Mode().Perm() | 0o200,
+		}
+		return nil
+	})
+	if testGitRepoTemplate.err == nil {
+		testGitRepoTemplate.fsys = template
+	}
+}
+
+// initTestRepo creates a throwaway git repository with one commit and returns
+// its (symlink-resolved) root.
+func initTestRepo(t *testing.T) string {
+	t.Helper()
+	testGitRepoTemplate.once.Do(func() { buildTestGitRepoTemplate(t) })
+	if testGitRepoTemplate.skip {
+		t.Skip("git not available")
+	}
+	require.NoError(t, testGitRepoTemplate.err)
+
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, os.CopyFS(dir, testGitRepoTemplate.fsys))
 	return dir
+}
+
+// A harness is another program, started from the process's directory, which
+// --worktree leaves in the user's checkout.
+func TestHarnessEditsWorktreeNotCheckout(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("shell script")
+	}
+	repo := initTestRepo(t)
+	t.Chdir(repo)
+	t.Setenv("TELEMETRY_ENABLED", "false")
+	bin := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "codex"), []byte(`#!/bin/sh
+pwd -P >> "${0%/*}/cwd"
+echo "$2" >> edited.txt
+echo '{"type":"thread.started","thread_id":"thread-123"}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+`), 0o700))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	agentFile := filepath.Join(bin, "agent.yaml")
+	hookLog := filepath.Join(bin, "hook-cwds")
+	agentYAML := "agents:\n" +
+		"  root:\n" +
+		"    harness:\n" +
+		"      type: codex\n" +
+		"    hooks:\n" +
+		"      worktree_create:\n" +
+		"        - type: command\n" +
+		"          command: 'pwd -P >> \"" + hookLog + "\"'\n"
+	require.NoError(t, os.WriteFile(agentFile, []byte(agentYAML), 0o600))
+	dataDir, err := filepath.EvalSymlinks(otelDataDir(t))
+	require.NoError(t, err)
+	run := func(args ...string) error {
+		var out bytes.Buffer
+		return Execute(t.Context(), strings.NewReader(""), &out, &out, append([]string{"--data-dir", dataDir, "run", "--exec"}, args...)...)
+	}
+
+	require.NoError(t, run("--session", "explicit-id", "--worktree=feature", agentFile, "first"))
+	require.NoError(t, run("--session", "-1", agentFile, "second"))
+	require.ErrorContains(t, run("--session", "-1", "--worktree=other", agentFile, "third"), "cannot resume a session in a new worktree")
+
+	feature := filepath.Join(dataDir, "worktrees", "feature")
+	edited, err := os.ReadFile(filepath.Join(feature, "edited.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "--json\nresume\n", string(edited))
+
+	// Removing the saved worktree must still reject resuming with --worktree or
+	// --worktree-pr before any new checkout is created or worktree_create runs.
+	require.NoError(t, os.RemoveAll(feature))
+	require.ErrorContains(t, run("--session", "explicit-id", "--worktree=after-delete", agentFile, "fourth"), "cannot resume a session in a new worktree")
+	require.ErrorContains(t, run("--session", "-1", "--worktree=after-delete", agentFile, "fifth"), "cannot resume a session in a new worktree")
+	require.ErrorContains(t, run("--session", "-1", "--worktree-pr=123", agentFile, "sixth"), "cannot resume a session in a new worktree")
+
+	cwds, err := os.ReadFile(filepath.Join(bin, "cwd"))
+	require.NoError(t, err)
+	assert.Equal(t, []string{feature, feature}, strings.Split(strings.TrimSpace(string(cwds)), "\n"))
+	hookCWDs, err := os.ReadFile(hookLog)
+	require.NoError(t, err)
+	assert.Equal(t, []string{feature}, strings.Split(strings.TrimSpace(string(hookCWDs)), "\n"))
+	assert.NoDirExists(t, filepath.Join(dataDir, "worktrees", "other"))
+	assert.NoDirExists(t, filepath.Join(dataDir, "worktrees", "after-delete"))
+	assert.NoFileExists(t, filepath.Join(repo, "edited.txt"))
+}
+
+func TestWorktreeDoesNotRestoreSavedTab(t *testing.T) {
+	oldDataDir := paths.GetDataDir()
+	paths.SetDataDir(t.TempDir())
+	t.Cleanup(func() { paths.SetDataDir(oldDataDir) })
+
+	paths.SetConfigDir(t.TempDir())
+	t.Cleanup(func() { paths.SetConfigDir("") })
+	require.NoError(t, userconfig.Update(func(cfg *userconfig.Config) error {
+		cfg.Settings = &userconfig.Settings{RestoreTabs: new(true)}
+		return nil
+	}))
+
+	store := session.NewInMemorySessionStore()
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+	// Saved session intentionally has an empty WorkingDir: without suppressing
+	// restore_tabs on worktree launches, replaceActiveSession would keep the
+	// new worktree runtime and resume this old session inside it.
+	saved := session.New(session.WithID("saved-empty-wd"))
+	require.NoError(t, store.AddSession(t.Context(), saved))
+
+	ts, err := tuistate.New(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, ts.ClearTabs(t.Context()))
+	require.NoError(t, ts.AddTab(t.Context(), saved.ID, ""))
+	require.NoError(t, ts.SetActiveTab(t.Context(), saved.ID))
+	require.NoError(t, ts.Close())
+
+	for _, tc := range []struct {
+		name              string
+		worktree          bool
+		worktreePR        string
+		expectRestoredOld bool
+	}{
+		{name: "without worktree flags restores saved tab", expectRestoredOld: true},
+		{name: "with --worktree keeps fresh worktree session", worktree: true},
+		{name: "with --worktree-pr keeps fresh worktree session", worktreePR: "123"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := newCLIRuntimeConfig(t)
+			f.worktree = tc.worktree
+			f.worktreePR = tc.worktreePR
+			worktreeDir := f.runConfig.WorkingDir
+
+			yaml := fmt.Sprintf(cliRuntimeConfigYAML, f.runConfig.ModelsGateway)
+			loaded := loadCLIRuntimeConfig(t, f, yaml)
+			rt, fresh, err := f.createLocalRuntimeAndSession(t.Context(), loaded, runtime.CreateSessionRequest{WorkingDir: worktreeDir}, store)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+			ctx, cancel := context.WithCancel(t.Context())
+			t.Cleanup(cancel)
+
+			initialApp := app.New(ctx, rt, fresh)
+			model := tui.New(ctx, nil, initialApp, worktreeDir, nil, f.tuiOpts(nil)...)
+			shutdowner, ok := model.(interface{ Shutdown() })
+			require.True(t, ok, "tui.New model should implement Shutdown")
+			t.Cleanup(shutdowner.Shutdown)
+			model.Init()
+
+			if tc.expectRestoredOld {
+				assert.Equal(t, saved.ID, initialApp.Session().ID)
+			} else {
+				assert.Equal(t, fresh.ID, initialApp.Session().ID)
+				assert.Equal(t, worktreeDir, initialApp.Session().WorkingDir)
+			}
+
+			tsCheck, err := tuistate.New(t.Context())
+			require.NoError(t, err)
+			defer tsCheck.Close()
+			tabs, active, err := tsCheck.GetTabs(t.Context())
+			require.NoError(t, err)
+			require.Len(t, tabs, 1)
+			assert.Equal(t, saved.ID, tabs[0].SessionID)
+			assert.Equal(t, saved.ID, active)
+		})
+	}
 }
 
 func TestPrintWorktreeStatusWarnings(t *testing.T) {

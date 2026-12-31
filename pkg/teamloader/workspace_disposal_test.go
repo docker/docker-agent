@@ -70,7 +70,7 @@ agents:
         toolsets: [extra]
         instructions: test
 `)
-	tm, err := Load(t.Context(), config.NewBytesSource("dispose.yaml", data), &config.RuntimeConfig{},
+	tm, err := Load(t.Context(), config.NewBytesSource("dispose.yaml", data), offlineRuntimeConfig(),
 		withTestProviderRegistry(WithToolsetRegistry(registry))...)
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, tm.Dispose(context.WithoutCancel(t.Context()))) })
@@ -119,7 +119,7 @@ func TestWorkspaceConstructionRollback(t *testing.T) {
 				},
 			})
 			data := []byte("toolsets:\n  extra:\n    type: resource\n  unavailable:\n    type: broken\nagents:\n  root:\n    model: openai/gpt-4o\n    instruction: test\n    toolsets:\n      - type: resource\n" + failure.tail + failure.options)
-			tm, err := Load(t.Context(), config.NewBytesSource("rollback.yaml", data), &config.RuntimeConfig{},
+			tm, err := Load(t.Context(), config.NewBytesSource("rollback.yaml", data), offlineRuntimeConfig(),
 				withTestProviderRegistry(WithToolsetRegistry(registry), func(o *loadOptions) error { o.toon = nil; return nil })...)
 			if failure.name == "wrapping error" {
 				require.Error(t, err)
@@ -153,7 +153,7 @@ func TestWorkspaceRejectsPostLoadToolChanges(t *testing.T) {
 		"tools":      agent.WithTools(tools.Tool{Name: "custom"}),
 	} {
 		t.Run(name, func(t *testing.T) {
-			tm, err := Load(t.Context(), config.NewBytesSource("invalidation.yaml", []byte("agents:\n  root:\n    model: openai/gpt-4o\n    instruction: test\n")), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+			tm, err := Load(t.Context(), config.NewBytesSource("invalidation.yaml", []byte("agents:\n  root:\n    model: openai/gpt-4o\n    instruction: test\n")), offlineRuntimeConfig(), withTestProviderRegistry()...)
 			require.NoError(t, err)
 			a, err := tm.DefaultAgent()
 			require.NoError(t, err)

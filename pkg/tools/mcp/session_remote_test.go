@@ -281,7 +281,8 @@ func TestSessionRemoteCloseDeadlineAndNoReconnect(t *testing.T) {
 			defer cancel()
 			_ = ts.Stop(ctx)
 			select {
-			case <-done:
+			case err := <-done:
+				require.Error(t, err)
 			case <-time.After(5 * time.Second):
 				t.Fatal("close did not join call")
 			}
@@ -391,9 +392,8 @@ func TestSessionRemoteFailedSubscriptionCleanup(t *testing.T) {
 	breakStream := make(chan struct{})
 	sentInvalid := make(chan struct{})
 	subscriptionCtx := make(chan context.Context, 1)
-	var requests atomic.Int32
+	var discovers, listens atomic.Int32
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
 		var req struct {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
@@ -403,11 +403,13 @@ func TestSessionRemoteFailedSubscriptionCleanup(t *testing.T) {
 			return
 		}
 		if req.Method == "server/discover" {
+			discovers.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{"listChanged":true}}}}`, req.ID)
 			return
 		}
 		if req.Method == "subscriptions/listen" {
+			listens.Add(1)
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
 			w.(http.Flusher).Flush()
@@ -447,16 +449,16 @@ func TestSessionRemoteFailedSubscriptionCleanup(t *testing.T) {
 	c.http.mu.Lock()
 	assert.True(t, c.http.closed, "stop must drain HTTP ownership")
 	c.http.mu.Unlock()
-	assert.EqualValues(t, 2, requests.Load(), "failed stream must not reconnect")
+	assert.EqualValues(t, 1, discovers.Load(), "failed stream must not reconnect")
+	assert.EqualValues(t, 1, listens.Load(), "failed stream must not reconnect")
 }
 
 func TestSessionRemoteFailedLegacyStreamCleanup(t *testing.T) {
 	t.Parallel()
 	breakStream := make(chan struct{})
 	callCtx := make(chan context.Context, 1)
-	var requests atomic.Int32
+	var discovers, initializes, toolsLists atomic.Int32
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
 		if r.Method == http.MethodDelete {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -471,13 +473,16 @@ func TestSessionRemoteFailedLegacyStreamCleanup(t *testing.T) {
 		}
 		switch req.Method {
 		case "server/discover":
+			discovers.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"legacy"}}`, req.ID)
 		case "initialize":
+			initializes.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("Mcp-Session-Id", "legacy-1")
 			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"legacy","version":"1"}}}`, req.ID)
 		case "tools/list":
+			toolsLists.Add(1)
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
 			w.(http.Flusher).Flush()
@@ -522,8 +527,9 @@ func TestSessionRemoteFailedLegacyStreamCleanup(t *testing.T) {
 	c.http.mu.Lock()
 	assert.True(t, c.http.closed, "failed connections must drain HTTP ownership")
 	c.http.mu.Unlock()
-	// server/discover + initialize + notifications/initialized + tools/list (+ optional DELETE on close).
-	assert.LessOrEqual(t, requests.Load(), int32(5), "failed stream must not reconnect")
+	assert.EqualValues(t, 1, discovers.Load(), "failed stream must not reconnect")
+	assert.EqualValues(t, 1, initializes.Load(), "failed stream must not reconnect")
+	assert.EqualValues(t, 1, toolsLists.Load(), "failed stream must not reconnect")
 }
 
 type remoteRoundTripper func(*http.Request) (*http.Response, error)

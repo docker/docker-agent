@@ -42,6 +42,7 @@ type streamRun struct {
 	liveEntry         *liveSessionEntry
 	resume            *checkpoint
 	events            chan Event
+	releaseRootStream func()
 	streamID          string
 	sink              EventSink
 	sessionSpan       trace.Span
@@ -62,7 +63,7 @@ type streamRun struct {
 	recorded bool
 }
 
-func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, liveEntry *liveSessionEntry, resume *checkpoint, events chan Event) (context.Context, *streamRun) {
+func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, liveEntry *liveSessionEntry, resume *checkpoint, events chan Event, releaseRootStream func()) (context.Context, *streamRun) {
 	streamID := uuid.NewV4().String()
 	sink := streamDisplaySink{next: &channelSink{ch: events}, id: streamID}
 	ctx = context.WithValue(ctx, scratchpadRootKey{}, liveEntry.treeRootID)
@@ -105,6 +106,11 @@ func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, 
 
 	rec := r.newRunRecord(sess, resume)
 	ctx = withRunRecord(ctx, rec)
+	if resume != nil {
+		ctx = withConfiguredModelAgents(ctx, resume.configuredModelAgents)
+	} else if !sess.IsSubSession() || r.delegation.isolatedWorktree || r.team != r.root().team {
+		ctx = withConfiguredModelAgents(ctx, nil)
+	}
 
 	return ctx, &streamRun{
 		r:                 r,
@@ -112,6 +118,7 @@ func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, 
 		liveEntry:         liveEntry,
 		resume:            resume,
 		events:            events,
+		releaseRootStream: releaseRootStream,
 		streamID:          streamID,
 		sink:              sink,
 		sessionSpan:       sessionSpan,
@@ -144,6 +151,7 @@ func (sr *streamRun) teardown(ctx context.Context, crash any) {
 		sr.finishReason,
 		sr.prevElicitationCh,
 		sr.events,
+		sr.releaseRootStream,
 	)
 	if crash != nil {
 		panic(crash)
@@ -284,14 +292,14 @@ func (sr *streamRun) withHandlerScope(ctx context.Context) context.Context {
 }
 
 func (sr *streamRun) prepareTools(ctx context.Context) bool {
-	sr.r.emitAgentWarnings(sr.agent, sr.sink)
+	sr.r.toolsets.emitAgentWarnings(sr.agent, sr.sink)
 	for _, name := range sr.r.team.AgentNames() {
 		if configured, err := sr.r.team.Agent(name); err == nil {
-			sr.r.configureToolsetHandlers(configured)
+			sr.r.toolsets.configureHandlers(configured)
 		}
 	}
 
-	agentTools, err := sr.r.getTools(ctx, sr.sess, sr.agent, sr.sessionSpan, sr.sink, true)
+	agentTools, err := sr.r.toolsets.getTools(ctx, sr.sess, sr.agent, sr.sessionSpan, sr.sink, true)
 	if err != nil {
 		sr.r.emitError(ctx, sr.sess, ErrorCodeToolFailed, fmt.Sprintf("failed to get tools: %v", err), sr.sink)
 		return false
@@ -447,9 +455,9 @@ func (sr *streamRun) prepareIterationAgent(ctx context.Context, entering bool) (
 		sr.ls.PrevAgentName = a.Name()
 	}
 
-	sr.r.emitAgentWarnings(a, sr.sink)
+	sr.r.toolsets.emitAgentWarnings(a, sr.sink)
 
-	agentTools, err := sr.r.getTools(ctx, sr.sess, a, sr.sessionSpan, sr.sink, true)
+	agentTools, err := sr.r.toolsets.getTools(ctx, sr.sess, a, sr.sessionSpan, sr.sink, true)
 	if err != nil {
 		sr.r.emitError(ctx, sr.sess, ErrorCodeToolFailed, fmt.Sprintf("failed to get tools: %v", err), sr.sink)
 		return ctx, nil, false
@@ -486,7 +494,7 @@ func (sr *streamRun) checkTurnGates(ctx context.Context, entering bool) bool {
 }
 
 func (sr *streamRun) resolveTurnModel(ctx context.Context) (provider.Provider, modelsdev.ID, *modelsdev.Model, int64) {
-	model := sr.agent.Model(ctx)
+	model := sr.r.turnModel(ctx, sr.sess, sr.agent)
 
 	// Per-tool model routing: use a cheaper model for this turn if the previous
 	// tool calls specified one.
@@ -574,7 +582,7 @@ const (
 // drives the appropriate exit/resume flow:
 //
 //   - non-interactive sessions auto-stop with an assistant message,
-//   - interactive sessions block on r.resumeChan until the user approves
+//   - interactive sessions block on r.control.resumeChan until the user approves
 //     (raising the limit by 10 more iterations) or rejects (auto-stop).
 //
 // The newMax return is what the run loop should use as its iteration cap
@@ -602,7 +610,7 @@ func (r *LocalRuntime) enforceMaxIterations(
 	)
 
 	if !sess.NonInteractive && ctx.Err() == nil {
-		r.armResume()
+		r.control.armResume()
 	}
 	events.Emit(MaxIterationsReached(runtimeMaxIterations))
 
@@ -647,7 +655,7 @@ func (r *LocalRuntime) enforceMaxIterations(
 
 	// Wait for user decision (resume / reject)
 	select {
-	case req := <-r.resumeChan:
+	case req := <-r.control.resumeChan:
 		if req.Type == ResumeTypeApprove {
 			slog.DebugContext(ctx, "User chose to continue after max iterations", "agent", a.Name())
 			newMax := iteration + 10

@@ -435,8 +435,8 @@ func TestDisposeCancelsAllRunnablesBeforeJoining(t *testing.T) {
 		require.NoError(t, err)
 	case <-time.After(time.Second):
 		release()
-		<-done
-		t.Fatal("disposal joined a worker before cancelling its peer")
+		err := <-done
+		t.Fatalf("disposal joined a worker before cancelling its peer: %v", err)
 	}
 	assert.EqualValues(t, 1, first.closes.Load())
 	assert.EqualValues(t, 1, peer.closes.Load())

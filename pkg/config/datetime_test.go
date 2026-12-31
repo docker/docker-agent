@@ -1,7 +1,6 @@
 package config
 
 import (
-	"os"
 	"testing"
 
 	"github.com/goccy/go-yaml"
@@ -13,10 +12,7 @@ import (
 func TestDatetimeToolsetConfig(t *testing.T) {
 	t.Parallel()
 
-	schemaBytes, err := os.ReadFile(schemaFile)
-	require.NoError(t, err)
-	schema, err := gojsonschema.NewSchema(gojsonschema.NewBytesLoader(schemaBytes))
-	require.NoError(t, err)
+	schema := compiledAgentSchema(t)
 
 	configs := map[string]string{
 		"inline": `agents:

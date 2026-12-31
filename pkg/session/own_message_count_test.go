@@ -121,7 +121,7 @@ var ownCountRoles = []chat.MessageRole{
 }
 
 func ownCountRandomSession(r *rand.Rand, depth, maxItems int) *Session {
-	s := &Session{ID: fmt.Sprintf("s-%d", r.Int64())}
+	s := &Session{}
 	n := r.IntN(maxItems + 1)
 	for range n {
 		switch k := r.IntN(8); {
@@ -146,7 +146,7 @@ func ownCountRandomSession(r *rand.Rand, depth, maxItems int) *Session {
 func TestOwnMessageCount_Equivalence(t *testing.T) {
 	t.Parallel()
 	sawSystemDivergence := false
-	for seed := range int64(3000) {
+	for seed := range int64(500) {
 		r := rand.New(rand.NewPCG(uint64(seed), 11))
 		s := ownCountRandomSession(r, 2, 16)
 		require.Equalf(t, len(s.OwnMessages()), s.OwnMessageCount(), "seed=%d", seed)

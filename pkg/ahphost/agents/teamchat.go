@@ -48,7 +48,11 @@ func (c *teamChat) Run(ctx context.Context, prompt *session.Message) <-chan runt
 }
 
 func (c *teamChat) SetModel(ctx context.Context, id string) error {
-	return c.rt.SetAgentModel(ctx, c.provider, id)
+	ms, ok := c.rt.(runtime.ModelSwitcher)
+	if !ok {
+		return runtime.ErrUnsupported
+	}
+	return ms.SetAgentModel(ctx, c.provider, id)
 }
 
 // SetSafety holds mu through the change: a truncation must not copy the
@@ -100,10 +104,20 @@ func (c *teamChat) SetClientTools(list []tools.Tool) {
 	c.clientTools = list
 }
 
-func (c *teamChat) Toolsets() []tools.ToolsetStatus { return c.rt.CurrentAgentToolsetStatuses() }
+func (c *teamChat) Toolsets() []tools.ToolsetStatus {
+	tm, ok := c.rt.(runtime.ToolsetManager)
+	if !ok {
+		return nil
+	}
+	return tm.CurrentAgentToolsetStatuses()
+}
 
 func (c *teamChat) RestartToolset(ctx context.Context, name string) error {
-	return c.rt.RestartToolset(ctx, name)
+	tm, ok := c.rt.(runtime.ToolsetManager)
+	if !ok {
+		return runtime.ErrUnsupported
+	}
+	return tm.RestartToolset(ctx, name)
 }
 
 func (c *teamChat) Position() int { return c.history().ItemCount() }

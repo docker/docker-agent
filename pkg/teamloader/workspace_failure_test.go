@@ -34,7 +34,7 @@ agents:
 			return nil, errors.New("fork tool unavailable")
 		},
 	})
-	tm, err := Load(t.Context(), config.NewBytesSource("fork-warning.yaml", data), &config.RuntimeConfig{},
+	tm, err := Load(t.Context(), config.NewBytesSource("fork-warning.yaml", data), offlineRuntimeConfig(),
 		withTestProviderRegistry(WithToolsetRegistry(registry))...)
 	require.NoError(t, err)
 	a, err := tm.DefaultAgent()

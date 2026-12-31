@@ -27,6 +27,7 @@ func addTurn(m *model, prompt string, lines int) {
 }
 
 func TestStickyUserMessagePinsFirstLineWhenScrolledAway(t *testing.T) {
+	t.Parallel()
 	m := newStickyModel(t)
 	addTurn(m, "first question\nsecond line", 40)
 	m.View()
@@ -43,6 +44,7 @@ func TestStickyUserMessagePinsFirstLineWhenScrolledAway(t *testing.T) {
 }
 
 func TestStickyUserMessageTruncatesLongFirstLine(t *testing.T) {
+	t.Parallel()
 	m := newStickyModel(t)
 	addTurn(m, strings.Repeat("word ", 40), 40)
 	m.View()
@@ -56,6 +58,7 @@ func TestStickyUserMessageTruncatesLongFirstLine(t *testing.T) {
 }
 
 func TestStickyUserMessageHiddenWhileUserMessageStillVisible(t *testing.T) {
+	t.Parallel()
 	m := newStickyModel(t)
 	addTurn(m, "question", 40)
 	m.View()
@@ -66,6 +69,7 @@ func TestStickyUserMessageHiddenWhileUserMessageStillVisible(t *testing.T) {
 }
 
 func TestStickyUserMessageFollowsLatestTurn(t *testing.T) {
+	t.Parallel()
 	m := newStickyModel(t)
 	addTurn(m, "old question", 30)
 	addTurn(m, "new question", 40)
@@ -79,6 +83,7 @@ func TestStickyUserMessageFollowsLatestTurn(t *testing.T) {
 }
 
 func TestStickyUserMessageYieldsToNextUserMessageAtTop(t *testing.T) {
+	t.Parallel()
 	m := newStickyModel(t)
 	addTurn(m, "old question", 30)
 	addTurn(m, "new question", 40)
@@ -112,6 +117,7 @@ func TestStickyUserMessageCanBeDisabled(t *testing.T) {
 }
 
 func TestStickyUserMessageClickJumpsToMessage(t *testing.T) {
+	t.Parallel()
 	m := newStickyModel(t)
 	addTurn(m, "old question", 30)
 	addTurn(m, "new question", 40)
@@ -140,6 +146,7 @@ func TestStickyUserMessageClickJumpsToMessage(t *testing.T) {
 }
 
 func TestStickyUserMessageClickIgnoredWithoutPin(t *testing.T) {
+	t.Parallel()
 	m := newStickyModel(t)
 	addTurn(m, "question", 40)
 	m.View()

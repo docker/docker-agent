@@ -19,21 +19,23 @@ import (
 )
 
 func TestCodexLargeJSONEvents(t *testing.T) {
+	t.Parallel()
 	for _, size := range []int{10000, 64 * 1024, 1024 * 1024} {
 		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			t.Parallel()
 			text := strings.Repeat("界", size)
 			item, err := json.Marshal(map[string]any{
 				"type": "item.completed",
 				"item": map[string]any{"type": "agent_message", "text": text},
 			})
 			require.NoError(t, err)
-			useCodexCLI(t, string(item)+"\n"+codexCompleted, 0)
+			fixture := codexFixture(t, string(item)+"\n"+codexCompleted, 0)
 			p, err := Factory(&latest.HarnessConfig{Type: TypeCodex})
 			require.NoError(t, err)
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			var received strings.Builder
-			err = p.Run(ctx, "test", func(ev harness.Event) {
+			err = p.Run(ctx, fixture, func(ev harness.Event) {
 				if ev.Type == harness.EventText {
 					received.WriteString(ev.Text)
 				}
@@ -47,6 +49,7 @@ func TestCodexLargeJSONEvents(t *testing.T) {
 const codexCompleted = `{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}` + "\n"
 
 func TestCodexTurnOutcomes(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name   string
 		output string
@@ -68,12 +71,13 @@ func TestCodexTurnOutcomes(t *testing.T) {
 		{name: "nonzero exit after completion", output: codexCompleted, exit: 2, want: "exit status 2"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			useCodexCLI(t, tt.output, tt.exit)
+			t.Parallel()
+			fixture := codexFixture(t, tt.output, tt.exit)
 			p, err := Factory(&latest.HarnessConfig{Type: TypeCodex})
 			require.NoError(t, err)
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
-			err = p.Run(ctx, "test", func(harness.Event) {})
+			err = p.Run(ctx, fixture, func(harness.Event) {})
 			if tt.want == "" {
 				require.NoError(t, err)
 			} else {
@@ -96,45 +100,50 @@ func TestCodexResumeArguments(t *testing.T) {
 }
 
 func TestCodexOversizedEventReturnsWithoutHanging(t *testing.T) {
-	useCodexCLI(t, `{"type":"item.completed","item":{"type":"agent_message","text":"`+strings.Repeat("x", 17*1024*1024)+`"}}`+"\n", 0)
+	t.Parallel()
+	fixture := codexFixture(t, `{"type":"item.completed","item":{"type":"agent_message","text":"`+strings.Repeat("x", 17*1024*1024)+`"}}`+"\n", 0)
 	p, err := Factory(&latest.HarnessConfig{Type: TypeCodex})
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	err = p.Run(ctx, "test", func(harness.Event) {})
+	err = p.Run(ctx, fixture, func(harness.Event) {})
 	require.ErrorContains(t, err, "stream line exceeds")
 	assert.NoError(t, ctx.Err(), "size rejection must not wait for the subprocess")
 }
 
-func useCodexCLI(t *testing.T, output string, exit int) string {
+func codexFixture(t *testing.T, output string, exit int) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script shim test")
 	}
 	dir := t.TempDir()
-	outPath := filepath.Join(dir, "events.jsonl")
-	argsPath := filepath.Join(dir, "args")
-	require.NoError(t, os.WriteFile(outPath, []byte(output), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "events.jsonl"), []byte(output), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "exit-code"), []byte(strconv.Itoa(exit)+"\n"), 0o600))
+	return dir
+}
+
+func useCodexCLI(t *testing.T, output string, exit int) string {
+	t.Helper()
+	dir := codexFixture(t, output, exit)
 	// Reuse the executable inode to avoid macOS's per-file cold-exec checks.
 	binary, err := filepath.Abs("testdata/codex")
 	require.NoError(t, err)
 	require.NoError(t, os.Symlink(binary, filepath.Join(dir, "codex")))
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	return argsPath
+	return filepath.Join(dir, "args")
 }
 
 func TestCodexCancellation(t *testing.T) {
-	useCodexCLI(t, "", 0)
-	dir := strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))[0]
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "wait"), nil, 0o600))
+	t.Parallel()
+	fixture := codexFixture(t, "", 0)
+	require.NoError(t, os.WriteFile(filepath.Join(fixture, "wait"), nil, 0o600))
 	p, err := Factory(&latest.HarnessConfig{Type: TypeCodex})
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	watchdog, stop := context.WithTimeout(ctx, 30*time.Second)
 	defer stop()
-	err = p.Run(watchdog, "test", func(ev harness.Event) {
+	err = p.Run(watchdog, fixture, func(ev harness.Event) {
 		if ev.Type == harness.EventSessionID {
 			cancel()
 		}
@@ -143,12 +152,13 @@ func TestCodexCancellation(t *testing.T) {
 }
 
 func TestCodexSlowConsumer(t *testing.T) {
-	useCodexCLI(t, `{"type":"item.completed","item":{"type":"agent_message","text":"answer"}}`+"\n"+codexCompleted, 0)
+	t.Parallel()
+	fixture := codexFixture(t, `{"type":"item.completed","item":{"type":"agent_message","text":"answer"}}`+"\n"+codexCompleted, 0)
 	p, err := Factory(&latest.HarnessConfig{Type: TypeCodex})
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	err = p.Run(ctx, "test", func(ev harness.Event) {
+	err = p.Run(ctx, fixture, func(ev harness.Event) {
 		if ev.Type == harness.EventText {
 			// The leader exits while the consumer is still handling this event.
 			<-time.After(2200 * time.Millisecond)
@@ -158,19 +168,20 @@ func TestCodexSlowConsumer(t *testing.T) {
 }
 
 func TestCodexLargeToolOutput(t *testing.T) {
+	t.Parallel()
 	output := strings.Repeat("output\n", 20000)
 	item, err := json.Marshal(map[string]any{
 		"type": "item.completed",
 		"item": map[string]any{"type": "command_execution", "id": "tool-1", "aggregated_output": output, "exit_code": 0},
 	})
 	require.NoError(t, err)
-	useCodexCLI(t, string(item)+"\n"+codexCompleted, 0)
+	fixture := codexFixture(t, string(item)+"\n"+codexCompleted, 0)
 	p, err := Factory(&latest.HarnessConfig{Type: TypeCodex})
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	var result harness.Event
-	require.NoError(t, p.Run(ctx, "test", func(ev harness.Event) {
+	require.NoError(t, p.Run(ctx, fixture, func(ev harness.Event) {
 		if ev.Type == harness.EventToolResult {
 			result = ev
 		}
@@ -181,38 +192,40 @@ func TestCodexLargeToolOutput(t *testing.T) {
 }
 
 func TestCodexValidationPerInvocation(t *testing.T) {
+	t.Parallel()
 	for _, resume := range []bool{false, true} {
 		t.Run(strconv.FormatBool(resume), func(t *testing.T) {
-			useCodexCLI(t, codexCompleted, 0)
+			t.Parallel()
+			fixture := codexFixture(t, codexCompleted, 0)
 			p, err := Factory(&latest.HarnessConfig{Type: TypeCodex})
 			require.NoError(t, err)
 			run := func(ctx context.Context) error {
 				if resume {
-					return p.Resume(ctx, "thread-id", "test", func(harness.Event) {})
+					return p.Resume(ctx, "thread-id", fixture, func(harness.Event) {})
 				}
-				return p.Run(ctx, "test", func(harness.Event) {})
+				return p.Run(ctx, fixture, func(harness.Event) {})
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			require.NoError(t, run(ctx))
-			dir := strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))[0]
-			require.NoError(t, os.WriteFile(filepath.Join(dir, "events.jsonl"), []byte(`{"type":"turn.started"}`+"\n"), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(fixture, "events.jsonl"), []byte(`{"type":"turn.started"}`+"\n"), 0o600))
 			require.ErrorContains(t, run(ctx), "without turn.completed")
 		})
 	}
 }
 
 func TestCodexErrorsOmitStreamContents(t *testing.T) {
+	t.Parallel()
 	for _, output := range []string{
 		`{"type":"turn.failed","error":{"message":"private-output-marker"}}` + "\n",
 		`{"type":"error","message":"private-output-marker"}` + "\n",
 		`{"type":"private-output-marker` + "\n",
 	} {
-		useCodexCLI(t, output, 0)
+		fixture := codexFixture(t, output, 0)
 		p, err := Factory(&latest.HarnessConfig{Type: TypeCodex})
 		require.NoError(t, err)
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		err = p.Run(ctx, "test", func(harness.Event) {})
+		err = p.Run(ctx, fixture, func(harness.Event) {})
 		cancel()
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "private-output-marker")

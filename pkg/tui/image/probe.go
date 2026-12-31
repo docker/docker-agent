@@ -2,6 +2,7 @@ package image
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"time"
 
@@ -63,6 +64,11 @@ func canProbeKittyGraphics(in, out *os.File) bool {
 	return in != nil && out != nil && isatty.IsTerminal(in.Fd()) && isatty.IsTerminal(out.Fd())
 }
 
+type probeReader interface {
+	io.Reader
+	Cancel() bool
+}
+
 // SupportsKittyGraphics requires exclusive ownership of terminal input.
 func SupportsKittyGraphics(in, out *os.File) bool {
 	if !canProbeKittyGraphics(in, out) {
@@ -81,7 +87,11 @@ func SupportsKittyGraphics(in, out *os.File) bool {
 	}
 	defer reader.Close()
 
-	timer := time.AfterFunc(kittyProbeTimeout, func() { reader.Cancel() })
+	return probeKittyGraphics(reader, out, kittyProbeTimeout)
+}
+
+func probeKittyGraphics(reader probeReader, out io.StringWriter, timeout time.Duration) bool {
+	timer := time.AfterFunc(timeout, func() { reader.Cancel() })
 	defer timer.Stop()
 	if _, err := out.WriteString(kittyProbeQuery + da1Query); err != nil {
 		return false

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -212,13 +213,16 @@ func (a urlSource) adoptCachedEncryptedConfig(ctx context.Context, encPath, want
 // it. For any other body (no such field, non-YAML, or an untrusted host) it
 // returns body unchanged and captures nothing. The trust check mirrors the
 // Docker JWT injection so the value is never captured from an untrusted host.
-func (a urlSource) captureEncryptedConfigFromBody(ctx context.Context, body, encPath string) string {
+func (a urlSource) captureEncryptedConfigFromBody(ctx context.Context, body []byte, encPath string) []byte {
 	if !isTrustedDockerURL(a.url) {
+		return body
+	}
+	if !bytes.Contains(body, []byte(httpclient.EncryptedConfigBodyField)) && bytes.IndexByte(body, '\\') < 0 {
 		return body
 	}
 
 	var doc yaml.MapSlice
-	if err := yaml.Unmarshal([]byte(body), &doc); err != nil {
+	if err := yaml.Unmarshal(body, &doc); err != nil {
 		// Not a YAML mapping (or malformed); leave it for the strict parser to
 		// report a precise error later.
 		return body
@@ -252,7 +256,7 @@ func (a urlSource) captureEncryptedConfigFromBody(ctx context.Context, body, enc
 		slog.DebugContext(ctx, "Failed to re-encode agent YAML after stripping encrypted config", "url", a.url, "error", err)
 		return body
 	}
-	return string(out)
+	return out
 }
 
 // sendEncryptedQueryParam is the query parameter docker-agent adds to a trusted
@@ -463,7 +467,7 @@ func (a urlSource) read(ctx context.Context, cacheDir, cachePath, etagPath, encP
 	// the encrypted config as a top-level YAML field, capture it and strip the
 	// field so the cached content is the plain agent YAML (raw-YAML sources and
 	// untrusted hosts are returned unchanged).
-	data = []byte(a.captureEncryptedConfigFromBody(ctx, string(data), encPath))
+	data = a.captureEncryptedConfigFromBody(ctx, data, encPath)
 
 	// Cache the response
 	if err := os.MkdirAll(cacheDir, 0o700); err == nil {

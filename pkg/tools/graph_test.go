@@ -31,6 +31,7 @@ type sliceToolSet []string
 func (sliceToolSet) Tools(context.Context) ([]tools.Tool, error) { return nil, nil }
 
 func TestWalkTraversesDecoratorsBeforeCompositeChildren(t *testing.T) {
+	t.Parallel()
 	leaf := &graphToolSet{name: "leaf"}
 	decorated := &graphToolSet{name: "decorated", inner: leaf}
 	first := &graphToolSet{name: "first"}
@@ -47,6 +48,7 @@ func TestWalkTraversesDecoratorsBeforeCompositeChildren(t *testing.T) {
 }
 
 func TestWalkPrunesDescendants(t *testing.T) {
+	t.Parallel()
 	child := &graphToolSet{name: "child"}
 	root := &graphToolSet{name: "root", children: []tools.ToolSet{child}}
 
@@ -60,6 +62,7 @@ func TestWalkPrunesDescendants(t *testing.T) {
 }
 
 func TestWalkVisitsSharedNodesOnceAndBreaksCycles(t *testing.T) {
+	t.Parallel()
 	root := &graphToolSet{name: "root"}
 	shared := &graphToolSet{name: "shared"}
 	root.children = []tools.ToolSet{shared, shared}
@@ -75,6 +78,7 @@ func TestWalkVisitsSharedNodesOnceAndBreaksCycles(t *testing.T) {
 }
 
 func TestWalkIgnoresTypedNilToolSets(t *testing.T) {
+	t.Parallel()
 	var root *graphToolSet
 	var visited bool
 	tools.Walk(root, func(tools.ToolSet) bool {
@@ -85,6 +89,7 @@ func TestWalkIgnoresTypedNilToolSets(t *testing.T) {
 }
 
 func TestWalkAcceptsNonComparableToolSetValues(t *testing.T) {
+	t.Parallel()
 	var count int
 	tools.Walk(sliceToolSet{"value"}, func(tools.ToolSet) bool {
 		count++
@@ -94,6 +99,7 @@ func TestWalkAcceptsNonComparableToolSetValues(t *testing.T) {
 }
 
 func TestFindUsesDeterministicOuterFirstOrder(t *testing.T) {
+	t.Parallel()
 	decoratedMatch := &markedToolSet{graphToolSet: graphToolSet{name: "decorated-match"}}
 	childMatch := &markedToolSet{graphToolSet: graphToolSet{name: "child-match"}}
 	root := &graphToolSet{inner: decoratedMatch, children: []tools.ToolSet{childMatch}}
@@ -104,6 +110,7 @@ func TestFindUsesDeterministicOuterFirstOrder(t *testing.T) {
 }
 
 func TestFindAllReturnsEveryMatchOnceInGraphOrder(t *testing.T) {
+	t.Parallel()
 	first := &markedToolSet{graphToolSet: graphToolSet{name: "first"}}
 	second := &markedToolSet{graphToolSet: graphToolSet{name: "second"}}
 	root := &graphToolSet{children: []tools.ToolSet{first, second, first}}

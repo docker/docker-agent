@@ -168,7 +168,7 @@ func TestChatPageInlineEditHandlers(t *testing.T) {
 		p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), queueTestRuntime{}, sess), service.NewSessionState(sess)).(*chatPage)
 
 		cancelled := false
-		p.msgCancel = func() { cancelled = true }
+		p.run.msgCancel = func() { cancelled = true }
 		p.queue.queued = []queuedMessage{{content: "queued"}}
 
 		_, beginCmd := p.handleEditUserMessage(msgtypes.EditUserMessageMsg{
@@ -182,7 +182,7 @@ func TestChatPageInlineEditHandlers(t *testing.T) {
 		_, commitCmd := p.handleInlineEditCommitted(messages.InlineEditCommittedMsg{Content: "edited"})
 		require.NotNil(t, commitCmd)
 		assert.True(t, cancelled, "active stream should be cancelled on commit")
-		assert.Nil(t, p.msgCancel)
+		assert.Nil(t, p.run.msgCancel)
 		assert.Empty(t, p.queue.queued)
 
 		var branchMsg *msgtypes.BranchFromEditMsg
@@ -231,11 +231,11 @@ func TestChatPageHandleInterrupt(t *testing.T) {
 		cancelled := false
 		_, cancel := context.WithCancel(t.Context())
 		t.Cleanup(cancel)
-		p.msgCancel = func() {
+		p.run.msgCancel = func() {
 			cancelled = true
 			cancel()
 		}
-		p.working = true
+		p.run.working = true
 		return p, &cancelled
 	}
 
@@ -253,7 +253,7 @@ func TestChatPageHandleInterrupt(t *testing.T) {
 		cmd := p.handleInterrupt()
 		require.NotNil(t, cmd)
 		assert.True(t, *cancelled)
-		assert.Nil(t, p.msgCancel)
+		assert.Nil(t, p.run.msgCancel)
 	})
 
 	t.Run("double-tap cancels on second press", func(t *testing.T) {
@@ -264,7 +264,7 @@ func TestChatPageHandleInterrupt(t *testing.T) {
 		cmd := p.handleInterrupt()
 		require.NotNil(t, cmd)
 		assert.True(t, *cancelled)
-		assert.Nil(t, p.msgCancel)
+		assert.Nil(t, p.run.msgCancel)
 	})
 }
 
@@ -274,19 +274,19 @@ func TestResetStreamState(t *testing.T) {
 	sess := session.New()
 	p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), queueTestRuntime{}, sess), service.NewSessionState(sess)).(*chatPage)
 
-	p.streamDepth = 2
-	p.agentStack = []string{"root", "child"}
-	p.sessionStreams.Start("s1", "stream-1")
-	p.sessionStreams.Start("s1", "stream-2")
-	beforeReset := p.contentIdentity.ResolveStream("s1", "stream-1", "")
+	p.stream.depth = 2
+	p.stream.agentStack = []string{"root", "child"}
+	p.stream.sessionStreams.Start("s1", "stream-1")
+	p.stream.sessionStreams.Start("s1", "stream-2")
+	beforeReset := p.stream.resolveContent("s1", "stream-1", "")
 
-	p.resetStreamState()
+	p.stream.reset()
 
-	assert.Zero(t, p.streamDepth)
-	assert.Nil(t, p.agentStack)
-	finished, _ := p.sessionStreams.Stop("s1", "stream-1")
-	assert.True(t, finished, "resetStreamState should clear active session streams")
-	afterReset := p.contentIdentity.ResolveStream("s1", "stream-1", "")
+	assert.Zero(t, p.stream.depth)
+	assert.Nil(t, p.stream.agentStack)
+	finished, _ := p.stream.sessionStreams.Stop("s1", "stream-1")
+	assert.True(t, finished, "reset should clear active session streams")
+	afterReset := p.stream.resolveContent("s1", "stream-1", "")
 	assert.NotEqual(t, beforeReset.MessageID, afterReset.MessageID)
 }
 

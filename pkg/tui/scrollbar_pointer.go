@@ -28,7 +28,7 @@ func (m *appModel) updateScrollbarPointer(msg tea.Msg) tea.Cmd {
 		}
 		return nil
 	}
-	if !ok || m.dialogMgr.Open() || m.paneHidden {
+	if !ok || m.dialogMgr.Open() || m.view.paneHidden {
 		return nil
 	}
 	var x, y int
@@ -53,10 +53,10 @@ func (m *appModel) clearDialogScrollbarPointer() {
 }
 
 func (m *appModel) clearInactiveScrollbarPointer(previous chat.Page) {
-	if m.paneHidden {
+	if m.view.paneHidden {
 		m.clearDialogScrollbarPointer()
 	}
-	if previous != m.activeTab.chatPage || m.dialogMgr.Open() || m.paneHidden {
+	if previous != m.activeTab.chatPage || m.dialogMgr.Open() || m.view.paneHidden {
 		if owner, ok := previous.(chatScrollbarPointer); ok {
 			owner.ClearScrollbarPointer()
 		}

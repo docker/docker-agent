@@ -1,5 +1,6 @@
 {
   "name": "nodecode",
+  "display_name": "Nodecode",
   "api_type": "openai",
   "base_url": "https://api.nodecode.ai/v1",
   "default_model": "nodecode-cyber-v1",

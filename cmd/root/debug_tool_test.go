@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/docker/portcullis"
@@ -28,8 +29,11 @@ import (
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/modelsdev/embedded"
+	"github.com/docker/docker-agent/pkg/teamloader"
 	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/tools/builtin/deferred"
 	"github.com/docker/docker-agent/pkg/tools/builtin/filesystem"
+	"github.com/docker/docker-agent/pkg/tools/codemode"
 )
 
 const debugToolConfig = `
@@ -411,6 +415,270 @@ func TestDebugToolsetsCommand_IncludesDeferredTools(t *testing.T) {
 	}
 	require.True(t, found, "deferred filesystem tool must be discoverable")
 }
+
+func TestDebugToolsetsCommand_ReportsFailedToolsets(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "agent.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(`agents:
+  root:
+    model: openai/gpt-4o
+    toolsets:
+      - type: think
+      - type: mcp
+        name: broken
+        command: ./missing-mcp-server
+        version: "false" # do not install it
+`), 0o600))
+	flags := &debugFlags{toolsetsJSON: true}
+	flags.runConfig.EnvProviderOverride = environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"})
+	flags.runConfig.ModelsDevStoreOverride = modelsdev.NewDatabaseStore(embedded.Snapshot())
+
+	var out, warnings bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetContext(t.Context())
+	cmd.SetOut(&out)
+	cmd.SetErr(&warnings)
+	require.NoError(t, flags.runDebugToolsetsCommand(cmd, []string{path}))
+
+	assert.Contains(t, warnings.String(), "Warning: agent root: ")
+	assert.Contains(t, warnings.String(), "missing-mcp-server")
+	var infos []agentToolsInfo
+	require.NoError(t, json.Unmarshal(out.Bytes(), &infos), "warnings must not break the JSON output")
+	require.Len(t, infos, 1)
+	assert.Len(t, infos[0].Tools, 1)
+}
+
+func TestDebugToolsetsCommand_EscapesServerErrors(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			ID json.RawMessage `json:"id"`
+		}
+		if json.NewDecoder(r.Body).Decode(&request) != nil || request.ID == nil {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"denied é\u001b[2J\u009b1m\r\nWarning: fake"}}`, request.ID)
+	}))
+	t.Cleanup(server.Close)
+
+	_, warnings, err := runDebugToolsets(t, t.Context(), server.URL)
+	require.NoError(t, err)
+
+	assert.Contains(t, warnings, `denied é\x1b[2J\u009b1m\r\nWarning: fake`)
+	assert.Equal(t, 1, strings.Count(warnings, "\n"), "one line per warning")
+}
+
+func TestDebugToolsetsCommand_KeepsOpenAPICredentialsOut(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(server.Close)
+	specURL := strings.Replace(server.URL, "://", "://user:secret@", 1)
+
+	for _, deferLoading := range []string{"false", "true"} {
+		_, warnings, err := runDebugToolsetsConfig(t, t.Context(), fmt.Sprintf(`
+      - type: openapi
+        url: %s/spec.json?token=secret
+        allow_private_ips: true
+        defer: %s
+`, specURL, deferLoading))
+		require.NoError(t, err)
+		assert.Contains(t, warnings, server.URL+"/spec.json: unexpected status code 404")
+		assert.Equal(t, 1, strings.Count(warnings, "\n"))
+		assert.NotContains(t, warnings, "secret")
+	}
+}
+
+func TestDebugToolsetsCommand_Canceled(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { cancel() }))
+	t.Cleanup(server.Close)
+
+	out, warnings, err := runDebugToolsets(t, ctx, server.URL)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, out)
+	assert.Empty(t, warnings)
+}
+
+// runDebugToolsets runs "debug toolsets" for an agent with one MCP server.
+func runDebugToolsets(t *testing.T, ctx context.Context, serverURL string) (out, warnings string, err error) {
+	t.Helper()
+
+	return runDebugToolsetsConfig(t, ctx, fmt.Sprintf(`
+      - type: mcp
+        name: hostile
+        allow_private_ips: true
+        remote:
+          url: %s
+          transport_type: streamable
+`, serverURL))
+}
+
+func runDebugToolsetsConfig(t *testing.T, ctx context.Context, toolsets string) (out, warnings string, err error) {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "agent.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("agents:\n  root:\n    model: openai/gpt-4o\n    toolsets:"+toolsets), 0o600))
+	flags := &debugFlags{}
+	flags.runConfig.EnvProviderOverride = environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"})
+	flags.runConfig.ModelsDevStoreOverride = modelsdev.NewDatabaseStore(embedded.Snapshot())
+
+	var stdout, stderr bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetContext(ctx)
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	err = flags.runDebugToolsetsCommand(cmd, []string{path})
+	return stdout.String(), stderr.String(), err
+}
+
+type startToolSet struct {
+	name  string
+	start func(context.Context) error
+}
+
+func (s startToolSet) Tools(context.Context) ([]tools.Tool, error) {
+	return []tools.Tool{{Name: s.name}}, nil
+}
+func (s startToolSet) Describe() string                { return s.name }
+func (s startToolSet) Start(ctx context.Context) error { return s.start(ctx) }
+func (s startToolSet) Stop(context.Context) error      { return nil }
+
+func TestListDebugTools_ReportsToolsetsThatDidNotStart(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		a := agent.New("ro\not", "test", agent.WithToolSets(
+			startToolSet{"ready", func(context.Context) error { return nil }},
+			startToolSet{"slow", func(context.Context) error { <-release; return nil }},
+			startToolSet{"timeout", func(context.Context) error { return context.DeadlineExceeded }},
+			codemode.Wrap(startToolSet{"login", func(ctx context.Context) error {
+				assert.False(t, tools.InteractivePromptsAllowed(ctx))
+				return &tools.AuthorizationRequiredError{URL: "https://user:secret@example.test"}
+			}}),
+		))
+
+		var warnings bytes.Buffer
+		begin := time.Now()
+		available, err := listDebugTools(t.Context(), &warnings, a)
+		require.NoError(t, err)
+
+		assert.Equal(t, tools.DefaultStartTimeout, time.Since(begin), "wait once")
+		require.Len(t, available, 1)
+		assert.Equal(t, "ready", available[0].Name)
+		assert.Equal(t, `Warning: agent ro\not: slow did not start properly, its tools may be missing: context deadline exceeded
+Warning: agent ro\not: timeout did not start properly, its tools may be missing: context deadline exceeded
+Warning: agent ro\not: *codemode.codeModeTool did not start properly, its tools may be missing: login: interactive OAuth authorization required
+`, warnings.String())
+	})
+}
+
+func TestListDebugTools_KeepsHealthyToolsWhenOthersHang(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		neverStarts := tools.NewStartable(startToolSet{"slow", func(context.Context) error { <-release; return nil }})
+		neverLists := func(name string) tools.ToolSet {
+			return listToolSet{name, func(context.Context) ([]tools.Tool, error) { <-release; return nil, nil }}
+		}
+		healthy := func(name string) tools.ToolSet {
+			return listToolSet{name, func(ctx context.Context) ([]tools.Tool, error) { return []tools.Tool{{Name: name}}, ctx.Err() }}
+		}
+		// Ends without an error, but too late for its tools to be used.
+		late := listToolSet{"late", func(ctx context.Context) ([]tools.Tool, error) { <-ctx.Done(); return nil, nil }}
+
+		catalog := deferred.New()
+		catalog.AddSource(neverStarts, true, nil)
+		catalog.AddSource(tools.NewStartable(neverLists("deferred hangs")), true, nil)
+		catalog.AddSource(healthy("deferred"), true, nil)
+		a := agent.New("root", "test", agent.WithToolSets(
+			teamloader.WithNoToolsFilter(neverStarts), neverLists("direct hangs"), late, healthy("direct"), catalog,
+		))
+
+		var warnings bytes.Buffer
+		begin := time.Now()
+		available, err := listDebugTools(t.Context(), &warnings, a)
+		require.NoError(t, err)
+		assert.Equal(t, 3*tools.DefaultStartTimeout, time.Since(begin), "one start and two lists")
+
+		var names []string
+		for _, tool := range available {
+			names = append(names, tool.Name)
+		}
+		assert.Equal(t, []string{"direct", deferred.ToolNameSearchTool, deferred.ToolNameAddTool, "deferred"}, names)
+		assert.Equal(t, `Warning: agent root: slow did not start properly, its tools may be missing: context deadline exceeded
+Warning: agent root: deferred hangs list failed: context deadline exceeded
+Warning: agent root: direct hangs list failed: context deadline exceeded
+Warning: agent root: late list failed: context deadline exceeded
+`, warnings.String())
+	})
+}
+
+func TestListDebugTools_LimitsEachToolsetOfCodeMode(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		slow := func(name string) tools.ToolSet {
+			return listToolSet{name, func(ctx context.Context) ([]tools.Tool, error) {
+				select {
+				case <-time.After(tools.DefaultStartTimeout * 2 / 3):
+				case <-ctx.Done():
+				}
+				return []tools.Tool{{Name: name}}, ctx.Err()
+			}}
+		}
+		a := agent.New("root", "test", agent.WithToolSets(codemode.Wrap(slow("first"), slow("second"))))
+
+		var warnings bytes.Buffer
+		available, err := listDebugTools(t.Context(), &warnings, a)
+		require.NoError(t, err)
+		assert.Len(t, available, 1)
+		assert.Empty(t, warnings.String())
+	})
+}
+
+func TestListDebugTools_CanceledWithoutWarnings(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancelStart := context.WithCancel(t.Context())
+	assertCanceledWithoutWarnings(t, ctx, startToolSet{"start", func(ctx context.Context) error {
+		cancelStart()
+		return ctx.Err()
+	}})
+
+	ctx, cancelList := context.WithCancel(t.Context())
+	assertCanceledWithoutWarnings(t, ctx, listToolSet{"list", func(ctx context.Context) ([]tools.Tool, error) {
+		cancelList()
+		return nil, ctx.Err()
+	}})
+}
+
+func assertCanceledWithoutWarnings(t *testing.T, ctx context.Context, toolSet tools.ToolSet) {
+	t.Helper()
+
+	var warnings bytes.Buffer
+	_, err := listDebugTools(ctx, &warnings, agent.New("root", "test", agent.WithToolSets(toolSet)))
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, warnings.String(), "a canceled toolset did not fail")
+}
+
+type listToolSet struct {
+	name string
+	list func(context.Context) ([]tools.Tool, error)
+}
+
+func (l listToolSet) Tools(ctx context.Context) ([]tools.Tool, error) { return l.list(ctx) }
+func (l listToolSet) Describe() string                                { return l.name }
 
 func TestCallDebugTool_CanceledWriteFile(t *testing.T) {
 	t.Parallel()

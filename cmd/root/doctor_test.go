@@ -20,6 +20,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/model/provider/dmr"
+	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/userconfig"
 )
 
@@ -32,6 +33,7 @@ func withDoctorTestEnv(env map[string]string, dmrModels []string, dmrErr error) 
 	return func(f *doctorFlags) {
 		mapProvider := environment.NewMapEnvProvider(env)
 		f.runConfig.EnvProviderForTests = mapProvider
+		f.runConfig.ModelsDevStoreOverride = modelsdev.NewDatabaseStore(&modelsdev.Database{})
 		f.sourcesForTests = []environment.Source{{Name: "environment", Provider: mapProvider}}
 		f.loadHookDropIns = func() *latest.HooksConfig { return nil }
 		f.dmrLister = func(context.Context) ([]string, error) { return dmrModels, dmrErr }
@@ -52,8 +54,11 @@ func withClaudeProbe(status codingharness.ClaudeCLIStatus) doctorCmdOption {
 func executeDoctor(t *testing.T, args []string, opts ...doctorCmdOption) (string, error) {
 	t.Helper()
 
+	defaultStoreOpt := func(f *doctorFlags) {
+		f.runConfig.ModelsDevStoreOverride = modelsdev.NewDatabaseStore(&modelsdev.Database{})
+	}
 	var buf bytes.Buffer
-	cmd := newDoctorCmd(opts...)
+	cmd := newDoctorCmd(append([]doctorCmdOption{defaultStoreOpt}, opts...)...)
 	cmd.SilenceErrors = true
 	cmd.SetOut(&buf)
 	cmd.SetErr(&buf)

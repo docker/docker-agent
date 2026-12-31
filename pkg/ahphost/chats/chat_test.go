@@ -2,6 +2,8 @@ package chats
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1524,4 +1526,861 @@ func TestMoveChatReordersWithinItsSession(t *testing.T) {
 		}
 		return movable[main] && !movable["ahp-chat:/c"] && movable["ahp-chat:/b"]
 	}, waitTimeout, tick)
+}
+
+func makeAttachmentMessage(t *testing.T, text string) ahptypes.Message {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "attachment.pdf")
+	data := bytes.Repeat([]byte("a"), 4096)
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	file := ahptypes.MessageAttachment{Value: &ahptypes.MessageResourceAttachment{
+		Type:        ahptypes.MessageAttachmentKindResource,
+		Uri:         wire.FileURI(path),
+		Label:       "attachment.pdf",
+		ContentType: new("application/pdf"),
+	}}
+	return userPrompt(text, file)
+}
+
+func TestRunnerWorkBudgetChurnBehindBlockedTurnAndRecovery(t *testing.T) {
+	started := make(chan string, 4)
+	releaseBlock := make(chan struct{})
+	h := startHost(t, func(turn *fakeTurn) {
+		if strings.HasPrefix(turn.text, "block-") {
+			started <- turn.text
+			<-releaseBlock
+			return
+		}
+		echoes(turn)
+	})
+	t.Cleanup(func() {
+		select {
+		case <-releaseBlock:
+		default:
+			close(releaseBlock)
+		}
+	})
+	client, _ := h.Connect(t)
+	chat1 := createSession(t, client)
+	chat2 := "ahp-chat:/two"
+	require.NoError(t, client.Request(t.Context(), "createChat", ahptypes.CreateChatParams{Channel: sessionURI, Chat: chat2}, nil))
+	m1 := mirrorChat(t, client, chat1)
+	m2 := mirrorChat(t, client, chat2)
+
+	startTurn(t, client, chat1, "t1", "block-1")
+	startTurn(t, client, chat2, "b1", "block-2")
+	for range 2 {
+		select {
+		case <-started:
+		case <-time.After(waitTimeout):
+			t.Fatal("blocked turns did not start")
+		}
+	}
+	require.Eventually(t, func() bool { return h.chats.runnerBudget.usedBytes() == 0 }, waitTimeout, tick)
+
+	msgLarge := makeAttachmentMessage(t, "large waiting turn")
+	largePrompt, err := h.chats.prompt(msgLarge)
+	require.NoError(t, err)
+	largeCost := startOpBytes("t2", "", largePrompt)
+	h.chats.runnerBudget.setLimit(largeCost)
+
+	// Cancel t1 while it stays blocked draining, then queue a large waiting replacement.
+	ahptest.Dispatch(t, client, chat1, &ahptypes.ChatTurnCancelledAction{
+		Type: ahptypes.ActionTypeChatTurnCancelled, TurnId: "t1", Duration: 10,
+	})
+	m1.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn == nil })
+
+	ahptest.Dispatch(t, client, chat1, &ahptypes.ChatTurnStartedAction{
+		Type: ahptypes.ActionTypeChatTurnStarted, TurnId: "t2", Message: msgLarge, StartedAt: wire.Timestamp(time.Now()),
+	})
+	m1.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn != nil && s.ActiveTurn.Id == "t2" })
+	assert.Equal(t, largeCost, h.chats.runnerBudget.usedBytes())
+
+	// Cancelling the waiting turn must succeed even when the budget is full,
+	// immediately releasing its prompt bytes while retaining op metadata.
+	ahptest.Dispatch(t, client, chat1, &ahptypes.ChatTurnCancelledAction{
+		Type: ahptypes.ActionTypeChatTurnCancelled, TurnId: "t2", Duration: 10,
+	})
+	m1.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn == nil })
+	assert.Equal(t, cancelledTurnOpBytes("t2"), h.chats.runnerBudget.usedBytes())
+
+	// Tighten the budget so churn across both chats hits the cap.
+	smallPrompt, err := h.chats.prompt(userPrompt("small"))
+	require.NoError(t, err)
+	smallCost := startOpBytes("t3", "", smallPrompt)
+	h.chats.runnerBudget.setLimit(cancelledTurnOpBytes("t2") + cancelledTurnOpBytes("t3") + smallCost)
+
+	ahptest.Dispatch(t, client, chat2, &ahptypes.ChatTurnCancelledAction{
+		Type: ahptypes.ActionTypeChatTurnCancelled, TurnId: "b1", Duration: 10,
+	})
+	m2.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn == nil })
+
+	startTurn(t, client, chat1, "t3", "small")
+	m1.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn != nil && s.ActiveTurn.Id == "t3" })
+	ahptest.Dispatch(t, client, chat1, &ahptypes.ChatTurnCancelledAction{
+		Type: ahptypes.ActionTypeChatTurnCancelled, TurnId: "t3", Duration: 10,
+	})
+	m1.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn == nil })
+
+	startTurn(t, client, chat2, "b2", "small")
+	m2.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn != nil && s.ActiveTurn.Id == "b2" })
+
+	// Next replacement on chat1 exceeds the host-wide runner budget and must be
+	// rejected without creating a phantom active turn.
+	startTurn(t, client, chat1, "t4", "small")
+	m1.until(t, func(*ahptypes.ChatState) bool { return len(m1.rejected) > 0 })
+	require.Len(t, m1.rejected, 1)
+	require.NotNil(t, m1.rejected[0].RejectionReason)
+	assert.Contains(t, *m1.rejected[0].RejectionReason, "runner work byte budget")
+	assert.Nil(t, m1.state.ActiveTurn)
+	assert.NotContains(t, turnIDs(&m1.state), "t4")
+
+	// Unblock draining turns: accepted work drains, budget returns to zero,
+	// cancelled waiting turns preserve spans, and subsequent turns succeed.
+	close(releaseBlock)
+	m2.until(t, turnEnded("b2"))
+	require.Eventually(t, func() bool { return h.chats.runnerBudget.usedBytes() == 0 }, waitTimeout, tick)
+
+	ahptest.Dispatch(t, client, chat1, &ahptypes.ChatTruncatedAction{
+		Type: ahptypes.ActionTypeChatTruncated, TurnId: new("t2"),
+	})
+	m1.until(t, func(s *ahptypes.ChatState) bool { return len(s.Turns) == 2 && s.Turns[1].Id == "t2" })
+
+	startTurn(t, client, chat1, "t5", "recovered")
+	m1.until(t, turnEnded("t5"))
+	assert.Equal(t, []string{"t1", "t2", "t5"}, turnIDs(&m1.state))
+	assert.Equal(t, int64(0), h.chats.runnerBudget.usedBytes())
+	assertConverged(t, client, m1)
+	assertConverged(t, client, m2)
+}
+
+func TestRunnerWorkBudgetTruncatePrunesAndOrdersBeforeNextTurn(t *testing.T) {
+	t1Started := make(chan struct{})
+	releaseBlock := make(chan struct{})
+	h := startHost(t, func(turn *fakeTurn) {
+		if turn.text == "block" {
+			close(t1Started)
+			<-releaseBlock
+			return
+		}
+		echoes(turn)
+	})
+	t.Cleanup(func() {
+		select {
+		case <-releaseBlock:
+		default:
+			close(releaseBlock)
+		}
+	})
+	client, _ := h.Connect(t)
+	chat := createSession(t, client)
+	m := mirrorChat(t, client, chat)
+
+	startTurn(t, client, chat, "t0", "t0")
+	m.until(t, turnEnded("t0"))
+
+	startTurn(t, client, chat, "t1", "block")
+	select {
+	case <-t1Started:
+	case <-time.After(waitTimeout):
+		t.Fatal("t1 did not start")
+	}
+	ahptest.Dispatch(t, client, chat, &ahptypes.ChatTurnCancelledAction{
+		Type: ahptypes.ActionTypeChatTurnCancelled, TurnId: "t1", Duration: 10,
+	})
+	m.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn == nil })
+
+	msgLarge := makeAttachmentMessage(t, "large waiting")
+	largePrompt, err := h.chats.prompt(msgLarge)
+	require.NoError(t, err)
+	largeCost := startOpBytes("t2", "", largePrompt)
+	h.chats.runnerBudget.setLimit(largeCost)
+
+	ahptest.Dispatch(t, client, chat, &ahptypes.ChatTurnStartedAction{
+		Type: ahptypes.ActionTypeChatTurnStarted, TurnId: "t2", Message: msgLarge, StartedAt: wire.Timestamp(time.Now()),
+	})
+	m.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn != nil && s.ActiveTurn.Id == "t2" })
+	assert.Equal(t, largeCost, h.chats.runnerBudget.usedBytes())
+
+	// Truncating to t0 while the budget is full succeeds because dropping t2
+	// has a negative net byte delta, and orders truncation before t3.
+	ahptest.Dispatch(t, client, chat, &ahptypes.ChatTruncatedAction{
+		Type: ahptypes.ActionTypeChatTruncated, TurnId: new("t0"),
+	})
+	m.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn == nil && len(s.Turns) == 1 })
+	assert.Equal(t, truncateOpBytes(new("t0")), h.chats.runnerBudget.usedBytes())
+
+	startTurn(t, client, chat, "t3", "t3")
+	close(releaseBlock)
+	m.until(t, turnEnded("t3"))
+
+	assert.Equal(t, []string{"t0", "t3"}, turnIDs(&m.state))
+	assert.Equal(t, []string{"t0", "reply", "t3", "reply"}, h.backend.chat(0).historySnapshot())
+	assert.Equal(t, int64(0), h.chats.runnerBudget.usedBytes())
+	assert.Empty(t, m.rejected)
+	assertConverged(t, client, m)
+}
+
+func TestRunnerWorkBudgetPreservesQueuedMessagesAndRecovers(t *testing.T) {
+	a1Started := make(chan struct{})
+	releaseBlock := make(chan struct{})
+	h := startHost(t, func(turn *fakeTurn) {
+		if turn.text == "block" {
+			close(a1Started)
+			<-releaseBlock
+			return
+		}
+		echoes(turn)
+	})
+	t.Cleanup(func() {
+		select {
+		case <-releaseBlock:
+		default:
+			close(releaseBlock)
+		}
+	})
+	client, _ := h.Connect(t)
+	createSession(t, client)
+	chatA := "ahp-chat:/a"
+	chatB := "ahp-chat:/b"
+	require.NoError(t, client.Request(t.Context(), "createChat", ahptypes.CreateChatParams{Channel: sessionURI, Chat: chatA}, nil))
+	require.NoError(t, client.Request(t.Context(), "createChat", ahptypes.CreateChatParams{Channel: sessionURI, Chat: chatB}, nil))
+	mA := mirrorChat(t, client, chatA)
+	mB := mirrorChat(t, client, chatB)
+
+	startTurn(t, client, chatA, "a1", "block")
+	select {
+	case <-a1Started:
+	case <-time.After(waitTimeout):
+		t.Fatal("a1 did not start")
+	}
+	ahptest.Dispatch(t, client, chatA, &ahptypes.ChatTurnCancelledAction{
+		Type: ahptypes.ActionTypeChatTurnCancelled, TurnId: "a1", Duration: 10,
+	})
+	mA.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn == nil })
+
+	msgLarge := makeAttachmentMessage(t, "fill budget")
+	largePrompt, err := h.chats.prompt(msgLarge)
+	require.NoError(t, err)
+	largeCost := startOpBytes("a2", "", largePrompt)
+	h.chats.runnerBudget.setLimit(largeCost)
+
+	ahptest.Dispatch(t, client, chatA, &ahptypes.ChatTurnStartedAction{
+		Type: ahptypes.ActionTypeChatTurnStarted, TurnId: "a2", Message: msgLarge, StartedAt: wire.Timestamp(time.Now()),
+	})
+	mA.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn != nil && s.ActiveTurn.Id == "a2" })
+	assert.Equal(t, largeCost, h.chats.runnerBudget.usedBytes())
+
+	// Queueing a message on idle chat B must not lose it or create a phantom turn
+	// when runner budget prevents starting it.
+	setPending(t, client, chatB, "q1", ahptypes.PendingMessageKindQueued, userPrompt("queued on b"))
+	mB.until(t, func(s *ahptypes.ChatState) bool { return pendingMessage(s, "q1") != nil })
+	// Wait until consumeQueued has registered chatB as blocked on the runner budget.
+	require.Eventually(t, func() bool {
+		h.chats.mu.Lock()
+		defer h.chats.mu.Unlock()
+		_, blocked := h.chats.blockedQueued[chatB]
+		return blocked
+	}, waitTimeout, tick)
+	assert.Nil(t, mB.state.ActiveTurn)
+	assert.Empty(t, mB.state.Turns)
+	assert.NotNil(t, pendingMessage(&mB.state, "q1"))
+
+	// Disposing chat A synchronously releases its queued runner work and wakes chat B.
+	require.NoError(t, client.Request(t.Context(), "disposeChat", ahptypes.DisposeChatParams{Channel: chatA}, nil))
+	mB.until(t, func(s *ahptypes.ChatState) bool {
+		return s.ActiveTurn == nil && len(s.Turns) == 1 && len(s.QueuedMessages) == 0
+	})
+	assert.Equal(t, ahptypes.TurnStateComplete, mB.state.Turns[0].State)
+	assert.Equal(t, int64(0), h.chats.runnerBudget.usedBytes())
+	assertConverged(t, client, mB)
+}
+
+func TestRunnerWorkBudgetHostStartedInitialMessageAndDisposal(t *testing.T) {
+	a1Started := make(chan struct{})
+	releaseBlock := make(chan struct{})
+	h := startHost(t, func(turn *fakeTurn) {
+		if turn.text == "block" {
+			close(a1Started)
+			<-releaseBlock
+			return
+		}
+		echoes(turn)
+	})
+	t.Cleanup(func() {
+		select {
+		case <-releaseBlock:
+		default:
+			close(releaseBlock)
+		}
+	})
+	client, _ := h.Connect(t)
+	createSession(t, client)
+	chatA := "ahp-chat:/a"
+	require.NoError(t, client.Request(t.Context(), "createChat", ahptypes.CreateChatParams{Channel: sessionURI, Chat: chatA}, nil))
+	mA := mirrorChat(t, client, chatA)
+
+	startTurn(t, client, chatA, "a1", "block")
+	select {
+	case <-a1Started:
+	case <-time.After(waitTimeout):
+		t.Fatal("a1 did not start")
+	}
+	ahptest.Dispatch(t, client, chatA, &ahptypes.ChatTurnCancelledAction{
+		Type: ahptypes.ActionTypeChatTurnCancelled, TurnId: "a1", Duration: 10,
+	})
+	mA.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn == nil })
+
+	msgLarge := makeAttachmentMessage(t, "fill budget")
+	largePrompt, err := h.chats.prompt(msgLarge)
+	require.NoError(t, err)
+	largeCost := startOpBytes("a2", "", largePrompt)
+	h.chats.runnerBudget.setLimit(largeCost)
+
+	ahptest.Dispatch(t, client, chatA, &ahptypes.ChatTurnStartedAction{
+		Type: ahptypes.ActionTypeChatTurnStarted, TurnId: "a2", Message: msgLarge, StartedAt: wire.Timestamp(time.Now()),
+	})
+	mA.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn != nil && s.ActiveTurn.Id == "a2" })
+	assert.Equal(t, largeCost, h.chats.runnerBudget.usedBytes())
+
+	// createChat with InitialMessage must fail cleanly without leaving a phantom chat.
+	initMsg := userPrompt("hello from createChat")
+	initChat := "ahp-chat:/init"
+	err = client.Request(t.Context(), "createChat", ahptypes.CreateChatParams{
+		Channel: sessionURI, Chat: initChat, InitialMessage: &initMsg,
+	}, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "runner work byte budget")
+
+	var sub ahptypes.SubscribeResult
+	require.NoError(t, client.Request(t.Context(), "subscribe", ahptypes.SubscribeParams{Channel: sessionURI}, &sub))
+	for _, c := range sub.Snapshot.State.Session.Chats {
+		assert.NotEqual(t, initChat, c.Resource)
+	}
+
+	// Disposing chat A synchronously releases the runner budget so createChat succeeds.
+	require.NoError(t, client.Request(t.Context(), "disposeChat", ahptypes.DisposeChatParams{Channel: chatA}, nil))
+	assert.Equal(t, int64(0), h.chats.runnerBudget.usedBytes())
+
+	require.NoError(t, client.Request(t.Context(), "createChat", ahptypes.CreateChatParams{
+		Channel: sessionURI, Chat: initChat, InitialMessage: &initMsg,
+	}, nil))
+	mInit := mirrorChat(t, client, initChat)
+	mInit.until(t, func(s *ahptypes.ChatState) bool {
+		return s.ActiveTurn == nil && len(s.Turns) == 1
+	})
+	assert.Equal(t, ahptypes.TurnStateComplete, mInit.state.Turns[0].State)
+	assert.Equal(t, int64(0), h.chats.runnerBudget.usedBytes())
+	assertConverged(t, client, mInit)
+}
+
+func TestRunnerWorkBudgetTruncateKeepCompactsBackingStorage(t *testing.T) {
+	t1Started := make(chan struct{})
+	releaseBlock := make(chan struct{})
+	h := startHost(t, func(turn *fakeTurn) {
+		if turn.text == "block" {
+			close(t1Started)
+			<-releaseBlock
+			return
+		}
+		echoes(turn)
+	})
+	t.Cleanup(func() {
+		select {
+		case <-releaseBlock:
+		default:
+			close(releaseBlock)
+		}
+	})
+	client, _ := h.Connect(t)
+	chat := createSession(t, client)
+	m := mirrorChat(t, client, chat)
+
+	startTurn(t, client, chat, "t1", "block")
+	select {
+	case <-t1Started:
+	case <-time.After(waitTimeout):
+		t.Fatal("t1 did not start")
+	}
+	ahptest.Dispatch(t, client, chat, &ahptypes.ChatTurnCancelledAction{
+		Type: ahptypes.ActionTypeChatTurnCancelled, TurnId: "t1", Duration: 10,
+	})
+	m.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn == nil })
+
+	// Queue many cancelled waiting turns to grow the slice backing array.
+	const churn = 32
+	for i := range churn {
+		id := "w" + string(rune('a'+i/26)) + string(rune('a'+i%26))
+		startTurn(t, client, chat, id, "small")
+		m.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn != nil && s.ActiveTurn.Id == id })
+		ahptest.Dispatch(t, client, chat, &ahptypes.ChatTurnCancelledAction{
+			Type: ahptypes.ActionTypeChatTurnCancelled, TurnId: id, Duration: 10,
+		})
+		m.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn == nil })
+	}
+
+	r := h.chats.runner(chat)
+	require.NotNil(t, r)
+	r.mu.Lock()
+	capBefore := cap(r.queue)
+	r.mu.Unlock()
+	require.GreaterOrEqual(t, capBefore, churn)
+
+	// Truncating to the first waiting turn (keep == 1) must compact r.queue
+	// so the oversized backing array is not retained.
+	ahptest.Dispatch(t, client, chat, &ahptypes.ChatTruncatedAction{
+		Type: ahptypes.ActionTypeChatTruncated, TurnId: new("waa"),
+	})
+	m.until(t, func(s *ahptypes.ChatState) bool { return len(s.Turns) == 2 && s.Turns[1].Id == "waa" })
+
+	r.mu.Lock()
+	capAfter := cap(r.queue)
+	queueLen := len(r.queue)
+	runsLen := len(r.runs)
+	r.mu.Unlock()
+	assert.Equal(t, 2, queueLen)
+	assert.Equal(t, 2, capAfter, "kept queue must be compacted to keep+1")
+	assert.LessOrEqual(t, runsLen, 2, "dropped runs must be removed")
+
+	close(releaseBlock)
+	require.Eventually(t, func() bool { return h.chats.runnerBudget.usedBytes() == 0 }, waitTimeout, tick)
+}
+
+func TestRunnerWorkBudgetDrainingCompactsRunsMapWhileNonEmpty(t *testing.T) {
+	t1Started := make(chan struct{})
+	tailStarted := make(chan struct{})
+	releaseT1 := make(chan struct{})
+	releaseTail := make(chan struct{})
+	h := startHost(t, func(turn *fakeTurn) {
+		switch turn.text {
+		case "block-first":
+			close(t1Started)
+			<-releaseT1
+		case "block-tail":
+			close(tailStarted)
+			<-releaseTail
+		default:
+			echoes(turn)
+		}
+	})
+	t.Cleanup(func() {
+		for _, ch := range []chan struct{}{releaseT1, releaseTail} {
+			select {
+			case <-ch:
+			default:
+				close(ch)
+			}
+		}
+	})
+	client, _ := h.Connect(t)
+	chat := createSession(t, client)
+	m := mirrorChat(t, client, chat)
+
+	startTurn(t, client, chat, "t1", "block-first")
+	select {
+	case <-t1Started:
+	case <-time.After(waitTimeout):
+		t.Fatal("t1 did not start")
+	}
+	ahptest.Dispatch(t, client, chat, &ahptypes.ChatTurnCancelledAction{
+		Type: ahptypes.ActionTypeChatTurnCancelled, TurnId: "t1", Duration: 10,
+	})
+	m.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn == nil })
+
+	// Grow r.runs with a large backlog of cancelled waiting turns, then queue
+	// a blocking tail turn so r.runs stays nonempty after the backlog drains.
+	const churn = 32
+	for i := range churn {
+		id := "d" + string(rune('a'+i/26)) + string(rune('a'+i%26))
+		startTurn(t, client, chat, id, "small")
+		m.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn != nil && s.ActiveTurn.Id == id })
+		ahptest.Dispatch(t, client, chat, &ahptypes.ChatTurnCancelledAction{
+			Type: ahptypes.ActionTypeChatTurnCancelled, TurnId: id, Duration: 10,
+		})
+		m.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn == nil })
+	}
+	startTurn(t, client, chat, "tail", "block-tail")
+	m.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn != nil && s.ActiveTurn.Id == "tail" })
+
+	r := h.chats.runner(chat)
+	require.NotNil(t, r)
+	r.mu.Lock()
+	peakBefore := r.runsPeak
+	r.mu.Unlock()
+	require.GreaterOrEqual(t, peakBefore, churn)
+
+	// Unblock t1 so the 32 cancelled turns drain down to just the running tail turn.
+	close(releaseT1)
+	select {
+	case <-tailStarted:
+	case <-time.After(waitTimeout):
+		t.Fatal("tail did not start")
+	}
+	require.Eventually(t, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.runs) == 1 && r.runsPeak < peakBefore
+	}, waitTimeout, tick)
+
+	close(releaseTail)
+	m.until(t, turnEnded("tail"))
+	require.Eventually(t, func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.runs == nil && r.runsPeak == 0
+	}, waitTimeout, tick)
+}
+
+func TestRunnerWorkBudgetStaleConsumeQueuedDoesNotClearNewerBlocked(t *testing.T) {
+	h := startHost(t, echoes)
+	chat := "ahp-chat:/stale"
+
+	assert.True(t, h.chats.addBlockedQueued(chat, 2))
+	// A stale attempt with token 1 must not erase the newer token 2 registration.
+	h.chats.clearQueuedBlocked(chat, 1)
+	h.chats.mu.Lock()
+	token, blocked := h.chats.blockedQueued[chat]
+	h.chats.mu.Unlock()
+	assert.True(t, blocked)
+	assert.Equal(t, uint64(2), token)
+
+	// Clearing with the matching or newer token removes it.
+	h.chats.clearQueuedBlocked(chat, 2)
+	h.chats.mu.Lock()
+	_, blocked = h.chats.blockedQueued[chat]
+	h.chats.mu.Unlock()
+	assert.False(t, blocked)
+}
+
+func TestDelayedCancelEffectDoesNotCancelReusedTurnID(t *testing.T) {
+	releaseFirst := make(chan struct{})
+	h := startHost(t, func(turn *fakeTurn) {
+		if turn.text == "first" {
+			def := tools.Tool{Name: "shell"}
+			call := tools.ToolCall{ID: "call", Function: tools.FunctionCall{Name: def.Name}}
+			turn.emit(runtime.ToolCallConfirmation(call, def, "root", nil))
+			// Stay blocked even after cancellation/truncation until the replacement
+			// turn reusing "t1" is accepted, then send a late event directly so it
+			// is not dropped by turn.ctx cancellation before returning.
+			<-releaseFirst
+			turn.events <- runtime.AgentChoice("root", "s", "stale-event")
+			return
+		}
+		echoes(turn)
+	})
+	t.Cleanup(func() {
+		select {
+		case <-releaseFirst:
+		default:
+			close(releaseFirst)
+		}
+	})
+	client, _ := h.Connect(t)
+	blocker := dialPeer(t, h, "blocker")
+	clientA := dialPeer(t, h, "client-a")
+	clientB := dialPeer(t, h, "client-b")
+	clientC := dialPeer(t, h, "client-c")
+	chat := createSession(t, client)
+	m := mirrorChat(t, client, chat)
+	backend := h.backend.chat(0)
+
+	startTurn(t, client, chat, "t1", "first")
+	m.until(t, func(s *ahptypes.ChatState) bool { return awaitsConfirmation(s, "t1", activeToolCallID(s)) })
+
+	// Block the channel's effect queue so the cancel effect stays queued.
+	backend.resumes <- runtime.ResumeRequest{}
+	drain := sync.OnceFunc(func() { <-backend.resumes })
+	t.Cleanup(drain)
+
+	ahptest.Dispatch(t, blocker, chat, &ahptypes.ChatToolCallConfirmedAction{
+		Type: ahptypes.ActionTypeChatToolCallConfirmed, TurnId: "t1", ToolCallId: activeToolCallID(&m.state),
+		Approved: true, Confirmed: new(ahptypes.ToolCallConfirmationReasonUserAction),
+	})
+	select {
+	case <-backend.resuming:
+	case <-time.After(waitTimeout):
+		t.Fatal("confirmation did not reach the backend")
+	}
+
+	// Cancel t1 (its cancel effect is delayed on clientA), truncate-all on clientB
+	// (removing t1 from state), and reuse turn ID "t1" for a replacement turn on
+	// clientC so none of these head-of-line block behind client's first startTurn
+	// while blocker holds the effect queue.
+	cancelHandle := ahptest.Dispatch(t, clientA, chat, &ahptypes.ChatTurnCancelledAction{
+		Type: ahptypes.ActionTypeChatTurnCancelled, TurnId: "t1", Duration: 10,
+	})
+	m.untilAccepted(t, "client-a", cancelHandle)
+	require.Nil(t, m.state.ActiveTurn)
+
+	truncateHandle := ahptest.Dispatch(t, clientB, chat, &ahptypes.ChatTruncatedAction{
+		Type: ahptypes.ActionTypeChatTruncated,
+	})
+	m.untilAccepted(t, "client-b", truncateHandle)
+	require.Empty(t, m.state.Turns)
+
+	replacementHandle := startTurn(t, clientC, chat, "t1", "replacement")
+	m.untilAccepted(t, "client-c", replacementHandle)
+	require.NotNil(t, m.state.ActiveTurn)
+	require.Equal(t, "t1", m.state.ActiveTurn.Id)
+
+	// Unblock the effect queue and fence on clientA so the delayed cancel effect
+	// runs while the replacement "t1" is active, before releasing the blocked
+	// first stream (which emits a late event and runs Finish(true)).
+	drain()
+	pingCtx, cancelPing := context.WithTimeout(t.Context(), waitTimeout)
+	defer cancelPing()
+	require.NoError(t, clientA.Request(pingCtx, "ping", nil, nil))
+	close(releaseFirst)
+
+	m.until(t, turnEnded("t1"))
+	require.Empty(t, m.rejected)
+	require.Len(t, m.state.Turns, 1)
+	assert.Equal(t, ahptypes.TurnStateComplete, m.state.Turns[0].State)
+	assert.Equal(t, []string{"replacement", "reply"}, backend.historySnapshot())
+	for _, part := range m.state.Turns[0].ResponseParts {
+		if md, ok := part.Value.(*ahptypes.MarkdownResponsePart); ok {
+			assert.NotContains(t, md.Content, "stale-event")
+		}
+	}
+	assertConverged(t, client, m)
+}
+
+func TestRunnerWorkBudgetRejectsOversizedQueuedMessageAtAccept(t *testing.T) {
+	h := startHost(t, echoes)
+	client, _ := h.Connect(t)
+	chat := createSession(t, client)
+	m := mirrorChat(t, client, chat)
+
+	msg := makeAttachmentMessage(t, "near limit")
+	prompt, err := h.chats.prompt(msg)
+	require.NoError(t, err)
+	// Prompt fits queuedBudget, but adding runner start metadata exceeds runnerBudget.limit.
+	h.chats.runnerBudget.setLimit(promptBytes(prompt) + 10)
+
+	setPending(t, client, chat, "q-oversized", ahptypes.PendingMessageKindQueued, msg)
+	m.until(t, func(*ahptypes.ChatState) bool { return len(m.rejected) > 0 })
+	require.Len(t, m.rejected, 1)
+	require.NotNil(t, m.rejected[0].RejectionReason)
+	assert.Contains(t, *m.rejected[0].RejectionReason, "runner work byte budget")
+	assert.Empty(t, m.state.QueuedMessages)
+	assert.Nil(t, m.state.ActiveTurn)
+}
+
+func TestRunnerWorkBudgetConcurrentCreateChatDuringBackendLoad(t *testing.T) {
+	h := startHost(t, echoes)
+	client, _ := h.Connect(t)
+	peer2 := dialPeer(t, h, "peer-2")
+	createSession(t, client)
+
+	msgLarge := makeAttachmentMessage(t, "initial during load")
+	largePrompt, err := h.chats.prompt(msgLarge)
+	require.NoError(t, err)
+	largeCost := queuedStartOpBytes("", largePrompt)
+	h.chats.runnerBudget.setLimit(largeCost)
+
+	inFlight := make(chan struct{})
+	releaseLoad := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-releaseLoad:
+		default:
+			close(releaseLoad)
+		}
+	})
+	loadErr := errors.New("backend load failed")
+	h.backend.mu.Lock()
+	h.backend.onNewChat = func(context.Context) error {
+		close(inFlight)
+		<-releaseLoad
+		return loadErr
+	}
+	h.backend.mu.Unlock()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- client.Request(t.Context(), "createChat", ahptypes.CreateChatParams{
+			Channel: sessionURI, Chat: "ahp-chat:/load-1", InitialMessage: &msgLarge,
+		}, nil)
+	}()
+
+	select {
+	case <-inFlight:
+	case <-time.After(waitTimeout):
+		t.Fatal("first createChat did not reach backend load")
+	}
+	// Budget must already be reserved while backend initialization is in flight.
+	assert.Equal(t, largeCost, h.chats.runnerBudget.usedBytes())
+
+	// A concurrent createChat with an initial message must be rejected by the
+	// runner budget instead of accumulating another materialized prompt.
+	err = peer2.Request(t.Context(), "createChat", ahptypes.CreateChatParams{
+		Channel: sessionURI, Chat: "ahp-chat:/load-2", InitialMessage: &msgLarge,
+	}, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "runner work byte budget")
+	assert.Equal(t, largeCost, h.chats.runnerBudget.usedBytes())
+
+	// Failing the in-flight backend load must refund the reservation.
+	close(releaseLoad)
+	err = <-errCh
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "backend load failed")
+	assert.Equal(t, int64(0), h.chats.runnerBudget.usedBytes())
+
+	// Clearing the hook allows a subsequent createChat with InitialMessage to succeed.
+	h.backend.mu.Lock()
+	h.backend.onNewChat = nil
+	h.backend.mu.Unlock()
+
+	require.NoError(t, client.Request(t.Context(), "createChat", ahptypes.CreateChatParams{
+		Channel: sessionURI, Chat: "ahp-chat:/load-3", InitialMessage: &msgLarge,
+	}, nil))
+	m3 := mirrorChat(t, client, "ahp-chat:/load-3")
+	m3.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn == nil && len(s.Turns) == 1 })
+	assert.Equal(t, ahptypes.TurnStateComplete, m3.state.Turns[0].State)
+	assert.Equal(t, int64(0), h.chats.runnerBudget.usedBytes())
+	assertConverged(t, client, m3)
+}
+
+func TestRunnerWorkBudgetQueuedHeadRemoveAndReorderStartsSmallerMessage(t *testing.T) {
+	a1Started := make(chan struct{})
+	releaseBlock := make(chan struct{})
+	h := startHost(t, func(turn *fakeTurn) {
+		if turn.text == "block" {
+			close(a1Started)
+			<-releaseBlock
+			return
+		}
+		echoes(turn)
+	})
+	t.Cleanup(func() {
+		select {
+		case <-releaseBlock:
+		default:
+			close(releaseBlock)
+		}
+	})
+	client, _ := h.Connect(t)
+	createSession(t, client)
+	chatA := "ahp-chat:/hold"
+	chatB := "ahp-chat:/remove-head"
+	chatC := "ahp-chat:/reorder-head"
+	for _, uri := range []string{chatA, chatB, chatC} {
+		require.NoError(t, client.Request(t.Context(), "createChat", ahptypes.CreateChatParams{Channel: sessionURI, Chat: uri}, nil))
+	}
+	mA := mirrorChat(t, client, chatA)
+	mB := mirrorChat(t, client, chatB)
+	mC := mirrorChat(t, client, chatC)
+
+	startTurn(t, client, chatA, "a1", "block")
+	select {
+	case <-a1Started:
+	case <-time.After(waitTimeout):
+		t.Fatal("a1 did not start")
+	}
+	ahptest.Dispatch(t, client, chatA, &ahptypes.ChatTurnCancelledAction{
+		Type: ahptypes.ActionTypeChatTurnCancelled, TurnId: "a1", Duration: 10,
+	})
+	mA.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn == nil })
+
+	msgHold := makeAttachmentMessage(t, "hold budget")
+	holdPrompt, err := h.chats.prompt(msgHold)
+	require.NoError(t, err)
+	holdCost := startOpBytes("a2", "", holdPrompt)
+
+	msgSmall := userPrompt("small fits")
+	smallPrompt, err := h.chats.prompt(msgSmall)
+	require.NoError(t, err)
+	smallCost := queuedStartOpBytes("", smallPrompt)
+
+	msgLarge := makeAttachmentMessage(t, "large blocked")
+	// Limit fits chatA's reservation + smallCost, and fits msgLarge alone when empty,
+	// but msgLarge cannot fit while chatA holds holdCost.
+	h.chats.runnerBudget.setLimit(holdCost + smallCost + 64)
+
+	ahptest.Dispatch(t, client, chatA, &ahptypes.ChatTurnStartedAction{
+		Type: ahptypes.ActionTypeChatTurnStarted, TurnId: "a2", Message: msgHold, StartedAt: wire.Timestamp(time.Now()),
+	})
+	mA.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn != nil && s.ActiveTurn.Id == "a2" })
+	assert.Equal(t, holdCost, h.chats.runnerBudget.usedBytes())
+
+	// Case 1: Removing the blocked head wakes the chat so the smaller message starts
+	// while chatA still holds its reservation.
+	setPending(t, client, chatB, "q-large", ahptypes.PendingMessageKindQueued, msgLarge)
+	setPending(t, client, chatB, "q-small", ahptypes.PendingMessageKindQueued, msgSmall)
+	mB.until(t, func(s *ahptypes.ChatState) bool {
+		return pendingMessage(s, "q-large") != nil && pendingMessage(s, "q-small") != nil
+	})
+	require.Eventually(t, func() bool {
+		h.chats.mu.Lock()
+		defer h.chats.mu.Unlock()
+		_, blocked := h.chats.blockedQueued[chatB]
+		return blocked
+	}, waitTimeout, tick)
+
+	// Exhaust the hub effect budget to verify removal and reorder stay effect-free
+	// and still wake the idle chat to start the smaller successor.
+	h.Server.Hub().SetEffectBudget(1)
+	t.Cleanup(func() { h.Server.Hub().SetEffectBudget(64 << 20) })
+
+	ahptest.Dispatch(t, client, chatB, &ahptypes.ChatPendingMessageRemovedAction{
+		Type: ahptypes.ActionTypeChatPendingMessageRemoved, Kind: ahptypes.PendingMessageKindQueued, Id: "q-large",
+	})
+	mB.until(t, func(s *ahptypes.ChatState) bool {
+		return s.ActiveTurn == nil && len(s.Turns) == 1 && len(s.QueuedMessages) == 0
+	})
+	assert.Equal(t, ahptypes.TurnStateComplete, mB.state.Turns[0].State)
+	assert.Equal(t, holdCost, h.chats.runnerBudget.usedBytes(), "chatA must still hold its reservation")
+	assert.Empty(t, mB.rejected)
+
+	// Case 2: Reordering the smaller message ahead of the blocked head wakes the chat
+	// so the smaller message starts while chatA still holds its reservation.
+	h.Server.Hub().SetEffectBudget(64 << 20)
+	setPending(t, client, chatC, "q-large", ahptypes.PendingMessageKindQueued, msgLarge)
+	setPending(t, client, chatC, "q-small", ahptypes.PendingMessageKindQueued, msgSmall)
+	mC.until(t, func(s *ahptypes.ChatState) bool {
+		return pendingMessage(s, "q-large") != nil && pendingMessage(s, "q-small") != nil
+	})
+	require.Eventually(t, func() bool {
+		h.chats.mu.Lock()
+		defer h.chats.mu.Unlock()
+		_, blocked := h.chats.blockedQueued[chatC]
+		return blocked
+	}, waitTimeout, tick)
+
+	h.Server.Hub().SetEffectBudget(1)
+	ahptest.Dispatch(t, client, chatC, &ahptypes.ChatQueuedMessagesReorderedAction{
+		Type: ahptypes.ActionTypeChatQueuedMessagesReordered, Order: []string{"q-small", "q-large"},
+	})
+	mC.until(t, func(s *ahptypes.ChatState) bool {
+		return s.ActiveTurn == nil && len(s.Turns) == 1 && pendingMessage(s, "q-small") == nil && pendingMessage(s, "q-large") != nil
+	})
+	assert.Equal(t, ahptypes.TurnStateComplete, mC.state.Turns[0].State)
+	assert.Equal(t, holdCost, h.chats.runnerBudget.usedBytes(), "chatA must still hold its reservation")
+	assert.Empty(t, mC.rejected)
+
+	// Removing the last remaining blocked queued message must clear chatC's
+	// blocked registration without waiting for chatA's budget release.
+	require.Eventually(t, func() bool {
+		h.chats.mu.Lock()
+		defer h.chats.mu.Unlock()
+		_, blocked := h.chats.blockedQueued[chatC]
+		return blocked
+	}, waitTimeout, tick)
+	ahptest.Dispatch(t, client, chatC, &ahptypes.ChatPendingMessageRemovedAction{
+		Type: ahptypes.ActionTypeChatPendingMessageRemoved, Kind: ahptypes.PendingMessageKindQueued, Id: "q-large",
+	})
+	mC.until(t, func(s *ahptypes.ChatState) bool { return len(s.QueuedMessages) == 0 })
+	require.Eventually(t, func() bool {
+		h.chats.mu.Lock()
+		defer h.chats.mu.Unlock()
+		_, blocked := h.chats.blockedQueued[chatC]
+		return !blocked
+	}, waitTimeout, tick)
+	assert.Equal(t, holdCost, h.chats.runnerBudget.usedBytes(), "chatA must still hold its reservation")
+
+	close(releaseBlock)
+	require.Eventually(t, func() bool { return h.chats.runnerBudget.usedBytes() == 0 }, waitTimeout, tick)
+	assertConverged(t, client, mB)
+	assertConverged(t, client, mC)
 }

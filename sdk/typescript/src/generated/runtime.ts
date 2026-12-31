@@ -544,6 +544,7 @@ export interface SessionSummaryEvent {
   timestamp: string;
   type: 'session_summary';
   session_id: string;
+  compaction_id?: string;
   summary: string;
   first_kept_entry?: number;
   cost?: number;

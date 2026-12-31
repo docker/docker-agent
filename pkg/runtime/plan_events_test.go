@@ -100,7 +100,7 @@ func TestSubscribePlanChanges_EmitsPlanChangeEvents(t *testing.T) {
 	rt := newPlanRuntime(t, planTool)
 
 	events := make(chan Event, 8)
-	release := rt.subscribePlanChanges(session.New(), NewChannelSink(events))
+	release := rt.toolsets.subscribePlanChanges(session.New(), NewChannelSink(events))
 	t.Cleanup(release)
 
 	write := planToolHandler(t, planTool, plan.ToolNameWritePlan)
@@ -160,8 +160,8 @@ func TestSubscribePlanChanges_FanOutAndReleaseIsolation(t *testing.T) {
 
 	eventsA := make(chan Event, 8)
 	eventsB := make(chan Event, 8)
-	releaseA := rt.subscribePlanChanges(session.New(), NewChannelSink(eventsA))
-	releaseB := rt.subscribePlanChanges(session.New(), NewChannelSink(eventsB))
+	releaseA := rt.toolsets.subscribePlanChanges(session.New(), NewChannelSink(eventsA))
+	releaseB := rt.toolsets.subscribePlanChanges(session.New(), NewChannelSink(eventsB))
 
 	_, err := write(t.Context(), planToolCall(t, plan.WritePlanArgs{Name: "release", Content: "v1"}), nil)
 	require.NoError(t, err)
@@ -205,7 +205,7 @@ func TestSubscribePlanChanges_DedupesSharedNotifierAcrossAgents(t *testing.T) {
 	require.NoError(t, err)
 
 	events := make(chan Event, 8)
-	release := rt.subscribePlanChanges(session.New(), NewChannelSink(events))
+	release := rt.toolsets.subscribePlanChanges(session.New(), NewChannelSink(events))
 	t.Cleanup(release)
 
 	write := planToolHandler(t, planTool, plan.ToolNameWritePlan)
@@ -233,7 +233,7 @@ func TestSubscribePlanChanges_IncludesSessionExtraToolSets(t *testing.T) {
 	sess.ExtraToolSets = []tools.ToolSet{planTool}
 
 	events := make(chan Event, 8)
-	release := rt.subscribePlanChanges(sess, NewChannelSink(events))
+	release := rt.toolsets.subscribePlanChanges(sess, NewChannelSink(events))
 	t.Cleanup(release)
 
 	write := planToolHandler(t, planTool, plan.ToolNameWritePlan)
@@ -280,7 +280,7 @@ func TestSubscribePlanChanges_NonComparableNotifierDoesNotPanic(t *testing.T) {
 	events := make(chan Event, 8)
 	var release func()
 	require.NotPanics(t, func() {
-		release = rt.subscribePlanChanges(session.New(), NewChannelSink(events))
+		release = rt.toolsets.subscribePlanChanges(session.New(), NewChannelSink(events))
 	})
 
 	write := planToolHandler(t, planTool, plan.ToolNameWritePlan)

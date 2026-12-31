@@ -56,7 +56,7 @@ func TestTitleGeneratorContract(t *testing.T) {
 				assert.Equal(t, sess.ID, gen.id)
 				assert.Equal(t, []string{"hello"}, gen.messages)
 				assert.False(t, app.IsTitleGenerating())
-				event, ok := unwrappedTestEvent(<-app.events).(*runtime.SessionTitleEvent)
+				event, ok := unwrappedTestEvent(<-app.events.events).(*runtime.SessionTitleEvent)
 				require.True(t, ok)
 				assert.Equal(t, sess.ID, event.SessionID)
 				want := tc.title
@@ -253,7 +253,7 @@ func TestApp_FailedManualSavePreservesJobAndFailedPersistClearsSpinner(t *testin
 	drain:
 		for {
 			select {
-			case msg := <-app2.events:
+			case msg := <-app2.events.events:
 				switch ev := unwrappedTestEvent(msg).(type) {
 				case *runtime.StreamStartedEvent:
 					seen = append(seen, "start")
@@ -329,7 +329,7 @@ func TestRegenerateReplacesAutoJob(t *testing.T) {
 		close(auto)
 		synctest.Wait()
 		assert.True(t, app.IsTitleGenerating())
-		assert.Empty(t, app.events)
+		assert.Empty(t, app.events.events)
 		assert.Empty(t, sess.TitleSnapshot())
 		close(manual)
 		synctest.Wait()
@@ -502,7 +502,7 @@ func TestApp_RegenerateDoesNotBlockOnAutoSave(t *testing.T) {
 			drain:
 				for {
 					select {
-					case msg := <-app.events:
+					case msg := <-app.events.events:
 						if ev, ok := unwrappedTestEvent(msg).(*runtime.SessionTitleEvent); ok {
 							titleEvents = append(titleEvents, ev)
 						}

@@ -90,6 +90,28 @@ jobs:
             echo "tested=false" >> "$GITHUB_OUTPUT"
           fi
 
+  # The main ruleset also requires signatures, but only blocks at merge time and
+  # leaves `gate` green. Nothing else checks the DCO sign-off.
+  commits:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Signatures and DCO sign-off
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: ./scripts/ci-check-commits.sh
+
   lint:
     needs: changes
     if: needs.changes.outputs.tested != 'true'
@@ -104,17 +126,17 @@ jobs:
         with:
           cache-name: test-linux
           save: 'false'
-          build-cache: 'false'
 
       - name: golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
-          version: v2.14.0
+          version: v2.16.0
           skip-save-cache: ${{ github.ref != 'refs/heads/main' }}
 
       - name: Shell scripts
         run: |
           shellcheck scripts/*.sh
+          ./scripts/ci-check-commits-test.sh
           ./scripts/ci-report-failures-test.sh
           ./scripts/test-env-test.sh
           ./scripts/test-race-ci-test.sh
@@ -249,8 +271,32 @@ jobs:
       - name: Optional build-tag variants
         run: task check-tag-variants
 
+  test-wasm-js:
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.tested != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-go
+
       - name: WASM runtime, tools and providers
         run: task test-wasm-js
+
+  test-wasm-bridge:
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.tested != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-go
 
       - uses: $/.github/actions/setup-binaryen
 
@@ -310,8 +356,9 @@ jobs:
           go install github.com/google/go-licenses@v1.6.0
           go-licenses check . --allowed_licenses=Apache-2.0,MIT,BSD-3-Clause,BSD-2-Clause,ISC --ignore modernc.org/mathutil --ignore github.com/hashicorp/hcl/v2
 
-  # setup-go saves only on main. Refresh the test caches when merge-queue
-  # validation skips their jobs, without running tests again.
+  # setup-go and golangci-lint-action save caches only on main. Refresh the
+  # test, cross-compile, WASM, and lint caches when merge-queue validation skips
+  # their jobs, without running tests again.
   warm-cache:
     needs: changes
     if: needs.changes.outputs.tested == 'true'
@@ -319,10 +366,36 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - name: test-linux
+            os: ubuntu-latest
             cache-name: test-linux
-          - os: windows-latest
+            save: 'true'
+            task: 'false'
+          - name: test-windows
+            os: windows-latest
             cache-name: test-windows
+            save: 'true'
+            task: 'false'
+          - name: cross-compile
+            os: ubuntu-latest
+            cache-name: cross-compile
+            save: 'true'
+            task: 'true'
+          - name: test-wasm-js
+            os: ubuntu-latest
+            cache-name: test-wasm-js
+            save: 'true'
+            task: 'true'
+          - name: test-wasm-bridge
+            os: ubuntu-latest
+            cache-name: test-wasm-bridge
+            save: 'true'
+            task: 'true'
+          - name: lint
+            os: ubuntu-latest
+            cache-name: test-linux
+            save: 'false'
+            task: 'false'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -333,16 +406,38 @@ jobs:
       - uses: $/.github/actions/setup-go
         with:
           cache-name: ${{ matrix.cache-name }}
-          task: 'false'
+          save: ${{ matrix.save }}
+          task: ${{ matrix.task }}
 
       - name: Compile packages
+        if: matrix.name == 'test-linux' || matrix.name == 'test-windows'
         run: go build ./...
 
       - name: Compile tests
+        if: matrix.name == 'test-linux' || matrix.name == 'test-windows'
         shell: bash
         env:
           TEST_OUTPUT: ${{ runner.os == 'Windows' && 'NUL' || '/dev/null' }}
         run: go test -ldflags="-w" -c -o "$TEST_OUTPUT" ./...
+
+      - name: Warm cross-compile cache
+        if: matrix.name == 'cross-compile'
+        run: task warm-cross-cache
+
+      - name: Warm WASM JS cache
+        if: matrix.name == 'test-wasm-js'
+        run: task warm-wasm-js-cache
+
+      - name: Warm WASM bridge cache
+        if: matrix.name == 'test-wasm-bridge'
+        run: task warm-wasm-bridge-cache
+
+      - name: Warm golangci-lint cache
+        if: matrix.name == 'lint'
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.16.0
+          skip-save-cache: ${{ github.ref != 'refs/heads/main' }}
 
   # Race detector on main only: it is several times slower than `task test`
   # and must not sit on the PR critical path. Not needed by `gate`.
@@ -356,15 +451,13 @@ jobs:
           persist-credentials: false
 
       - uses: $/.github/actions/setup-go
-        with:
-          save: 'false'
-          build-cache: 'false'
 
       - name: Test with the race detector
         run: task test-race-ci
 
   # Non-blocking triage for test failures on the canonical repository's main
-  # branch. cross-compile orders this after all test jobs but is not reported.
+  # branch. cross-compile, test-wasm-js and test-wasm-bridge order this after
+  # all test jobs but are not reported.
   report-main-failures:
     if: >-
       always() &&
@@ -374,7 +467,7 @@ jobs:
       (needs.test-linux.result == 'failure' ||
        needs.test-windows.result == 'failure' ||
        needs.test-race.result == 'failure')
-    needs: [ test-linux, test-windows, test-race, cross-compile ]
+    needs: [ test-linux, test-windows, test-race, cross-compile, test-wasm-js, test-wasm-bridge ]
     permissions:
       contents: read
       actions: read
@@ -512,7 +605,7 @@ jobs:
   # Single required status check; see the header comment.
   gate:
     if: always()
-    needs: [ changes, lint, lint-cops, test-linux, test-windows, cross-compile, typescript, licenses, image ]
+    needs: [ changes, commits, lint, lint-cops, test-linux, test-windows, cross-compile, test-wasm-js, test-wasm-bridge, typescript, licenses, image ]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

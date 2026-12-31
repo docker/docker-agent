@@ -137,7 +137,7 @@ $ docker agent run agent.yaml --worktree=auth-refactor
 $ docker agent run agent.yaml --worktree=auth-refactor --worktree-base origin/main
 
 # Resume a worktree run later: the session remembers its worktree, so you
-# don't pass --worktree again (which would fail — the worktree already exists).
+# don't pass --worktree again (a session cannot move to a new worktree).
 $ docker agent run agent.yaml --worktree=auth-refactor   # first run, creates it
 $ docker agent run agent.yaml --session -1               # resumes into the same worktree
 
@@ -172,7 +172,7 @@ When the interactive session ends, the worktree is cleaned up based on its state
 
 A worktree is only ever removed if `--worktree` or `--worktree-pr` created it for this run; a pre-existing worktree is never touched. With `--worktree-pr`, removing the worktree keeps the pull request's branch and its commits.
 
-A kept worktree can be resumed: pass `--session` (a relative ref like `-1`, or the session id) and the run reattaches to the same worktree directory and branch automatically. Don't re-pass `--worktree` on resume — that would try to create a new worktree and fail because it already exists.
+A kept worktree can be resumed: pass `--session` (a relative ref like `-1`, or the session id) and the run reattaches to the same worktree directory and branch automatically. Don't pass `--worktree` or `--worktree-pr` on resume: a session cannot move to a new worktree, so the run stops with an error.
 
 ### `docker agent run --exec`
 
@@ -858,7 +858,7 @@ $ docker agent debug <subcommand> [flags]
 | Subcommand | Description |
 | ---------- | ----------- |
 | `config <agent-file> [flavor...]` | Print the fully-resolved, canonical form of an agent's configuration (defaults applied, references resolved). When [flavors](../../configuration/flavors/index.md) are given they are applied in order and the `flavors` section is dropped from the output. |
-| `toolsets <agent-file>` | List every toolset each agent in the config exposes, with each tool's name and description. Add `--json` for machine-readable output including each tool's parameters, annotations, and output schema. Deferred tools are included. |
+| `toolsets <agent-file>` | List every toolset each agent in the config exposes, with each tool's name and description. Add `--json` for machine-readable output including each tool's parameters, annotations, and output schema. Deferred tools are included. A toolset that does not start, for example because it fails, takes longer than 30 seconds or needs an authorization, is reported as a warning on stderr. |
 | `tool <agent-file> <tool-name> [parameters-json]` | Call a tool directly with a JSON object (defaults to `{}`), without an LLM turn. Select an agent with `-a` / `--agent`; otherwise the team's default agent is used. Add `--json` for the full result, including structured content and media. `tool_input_transform`, `tool_response_transform`, and `post_tool_use` hooks run in that order around the tool call, before output in both modes; add `--no-hook` to skip them. Deferred tools can be called without activation. |
 | `skills <agent-file>` | List the skills discovered for each agent, marking forked skills. Add `--json` for machine-readable output; each skill includes a `path` field when it is backed by a file (omitted for inline skills). |
 | `title <agent-file> <question>` | Generate a session title for `<question>` using the same title-generation path the TUI uses (including any configured `title_model`), without starting a session. See [Session Titles](../sessions/index.md#session-titles). |

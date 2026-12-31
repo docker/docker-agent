@@ -1,5 +1,6 @@
 {
   "name": "bf16",
+  "display_name": "BF16",
   "api_type": "openai",
   "base_url": "https://api.bf16.ai/v1",
   "default_model": "deepseek/deepseek-v4.1-flash-uncensored-fast",

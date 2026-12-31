@@ -373,7 +373,8 @@ func TestSupervisor_GivesUpAfterMaxAttempts(t *testing.T) {
 		sess1.fail(errors.New("crash"))
 
 		select {
-		case <-failed:
+		case err := <-failed:
+			assert.ErrorContains(t, err, "fail-3")
 		case <-time.After(2 * time.Second):
 			t.Fatal("supervisor did not call OnFailed")
 		}
@@ -431,6 +432,258 @@ func TestSupervisor_RestartAndWait(t *testing.T) {
 		err := s.RestartAndWait(t.Context(), 2*time.Second)
 		assert.NilError(t, err)
 		assert.Check(t, is.Equal(s.State().State, lifecycle.StateReady))
+
+		assert.NilError(t, s.Stop(t.Context()))
+	})
+}
+
+type blockingCloseSession struct {
+	*fakeSession
+
+	closeStarted chan struct{}
+	closeBlock   chan struct{}
+}
+
+func (b *blockingCloseSession) Close(ctx context.Context) error {
+	close(b.closeStarted)
+	<-b.closeBlock
+	return b.fakeSession.Close(ctx)
+}
+
+type sessionSliceConnector struct {
+	mu       sync.Mutex
+	sessions []lifecycle.Session
+	onCall   func(callIdx int)
+	calls    int
+}
+
+func (c *sessionSliceConnector) Connect(context.Context) (lifecycle.Session, error) {
+	c.mu.Lock()
+	idx := c.calls
+	c.calls++
+	onCall := c.onCall
+	var sess lifecycle.Session
+	if idx < len(c.sessions) {
+		sess = c.sessions[idx]
+	}
+	c.mu.Unlock()
+	if onCall != nil {
+		onCall(idx)
+	}
+	if sess != nil {
+		return sess, nil
+	}
+	return newFakeSession(), nil
+}
+
+func (c *sessionSliceConnector) Calls() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls
+}
+
+func TestSupervisor_RequestRestart(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		closeBlock := make(chan struct{})
+		closeStarted := make(chan struct{})
+		sess1 := &blockingCloseSession{
+			fakeSession:  newFakeSession(),
+			closeStarted: closeStarted,
+			closeBlock:   closeBlock,
+		}
+		sess2 := newFakeSession()
+		c := &sessionSliceConnector{sessions: []lifecycle.Session{sess1, sess2}}
+		s := lifecycle.New("test", c, lifecycle.Policy{Backoff: fastBackoff})
+
+		assert.NilError(t, s.Start(t.Context()))
+		restarted := s.Restarted()
+
+		// RequestRestart must return immediately even while Close blocks.
+		s.RequestRestart(t.Context(), func(sess lifecycle.Session) bool { return sess == sess1 })
+		select {
+		case <-closeStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("background Close did not start")
+		}
+
+		// A follow-up RestartAndWait while Close is still blocked must respect
+		// its own context deadline instead of waiting on Close synchronously.
+		waitCtx, cancelWait := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer cancelWait()
+		err := s.RestartAndWait(waitCtx, 5*time.Second)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+
+		// Unblock teardown and confirm background reconnect completes.
+		close(closeBlock)
+		select {
+		case <-restarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("supervisor did not reconnect after RequestRestart")
+		}
+		assert.Check(t, is.Equal(s.State().State, lifecycle.StateReady))
+		assert.Check(t, is.Equal(c.Calls(), 2))
+
+		// A stale session match must not tear down the replacement session.
+		s.RequestRestart(t.Context(), func(sess lifecycle.Session) bool { return sess == sess1 })
+		synctest.Wait()
+		assert.Check(t, is.Equal(s.State().State, lifecycle.StateReady))
+		assert.Check(t, is.Equal(c.Calls(), 2))
+
+		assert.NilError(t, s.Stop(t.Context()))
+	})
+}
+
+func TestSupervisor_RestartAndWaitDuringReconnectDoesNotPoisonReplacement(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		sess1 := newFakeSession()
+		sess2 := newFakeSession()
+		sess3 := newFakeSession()
+
+		connect2Started := make(chan struct{})
+		connect2Release := make(chan struct{})
+		c := &sessionSliceConnector{
+			sessions: []lifecycle.Session{sess1, sess2, sess3},
+			onCall: func(callIdx int) {
+				if callIdx == 1 {
+					close(connect2Started)
+					<-connect2Release
+				}
+			},
+		}
+		s := lifecycle.New("test", c, lifecycle.Policy{Backoff: fastBackoff})
+
+		assert.NilError(t, s.Start(t.Context()))
+		sess1.waitParked(t)
+
+		// Fail sess1 so watcher enters tryRestart (s.session == nil) and blocks in Connect #2.
+		sess1.fail(errors.New("dropped"))
+		select {
+		case <-connect2Started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("replacement Connect did not start")
+		}
+
+		// Join the in-progress reconnect via RestartAndWait while s.session == nil.
+		waitDone := make(chan error, 1)
+		go func() {
+			waitDone <- s.RestartAndWait(t.Context(), 5*time.Second)
+		}()
+		synctest.Wait()
+
+		// Release Connect #2 so sess2 is installed and RestartAndWait completes.
+		close(connect2Release)
+		select {
+		case err := <-waitDone:
+			assert.NilError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("RestartAndWait did not complete after replacement Connect")
+		}
+		assert.Check(t, is.Equal(s.State().State, lifecycle.StateReady))
+		assert.Check(t, is.Equal(c.Calls(), 2))
+
+		// Requesting a restart of the installed replacement must still work.
+		restarted := s.Restarted()
+		s.RequestRestart(t.Context(), func(sess lifecycle.Session) bool { return sess == sess2 })
+		select {
+		case <-restarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("supervisor did not restart installed replacement after prior RestartAndWait")
+		}
+		assert.Check(t, is.Equal(s.State().State, lifecycle.StateReady))
+		assert.Check(t, is.Equal(c.Calls(), 3))
+
+		assert.NilError(t, s.Stop(t.Context()))
+	})
+}
+
+func TestSupervisor_RestartAndWaitIfPreservesHealthyReplacement(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		sess1 := newFakeSession()
+		sess2 := newFakeSession()
+		c := &sessionSliceConnector{sessions: []lifecycle.Session{sess1, sess2}}
+		s := lifecycle.New("test", c, lifecycle.Policy{Backoff: fastBackoff})
+
+		assert.NilError(t, s.Start(t.Context()))
+
+		// Pre-dispatch miss (match == nil) must reuse an already-published healthy session.
+		assert.NilError(t, s.RestartAndWaitIf(t.Context(), 2*time.Second, nil))
+		assert.Check(t, is.Equal(c.Calls(), 1))
+
+		// Failure on an already-replaced session must not close the healthy replacement.
+		stale := newFakeSession()
+		assert.NilError(t, s.RestartAndWaitIf(t.Context(), 2*time.Second, func(sess lifecycle.Session) bool {
+			return sess == stale
+		}))
+		assert.Check(t, is.Equal(c.Calls(), 1))
+
+		// Failure matching the active session restarts it and waits for the replacement.
+		assert.NilError(t, s.RestartAndWaitIf(t.Context(), 2*time.Second, func(sess lifecycle.Session) bool {
+			return sess == sess1
+		}))
+		assert.Check(t, is.Equal(s.State().State, lifecycle.StateReady))
+		assert.Check(t, is.Equal(c.Calls(), 2))
+
+		assert.NilError(t, s.Stop(t.Context()))
+	})
+}
+
+type gatedAcceptSession struct {
+	*fakeSession
+
+	accepting atomic.Bool
+}
+
+func (g *gatedAcceptSession) CanAcceptCalls() bool {
+	return g.accepting.Load()
+}
+
+func TestSupervisor_RestartAndWaitIfWaitsWhenSessionCannotAcceptCalls(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		sess1 := &gatedAcceptSession{fakeSession: newFakeSession()}
+		sess1.accepting.Store(true)
+		sess2 := &gatedAcceptSession{fakeSession: newFakeSession()}
+		sess2.accepting.Store(true)
+
+		c := &sessionSliceConnector{sessions: []lifecycle.Session{sess1, sess2}}
+		s := lifecycle.New("test", c, lifecycle.Policy{Backoff: fastBackoff})
+
+		assert.NilError(t, s.Start(t.Context()))
+		sess1.waitParked(t)
+
+		// Simulate an unforced disconnect clearing the underlying SDK session
+		// before the watcher unpublishes sess1 from the supervisor.
+		sess1.accepting.Store(false)
+
+		waitDone := make(chan error, 1)
+		go func() {
+			waitDone <- s.RestartAndWaitIf(t.Context(), 5*time.Second, nil)
+		}()
+		synctest.Wait()
+
+		select {
+		case err := <-waitDone:
+			t.Fatalf("RestartAndWaitIf returned early (%v) before replacement was installed", err)
+		default:
+		}
+
+		// Now let the watcher finish the unforced disconnect and install sess2.
+		sess1.fail(errors.New("unforced disconnect"))
+		select {
+		case err := <-waitDone:
+			assert.NilError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("RestartAndWaitIf did not unblock after replacement was installed")
+		}
+		assert.Check(t, is.Equal(s.State().State, lifecycle.StateReady))
+		assert.Check(t, is.Equal(c.Calls(), 2))
 
 		assert.NilError(t, s.Stop(t.Context()))
 	})
@@ -774,7 +1027,8 @@ func TestSupervisor_RestartAlwaysCleanCloseStillHonorsFailedReconnectBudget(t *t
 		sess1.fail(nil)
 
 		select {
-		case <-failedCh:
+		case err := <-failedCh:
+			assert.ErrorContains(t, err, "fail-2")
 		case <-time.After(2 * time.Second):
 			t.Fatal("supervisor did not give up after failed reconnect budget")
 		}
@@ -1072,7 +1326,8 @@ func TestSupervisor_CrashLoopStopIsClean(t *testing.T) {
 		sess3.fail(crashErr("boom a third time"))
 
 		select {
-		case <-failed:
+		case err := <-failed:
+			assert.Check(t, errors.Is(err, lifecycle.ErrCrashLooping))
 		case <-time.After(2 * time.Second):
 			t.Fatal("supervisor did not report a crash loop")
 		}
@@ -1120,7 +1375,8 @@ func TestSupervisor_PendingCrashLoopErrorIsNonConsuming(t *testing.T) {
 		sess3.fail(crashErr("boom a third time"))
 
 		select {
-		case <-failed:
+		case err := <-failed:
+			assert.Check(t, errors.Is(err, lifecycle.ErrCrashLooping))
 		case <-time.After(2 * time.Second):
 			t.Fatal("supervisor did not report a crash loop")
 		}
@@ -1276,4 +1532,137 @@ func TestSupervisor_CrashLoopStopWinningRaceReportsStopped(t *testing.T) {
 		assert.Check(t, is.Equal(s.State().State, lifecycle.StateStopped),
 			"Stop winning the race must leave the supervisor Stopped, not clobbered back to Failed")
 	})
+}
+
+type funcConnector struct {
+	fn func(context.Context) (lifecycle.Session, error)
+}
+
+func (c *funcConnector) Connect(ctx context.Context) (lifecycle.Session, error) {
+	return c.fn(ctx)
+}
+
+func TestSupervisor_StopInterruptsBackoffAndReconnect(t *testing.T) {
+	t.Parallel()
+
+	t.Run("interrupts restart backoff sleep immediately", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			sess := newFakeSession()
+			var connects atomic.Int32
+			conn := &funcConnector{fn: func(context.Context) (lifecycle.Session, error) {
+				if connects.Add(1) == 1 {
+					return sess, nil
+				}
+				return newFakeSession(), nil
+			}}
+
+			sup := lifecycle.New("backoff-stop", conn, lifecycle.Policy{
+				Restart: lifecycle.RestartOnFailure,
+				Backoff: lifecycle.Backoff{Initial: 30 * time.Second, Max: 30 * time.Second},
+			})
+
+			assert.NilError(t, sup.Start(t.Context()))
+			sess.waitParked(t)
+
+			// Trigger disconnect so watcher enters 30s backoff sleep.
+			sess.fail(errors.New("disconnect"))
+			synctest.Wait()
+
+			waitErrCh := make(chan error, 1)
+			go func() {
+				waitErrCh <- sup.RestartAndWaitIf(t.Context(), 30*time.Second, nil)
+			}()
+			synctest.Wait()
+
+			stopCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			start := time.Now()
+			assert.NilError(t, sup.Stop(stopCtx))
+			assert.ErrorIs(t, <-waitErrCh, lifecycle.ErrNotStarted)
+			assert.Equal(t, time.Duration(0), time.Since(start))
+			assert.Equal(t, int32(1), connects.Load())
+			assert.Equal(t, lifecycle.StateStopped, sup.State().State)
+			assert.NilError(t, sup.State().LastError)
+		})
+	})
+
+	for _, maxAttempts := range []int{5, 1} {
+		t.Run(fmt.Sprintf("cancels in-flight reconnect without clobbering stopped state (maxAttempts=%d)", maxAttempts), func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				firstSess := newFakeSession()
+				nextSess := newFakeSession()
+				connectEntered := make(chan struct{})
+				connectCanceled := make(chan struct{})
+				shutdownEntered := make(chan struct{})
+				var shutdownOnce sync.Once
+				releaseConnect := make(chan struct{})
+				var releaseOnce sync.Once
+				release := func() { releaseOnce.Do(func() { close(releaseConnect) }) }
+				defer release()
+
+				var connects atomic.Int32
+				var onFailedCalls atomic.Int32
+				conn := &funcConnector{fn: func(ctx context.Context) (lifecycle.Session, error) {
+					switch connects.Add(1) {
+					case 1:
+						return firstSess, nil
+					case 2:
+						close(connectEntered)
+						select {
+						case <-ctx.Done():
+							close(connectCanceled)
+						case <-releaseConnect:
+							return nil, errors.New("test cleanup")
+						}
+						// Wait until Stop has published StateStopped and entered Shutdown
+						// so the canceled reconnect error lands strictly after StateStopped.
+						select {
+						case <-shutdownEntered:
+						case <-releaseConnect:
+						}
+						return nil, ctx.Err()
+					default:
+						return nextSess, nil
+					}
+				}}
+
+				sup := lifecycle.New("reconnect-stop", conn, lifecycle.Policy{
+					Restart:     lifecycle.RestartOnFailure,
+					MaxAttempts: maxAttempts,
+					Backoff:     lifecycle.Backoff{Initial: time.Millisecond, Max: time.Millisecond},
+					OnFailed:    func(error) { onFailedCalls.Add(1) },
+					Shutdown: func(_ context.Context, teardown func() error) error {
+						shutdownOnce.Do(func() { close(shutdownEntered) })
+						return teardown()
+					},
+				})
+
+				assert.NilError(t, sup.Start(t.Context()))
+				firstSess.waitParked(t)
+
+				firstSess.fail(errors.New("disconnect"))
+				<-connectEntered
+
+				stopCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				assert.NilError(t, sup.Stop(stopCtx))
+				<-connectCanceled
+				assert.NilError(t, sup.Stop(t.Context()))
+
+				st := sup.State()
+				assert.Equal(t, lifecycle.StateStopped, st.State)
+				assert.NilError(t, st.LastError)
+				assert.Equal(t, 0, st.RestartCount)
+				assert.Equal(t, int32(0), onFailedCalls.Load())
+
+				// Confirm supervisor can start and stop cleanly again afterward.
+				assert.NilError(t, sup.Start(t.Context()))
+				nextSess.waitParked(t)
+				assert.NilError(t, sup.Stop(t.Context()))
+				assert.Equal(t, lifecycle.StateStopped, sup.State().State)
+			})
+		})
+	}
 }

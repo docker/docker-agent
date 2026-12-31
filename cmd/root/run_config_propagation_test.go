@@ -149,6 +149,9 @@ data: {"id":"test","object":"chat.completion.chunk","model":"gpt-4o","choices":[
 
 func loadCLIRuntimeConfig(t *testing.T, f *runExecFlags, yaml string) *teamloader.LoadResult {
 	t.Helper()
+	if f.runConfig.ModelsDevStoreOverride == nil {
+		f.runConfig.ModelsDevStoreOverride = modelsdev.NewDatabaseStore(&modelsdev.Database{})
+	}
 	source := cliRuntimeEncryptedSource{Source: config.NewBytesSource("agent.yaml", []byte(yaml))}
 	loaded, err := f.loadAgentFrom(t.Context(), runtime.LoadTeamRequest{Source: source, RunConfig: &f.runConfig})
 	require.NoError(t, err)
@@ -170,7 +173,9 @@ func createCLIRuntimeConfig(t *testing.T, f *runExecFlags, loaded *teamloader.Lo
 
 func cliRuntimeModelChoice(t *testing.T, rt runtime.Runtime, ref string) modelcatalog.ModelChoice {
 	t.Helper()
-	choices := rt.AvailableModels(t.Context())
+	ms, ok := rt.(runtime.ModelSwitcher)
+	require.True(t, ok, "CLI runtime must implement ModelSwitcher")
+	choices := ms.AvailableModels(t.Context())
 	index := slices.IndexFunc(choices, func(choice modelcatalog.ModelChoice) bool { return choice.Ref == ref })
 	require.NotEqual(t, -1, index, "model %q missing from CLI runtime picker", ref)
 	return choices[index]
@@ -191,7 +196,9 @@ func TestCLIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			assert.Equal(t, wantEncrypted, loaded.EncryptedConfig)
 			assert.Equal(t, explicit, f.runConfig.EncryptedConfig, "source resolution must not mutate shared config")
 			rt, sess := createCLIRuntimeConfig(t, f, loaded, runtime.CreateSessionRequest{AgentName: "reviewer", WorkingDir: f.runConfig.WorkingDir})
-			assert.True(t, rt.SupportsModelSwitching())
+			ms, ok := rt.(runtime.ModelSwitcher)
+			require.True(t, ok, "CLI runtime must implement ModelSwitcher")
+			assert.True(t, ms.SupportsModelSwitching())
 			assert.Equal(t, "reviewer", rt.CurrentAgentName(t.Context()))
 			reviewer, err := loaded.Team.Agent("reviewer")
 			require.NoError(t, err)
@@ -203,7 +210,7 @@ func TestCLIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			assert.True(t, cliRuntimeModelChoice(t, rt, "secondary").IsDefault)
 			assert.False(t, cliRuntimeModelChoice(t, rt, "primary").IsDefault)
 
-			require.NoError(t, rt.SetAgentModel(t.Context(), "reviewer", "primary"))
+			require.NoError(t, ms.SetAgentModel(t.Context(), "reviewer", "primary"))
 			switched := reviewer.Model(t.Context()).BaseConfig()
 			assert.Equal(t, "primary", switched.ModelConfig.Name)
 			assert.Equal(t, f.runConfig.ModelsGateway, switched.ModelOptions.Gateway())
@@ -215,7 +222,7 @@ func TestCLIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			require.NotNil(t, switched.ModelConfig.MaxTokens)
 			assert.Equal(t, int64(456), *switched.ModelConfig.MaxTokens)
 
-			require.NoError(t, rt.SetAgentModel(t.Context(), "reviewer", "openai/gpt-4o-mini"))
+			require.NoError(t, ms.SetAgentModel(t.Context(), "reviewer", "openai/gpt-4o-mini"))
 			inline := reviewer.Model(t.Context()).BaseConfig()
 			assert.Equal(t, "gpt-4o-mini", inline.ModelConfig.Model)
 			assert.Equal(t, f.runConfig.ModelsGateway, inline.ModelOptions.Gateway())
@@ -229,7 +236,7 @@ func TestCLIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			assert.Equal(t, int64(2048), catalog.OutputLimit)
 			assert.InDelta(t, 2, catalog.InputCost, 1e-9)
 
-			require.NoError(t, rt.SetAgentModel(t.Context(), "reviewer", "private/gpt-4o-mini"))
+			require.NoError(t, ms.SetAgentModel(t.Context(), "reviewer", "private/gpt-4o-mini"))
 			inherited := reviewer.Model(t.Context()).BaseConfig()
 			require.NotNil(t, inherited.ModelConfig.Temperature)
 			assert.InDelta(t, 0.7, *inherited.ModelConfig.Temperature, 1e-9)
@@ -241,7 +248,7 @@ func TestCLIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			assert.Same(t, f.runConfig.EnvProviderOverride, inherited.Env)
 			assert.Empty(t, inherited.ModelOptions.Gateway())
 
-			require.NoError(t, rt.SetAgentModel(t.Context(), "reviewer", "secondary"))
+			require.NoError(t, ms.SetAgentModel(t.Context(), "reviewer", "secondary"))
 			custom := reviewer.Model(t.Context()).BaseConfig()
 			assert.Equal(t, initial.ModelConfig, custom.ModelConfig)
 			assert.Empty(t, custom.ModelOptions.Gateway(), "custom endpoints bypass the gateway")
@@ -270,7 +277,7 @@ func TestCLIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			default:
 				t.Fatal("runtime never reached the configured provider")
 			}
-			require.NoError(t, rt.SetAgentModel(t.Context(), "reviewer", ""))
+			require.NoError(t, ms.SetAgentModel(t.Context(), "reviewer", ""))
 			assert.False(t, reviewer.HasModelOverride())
 			assert.Equal(t, initial.ModelConfig, reviewer.Model(t.Context()).BaseConfig().ModelConfig)
 			require.NoError(t, rt.SetCurrentAgent(t.Context(), "root"))
@@ -401,6 +408,7 @@ agents:
 			source := config.NewBytesSource("chatgpt.yaml", []byte(manifest))
 			f := runExecFlags{disabledCommands: []string{" /LoGiN "}}
 			f.runConfig.EnvProviderOverride = environment.NewNoEnvProvider()
+			f.runConfig.ModelsDevStoreOverride = modelsdev.NewDatabaseStore(&modelsdev.Database{})
 			req := runtime.LoadTeamRequest{Source: source, RunConfig: &f.runConfig}
 			f.interactiveLogin = f.canDeferChatGPTAuth(true, nil)
 			_, err := f.loadAgentFrom(t.Context(), req)
@@ -452,6 +460,7 @@ func TestStartupLogoutWithoutLogin(t *testing.T) {
 }
 
 func TestStartupSetupChecksResolvedRoutes(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, provider, model string
 		wantSetup             bool
@@ -460,6 +469,7 @@ func TestStartupSetupChecksResolvedRoutes(t *testing.T) {
 		{"all routes need login", "chatgpt", "gpt-5.2", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := runExecFlags{interactiveLogin: true}
 			f.runConfig.EnvProviderOverride = environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"})
 			result := loadCLIRuntimeConfig(t, &f, `
@@ -489,8 +499,10 @@ agents:
 }
 
 func TestStartupSetupSkipsUsableModels(t *testing.T) {
+	t.Parallel()
 	for _, model := range []string{"chatgpt/gpt-5.2", "openai/gpt-5"} {
 		t.Run(model, func(t *testing.T) {
+			t.Parallel()
 			f := runExecFlags{interactiveLogin: true}
 			f.runConfig.EnvProviderOverride = environment.NewMapEnvProvider(map[string]string{
 				"OPENAI_API_KEY": "test-key", "CHATGPT_OAUTH_TOKEN": "test-token",
@@ -502,6 +514,7 @@ func TestStartupSetupSkipsUsableModels(t *testing.T) {
 }
 
 func TestInteractiveRuntimeRestoresSavedChatGPTOverrideBeforeLogin(t *testing.T) {
+	t.Parallel()
 	f := runExecFlags{interactiveLogin: true}
 	f.runConfig.EnvProviderOverride = environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"})
 	loaded := loadCLIRuntimeConfig(t, &f, `

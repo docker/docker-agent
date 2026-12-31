@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/goccy/go-yaml"
@@ -23,14 +24,25 @@ import (
 // schemaFile is the path to the JSON schema file relative to the repo root.
 const schemaFile = "../../agent-schema.json"
 
+var loadAgentSchema = sync.OnceValues(func() (*gojsonschema.Schema, error) {
+	data, err := os.ReadFile(schemaFile)
+	if err != nil {
+		return nil, err
+	}
+	return gojsonschema.NewSchema(gojsonschema.NewBytesLoader(data))
+})
+
+func compiledAgentSchema(t *testing.T) *gojsonschema.Schema {
+	t.Helper()
+	schema, err := loadAgentSchema()
+	require.NoError(t, err)
+	return schema
+}
+
 func TestJsonSchemaWorksForExamples(t *testing.T) {
 	t.Parallel()
 
-	schemaFile, err := os.ReadFile(schemaFile)
-	require.NoError(t, err)
-
-	schema, err := gojsonschema.NewSchema(gojsonschema.NewBytesLoader(schemaFile))
-	require.NoError(t, err)
+	schema := compiledAgentSchema(t)
 
 	for _, file := range collectExamples(t) {
 		t.Run(file, func(t *testing.T) {
@@ -66,11 +78,7 @@ func TestJsonSchemaWorksForExamples(t *testing.T) {
 func TestJsonSchemaRejectsZeroAgents(t *testing.T) {
 	t.Parallel()
 
-	schemaBytes, err := os.ReadFile(schemaFile)
-	require.NoError(t, err)
-
-	schema, err := gojsonschema.NewSchema(gojsonschema.NewBytesLoader(schemaBytes))
-	require.NoError(t, err)
+	schema := compiledAgentSchema(t)
 
 	tests := []struct {
 		name string
@@ -111,11 +119,7 @@ agents: {}
 func TestJsonSchemaRejectsMalformedCapabilities(t *testing.T) {
 	t.Parallel()
 
-	schemaBytes, err := os.ReadFile(schemaFile)
-	require.NoError(t, err)
-
-	schema, err := gojsonschema.NewSchema(gojsonschema.NewBytesLoader(schemaBytes))
-	require.NoError(t, err)
+	schema := compiledAgentSchema(t)
 
 	const base = `version: "15"
 models:
@@ -160,11 +164,7 @@ agents:
 func TestJsonSchemaAcceptsAudioVideoCapabilities(t *testing.T) {
 	t.Parallel()
 
-	schemaBytes, err := os.ReadFile(schemaFile)
-	require.NoError(t, err)
-
-	schema, err := gojsonschema.NewSchema(gojsonschema.NewBytesLoader(schemaBytes))
-	require.NoError(t, err)
+	schema := compiledAgentSchema(t)
 
 	const in = `version: "15"
 models:
@@ -197,11 +197,7 @@ agents:
 func TestJsonSchemaRejectsMalformedOutputCapabilities(t *testing.T) {
 	t.Parallel()
 
-	schemaBytes, err := os.ReadFile(schemaFile)
-	require.NoError(t, err)
-
-	schema, err := gojsonschema.NewSchema(gojsonschema.NewBytesLoader(schemaBytes))
-	require.NoError(t, err)
+	schema := compiledAgentSchema(t)
 
 	const in = `version: "15"
 models:
@@ -231,11 +227,7 @@ agents:
 func TestJsonSchemaAcceptsOutputCapabilities(t *testing.T) {
 	t.Parallel()
 
-	schemaBytes, err := os.ReadFile(schemaFile)
-	require.NoError(t, err)
-
-	schema, err := gojsonschema.NewSchema(gojsonschema.NewBytesLoader(schemaBytes))
-	require.NoError(t, err)
+	schema := compiledAgentSchema(t)
 
 	const base = `version: "15"
 models:
@@ -278,10 +270,7 @@ agents:
 func TestJsonSchemaOpenAPIMaxOutputBytes(t *testing.T) {
 	t.Parallel()
 
-	schemaBytes, err := os.ReadFile(schemaFile)
-	require.NoError(t, err)
-	schema, err := gojsonschema.NewSchema(gojsonschema.NewBytesLoader(schemaBytes))
-	require.NoError(t, err)
+	schema := compiledAgentSchema(t)
 
 	tests := []struct {
 		name     string
@@ -338,10 +327,7 @@ func TestJsonSchemaOpenAPIMaxOutputBytes(t *testing.T) {
 func TestJsonSchemaOpenAPIAllowedHeaderOrigins(t *testing.T) {
 	t.Parallel()
 
-	schemaBytes, err := os.ReadFile(schemaFile)
-	require.NoError(t, err)
-	schema, err := gojsonschema.NewSchema(gojsonschema.NewBytesLoader(schemaBytes))
-	require.NoError(t, err)
+	schema := compiledAgentSchema(t)
 
 	tests := []struct {
 		name     string
@@ -664,10 +650,7 @@ func diff(a, b map[string]bool) map[string]bool {
 func TestJsonSchemaRejectsNonPositiveContextWindow(t *testing.T) {
 	t.Parallel()
 
-	schemaBytes, err := os.ReadFile(schemaFile)
-	require.NoError(t, err)
-	schema, err := gojsonschema.NewSchema(gojsonschema.NewBytesLoader(schemaBytes))
-	require.NoError(t, err)
+	schema := compiledAgentSchema(t)
 
 	const base = `version: "16"
 models:

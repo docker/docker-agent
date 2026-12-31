@@ -4,6 +4,7 @@ package builtins
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -163,9 +164,17 @@ func largeToolResultDir(sessionID string) string {
 // which readFileHeadNotice reports as un-advanceable instead of suggesting.
 func nextReadFileLine(toolInput map[string]any, head string) int {
 	start := 1
-	// Tool arguments arrive JSON-decoded, so numbers are float64.
-	if v, ok := toolInput["line"].(float64); ok && v >= 1 {
-		start = int(v)
+	switch v := toolInput["line"].(type) {
+	case float64:
+		if v >= 1 {
+			start = int(v)
+		}
+	case json.Number:
+		if n, err := v.Int64(); err == nil && n >= 1 {
+			start = int(n)
+		} else if f, err := v.Float64(); err == nil && f >= 1 {
+			start = int(f)
+		}
 	}
 	return start + strings.Count(head, "\n")
 }

@@ -46,6 +46,7 @@ func newWorkspaceAgent(t *testing.T, source config.Source, workingDir string) *A
 		EnvProviderOverride: environment.NewMapEnvProvider(map[string]string{
 			"OPENAI_API_KEY": "test-key",
 		}),
+		ModelsDevStoreOverride: testEmbeddedModelsStore(),
 	}
 	a := NewAgent(source, rc, session.NewInMemorySessionStore())
 	t.Cleanup(func() { require.NoError(t, a.Stop(t.Context())) })
@@ -257,7 +258,7 @@ func (failingAddStore) AddSession(context.Context, *session.Session) error {
 func TestNewSessionCleansUpAfterStoreFailure(t *testing.T) {
 	t.Parallel()
 	loaded, ts := loadedLifecycleTeam(t)
-	a := NewAgent(nil, &config.RuntimeConfig{}, failingAddStore{session.NewInMemorySessionStore()})
+	a := NewAgent(nil, testRuntimeConfig(), failingAddStore{session.NewInMemorySessionStore()})
 	a.team = team.New()
 	a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) { return loaded, nil }
 	t.Cleanup(func() { require.NoError(t, a.Stop(t.Context())) })
@@ -275,7 +276,7 @@ func TestResumeSessionCleansUpLosingTeam(t *testing.T) {
 	store := session.NewInMemorySessionStore()
 	sess := session.New()
 	require.NoError(t, store.AddSession(t.Context(), sess))
-	a := NewAgent(nil, &config.RuntimeConfig{}, store)
+	a := NewAgent(nil, testRuntimeConfig(), store)
 	a.team = team.New()
 	existing := &Session{id: sess.ID, sess: sess, rt: &fakeRuntime{}, additionalDirs: []string{t.TempDir()}}
 	a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
@@ -298,7 +299,7 @@ func TestStopWaitsForSessionConstruction(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		loaded, ts := loadedLifecycleTeam(t)
-		a := NewAgent(nil, &config.RuntimeConfig{}, session.NewInMemorySessionStore())
+		a := NewAgent(nil, testRuntimeConfig(), session.NewInMemorySessionStore())
 		a.team = team.New()
 		loading, release := make(chan struct{}), make(chan struct{})
 		a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
@@ -316,8 +317,8 @@ func TestStopWaitsForSessionConstruction(t *testing.T) {
 		go func() { stopped <- a.Stop(t.Context()) }()
 		synctest.Wait()
 		select {
-		case <-stopped:
-			t.Fatal("Stop returned while a session was being constructed")
+		case err := <-stopped:
+			t.Fatalf("Stop returned while a session was being constructed: %v", err)
 		default:
 		}
 		close(release)
@@ -345,8 +346,8 @@ func TestCloseSessionDrainsBeforeStoppingToolsets(t *testing.T) {
 		synctest.Wait()
 		assert.Zero(t, ts.stops.Load())
 		select {
-		case <-stopped:
-			t.Fatal("Stop overlooked a closing session")
+		case err := <-stopped:
+			t.Fatalf("Stop overlooked a closing session: %v", err)
 		default:
 		}
 		close(rt.release)
@@ -372,7 +373,7 @@ func TestSessionWorkspaceUsesProcessDirectoryFallback(t *testing.T) {
 
 func TestInitializeRejectsInvalidConfig(t *testing.T) {
 	t.Parallel()
-	a := NewAgent(config.NewBytesSource("invalid.yaml", []byte("agents: [")), &config.RuntimeConfig{}, session.NewInMemorySessionStore())
+	a := NewAgent(config.NewBytesSource("invalid.yaml", []byte("agents: [")), testRuntimeConfig(), session.NewInMemorySessionStore())
 	t.Cleanup(func() { require.NoError(t, a.Stop(t.Context())) })
 	_, err := a.Initialize(t.Context(), acpsdk.InitializeRequest{})
 	require.Error(t, err)
@@ -390,7 +391,7 @@ func TestNewSessionCleansUpAfterRuntimeFailure(t *testing.T) {
 		require.NoError(t, (<-started).Err)
 	}
 	loaded := &teamloader.LoadResult{Team: team.New(team.WithAgents(root))}
-	a := NewAgent(nil, &config.RuntimeConfig{}, session.NewInMemorySessionStore())
+	a := NewAgent(nil, testRuntimeConfig(), session.NewInMemorySessionStore())
 	a.team = team.New()
 	a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) { return loaded, nil }
 	t.Cleanup(func() { require.NoError(t, a.Stop(t.Context())) })
@@ -444,7 +445,7 @@ func TestSessionTeamLoadsAreSerialized(t *testing.T) {
 	first, _ := loadedLifecycleTeam(t)
 	second, _ := loadedLifecycleTeam(t)
 	loads := []*teamloader.LoadResult{first, second}
-	a := NewAgent(nil, &config.RuntimeConfig{}, session.NewInMemorySessionStore())
+	a := NewAgent(nil, testRuntimeConfig(), session.NewInMemorySessionStore())
 	a.team = team.New()
 	var calls atomic.Int32
 	a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {

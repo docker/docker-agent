@@ -11,6 +11,8 @@ import (
 	"github.com/fsnotify/fsnotify"
 )
 
+const defaultThemeWatchDebounce = 500 * time.Millisecond
+
 // ThemeWatcher reports theme file changes without applying them. It holds only
 // configuration; each Run owns its watcher and can run independently.
 type ThemeWatcher struct {
@@ -18,6 +20,8 @@ type ThemeWatcher struct {
 
 	// themesDir overrides ThemesDir in tests.
 	themesDir string
+	// debounce overrides defaultThemeWatchDebounce in tests.
+	debounce time.Duration
 }
 
 // NewThemeWatcher creates a watcher whose callback should notify the UI goroutine.
@@ -69,6 +73,13 @@ func (tw *ThemeWatcher) getThemesDir() string {
 	return ThemesDir()
 }
 
+func (tw *ThemeWatcher) debounceInterval() time.Duration {
+	if tw.debounce > 0 {
+		return tw.debounce
+	}
+	return defaultThemeWatchDebounce
+}
+
 func (tw *ThemeWatcher) findThemePath(themeRef string) (string, error) {
 	dir := tw.getThemesDir()
 	baseRef := strings.TrimPrefix(themeRef, UserThemePrefix)
@@ -115,9 +126,9 @@ func (tw *ThemeWatcher) watchLoop(ctx context.Context, themeRef, themePath strin
 			}
 
 			if timer == nil {
-				timer = time.NewTimer(500 * time.Millisecond)
+				timer = time.NewTimer(tw.debounceInterval())
 			} else {
-				timer.Reset(500 * time.Millisecond)
+				timer.Reset(tw.debounceInterval())
 			}
 			debounce = timer.C
 

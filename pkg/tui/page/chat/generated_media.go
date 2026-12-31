@@ -31,6 +31,12 @@ import (
 // messages.Model.UpdateAssistantMedia. Runtimes without the capability
 // (e.g. remote) render nothing, as before.
 
+// mediaTracker extracts and deduplicates generated-image placeholders across
+// live turns and restored sessions. Its zero value is ready for use.
+type mediaTracker struct {
+	keys map[string]uint64
+}
+
 // generatedMediaIDs issues process-unique placeholder IDs, so a resolution
 // result can never match a placeholder from another page or an earlier
 // session load.
@@ -61,16 +67,16 @@ func (p *chatPage) handleMessageAdded(msg *runtime.MessageAddedEvent) tea.Cmd {
 		// remote runtime carry only IDs. Nothing to resolve or render.
 		return nil
 	}
-	if p.streamCancelled || msg.Message.Message.Role != chat.MessageRoleAssistant {
+	if p.stream.isCancelled() || msg.Message.Message.Role != chat.MessageRoleAssistant {
 		return nil
 	}
 	if msg.Message.Implicit {
 		return nil
 	}
 	sessionID := p.contentSession(msg.SessionID)
-	identity := p.contentIdentity.ResolveStream(sessionID, msg.StreamID, msg.Message.Message.MessageID)
+	identity := p.stream.resolveContent(sessionID, msg.StreamID, msg.Message.Message.MessageID)
 	if msg.Message.Message.Content != "" {
-		defer p.contentIdentity.FinishReply(sessionID, msg.StreamID)
+		defer p.stream.finishReply(sessionID, msg.StreamID)
 	}
 	agentName := msg.Message.AgentName
 	if agentName == "" {
@@ -79,7 +85,7 @@ func (p *chatPage) handleMessageAdded(msg *runtime.MessageAddedEvent) tea.Cmd {
 	var placeholders []types.AssistantMedia
 	var requests []generatedMediaRequest
 	if p.app.CanResolveGeneratedFiles() {
-		placeholders, requests = p.generatedImageMedia(identity.SessionID, identity.MessageID, msg.Message.Message.MultiContent)
+		placeholders, requests = p.media.extract(identity.SessionID, identity.MessageID, msg.Message.Message.MultiContent)
 		p.messages.AdoptAssistantMediaIdentity(identity.SessionID, identity.MessageID, agentName, placeholders)
 	}
 	content := chat.VisibleAssistantContent(msg.Message.Message.Content)
@@ -114,13 +120,20 @@ func (p *chatPage) collectRestoredGeneratedMedia(sess *session.Session) (map[int
 	if !p.app.CanResolveGeneratedFiles() {
 		return nil, nil
 	}
+	return p.media.collectRestored(sess)
+}
+
+func (m *mediaTracker) collectRestored(sess *session.Session) (map[int][]types.AssistantMedia, []generatedMediaRequest) {
+	if sess == nil {
+		return nil, nil
+	}
 	var restored map[int][]types.AssistantMedia
 	var requests []generatedMediaRequest
 	for pos, item := range sess.Messages {
 		if !item.IsMessage() || item.Message.Implicit || item.Message.Message.Role != chat.MessageRoleAssistant {
 			continue
 		}
-		placeholders, reqs := p.generatedImageMedia(sess.ID, item.Message.Message.MessageID, item.Message.Message.MultiContent)
+		placeholders, reqs := m.extract(sess.ID, item.Message.Message.MessageID, item.Message.Message.MultiContent)
 		if len(placeholders) == 0 {
 			continue
 		}
@@ -133,14 +146,14 @@ func (p *chatPage) collectRestoredGeneratedMedia(sess *session.Session) (map[int
 	return restored, requests
 }
 
-// generatedImageMedia extracts the generated images from an assistant
-// message's parts: document parts carrying an owner-qualified generated-file
-// reference and an image MIME type. Every extracted item starts as a
-// sanitized "unavailable" placeholder; items whose root kind the resolver
-// supports additionally get a resolution request. References with an
-// unknown (empty) root kind stay unavailable by design. User attachments
-// (inline sources) and ownerless references are not extracted.
-func (p *chatPage) generatedImageMedia(sessionID, messageID string, parts []chat.MessagePart) ([]types.AssistantMedia, []generatedMediaRequest) {
+// extract extracts the generated images from an assistant message's parts:
+// document parts carrying an owner-qualified generated-file reference and an
+// image MIME type. Every extracted item starts as a sanitized "unavailable"
+// placeholder; items whose root kind the resolver supports additionally get a
+// resolution request. References with an unknown (empty) root kind stay
+// unavailable by design. User attachments (inline sources) and ownerless
+// references are not extracted.
+func (m *mediaTracker) extract(sessionID, messageID string, parts []chat.MessagePart) ([]types.AssistantMedia, []generatedMediaRequest) {
 	var media []types.AssistantMedia
 	var requests []generatedMediaRequest
 	for _, part := range parts {
@@ -165,15 +178,15 @@ func (p *chatPage) generatedImageMedia(sessionID, messageID string, parts []chat
 			keyMessageID = ""
 		}
 		key := fmt.Sprintf("%q:%q:%q:%q:%q:%q:%q", sessionID, keyMessageID, src.ArtifactOwnerSessionID, src.ArtifactRoot, src.ArtifactPath, doc.MimeType, name)
-		if p.mediaKeys == nil {
-			p.mediaKeys = make(map[string]uint64)
+		if m.keys == nil {
+			m.keys = make(map[string]uint64)
 		}
-		id, seen := p.mediaKeys[key]
+		id, seen := m.keys[key]
 		if !seen {
 			if src.ArtifactRoot == chat.ArtifactRootWorkspace {
 				id = generatedMediaIDs.Add(1)
 			}
-			p.mediaKeys[key] = id
+			m.keys[key] = id
 		}
 		item := types.AssistantMedia{ID: id, Key: key, Fallback: fmt.Sprintf("Generated image %q is unavailable.", name)}
 		if src.ArtifactRoot == chat.ArtifactRootWorkspace && !seen {

@@ -89,6 +89,7 @@ func workScreen(m *model, line, col int) (x, y int) {
 }
 
 func TestCompactWorkScrollbarPressCapturesDragAndForwardsMotionAndRelease(t *testing.T) {
+	t.Parallel()
 	line, col := workScrollbarProbe(t)
 	m, child := newDragWorkFixture(t)
 	block := m.work.ranges[0].block
@@ -112,6 +113,7 @@ func TestCompactWorkScrollbarPressCapturesDragAndForwardsMotionAndRelease(t *tes
 }
 
 func TestCompactWorkDragKeepsCaptureOutsideWorkViewportAndReleaseEndsIt(t *testing.T) {
+	t.Parallel()
 	line, col := workScrollbarProbe(t)
 	m, child := newDragWorkFixture(t)
 	x, y := workScreen(m, line, col)
@@ -129,6 +131,7 @@ func TestCompactWorkDragKeepsCaptureOutsideWorkViewportAndReleaseEndsIt(t *testi
 }
 
 func TestCompactWorkBodyPressOutsideScrollbarIsNotCaptured(t *testing.T) {
+	t.Parallel()
 	m, child := newDragWorkFixture(t)
 	block := m.work.ranges[0].block
 	x, y := workScreen(m, 2, 6)

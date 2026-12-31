@@ -24,7 +24,6 @@ import (
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -404,9 +403,9 @@ func TestDoCompactPersistenceFailureReportsFailedWithoutApplying(t *testing.T) {
 }
 
 func TestDoCompactPersistsSummaryForSQLiteReload(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "sessions.db")
-	store, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
+	store := openFileSQLiteStore(t, dbPath)
 
 	summaryStream := newStreamBuilder().AddContent("persisted summary").AddStopWithUsage(12, 3).Build()
 	prov := &queueProvider{id: "test/mock-model", streams: []chat.MessageStream{summaryStream}}
@@ -434,9 +433,7 @@ func TestDoCompactPersistsSummaryForSQLiteReload(t *testing.T) {
 	}
 	require.NoError(t, store.Close())
 
-	reopened, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, reopened.Close()) })
+	reopened := openFileSQLiteStore(t, dbPath)
 	reloaded, err := reopened.GetSession(t.Context(), sess.ID)
 	require.NoError(t, err)
 	require.Len(t, reloaded.Messages, 3)
@@ -648,4 +645,87 @@ func TestCompactionCoordinatorStandalone(t *testing.T) {
 	require.ErrorIs(t, err, errCompactionBudgetExceeded)
 	assert.Nil(t, res)
 	assert.Zero(t, comp.callCount())
+}
+
+func TestDoCompactStampsMatchingCompactionIDOnItemAndEvent(t *testing.T) {
+	t.Parallel()
+
+	t.Run("committed compaction carries matching opaque ID", func(t *testing.T) {
+		t.Parallel()
+		store := session.NewInMemorySessionStore()
+		summaryStream := newStreamBuilder().AddContent("summary text").AddStopWithUsage(10, 5).Build()
+		prov := &queueProvider{id: "test/mock-model", streams: []chat.MessageStream{summaryStream}}
+		root := agent.New("root", "test", agent.WithModel(prov))
+
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
+			WithSessionStore(store),
+			WithSessionCompaction(false),
+			WithModelStore(mockModelStoreWithLimit{limit: 100_000}),
+		)
+		require.NoError(t, err)
+
+		sess := session.New(session.WithMessages([]session.Item{
+			session.NewMessageItem(session.UserMessage("hi")),
+			session.NewMessageItem(&session.Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "hello"}}),
+		}))
+		require.NoError(t, store.AddSession(t.Context(), sess))
+
+		events := make(chan Event, 16)
+		require.NoError(t, rt.compaction.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(events)))
+		close(events)
+
+		var summaryEvent *SessionSummaryEvent
+		for ev := range events {
+			if e, ok := ev.(*SessionSummaryEvent); ok {
+				summaryEvent = e
+			}
+		}
+		require.NotNil(t, summaryEvent)
+		require.NotEmpty(t, summaryEvent.CompactionID)
+
+		stored, err := store.GetSession(t.Context(), sess.ID)
+		require.NoError(t, err)
+		last := stored.Messages[len(stored.Messages)-1]
+		assert.Equal(t, summaryEvent.CompactionID, last.CompactionID)
+		assert.Equal(t, "summary text", last.Summary)
+	})
+
+	t.Run("failed persistence emits no summary event", func(t *testing.T) {
+		t.Parallel()
+		store := &failingCompactionStore{Store: session.NewInMemorySessionStore(), err: errors.New("disk full")}
+		summaryStream := newStreamBuilder().AddContent("summary text").AddStopWithUsage(10, 5).Build()
+		prov := &queueProvider{id: "test/mock-model", streams: []chat.MessageStream{summaryStream}}
+		root := agent.New("root", "test", agent.WithModel(prov))
+
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
+			WithSessionStore(store),
+			WithSessionCompaction(false),
+			WithModelStore(mockModelStoreWithLimit{limit: 100_000}),
+		)
+		require.NoError(t, err)
+
+		sess := session.New(session.WithMessages([]session.Item{
+			session.NewMessageItem(session.UserMessage("hi")),
+		}))
+		require.NoError(t, store.AddSession(t.Context(), sess))
+
+		events := make(chan Event, 16)
+		require.NoError(t, rt.compaction.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(events)))
+		close(events)
+
+		var gotSummary bool
+		var gotFailed bool
+		for ev := range events {
+			switch e := ev.(type) {
+			case *SessionSummaryEvent:
+				gotSummary = true
+			case *SessionCompactionEvent:
+				if e.Status == "completed" && e.Outcome == CompactionOutcomeFailed {
+					gotFailed = true
+				}
+			}
+		}
+		assert.False(t, gotSummary, "failed persistence must not emit SessionSummaryEvent")
+		assert.True(t, gotFailed)
+	})
 }

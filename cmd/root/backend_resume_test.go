@@ -31,39 +31,55 @@ func TestResumeWorkingDir(t *testing.T) {
 
 		b := localBackendWithStore(&runExecFlags{sessionID: "card-1"}, store)
 
-		got, ok := b.ResumeWorkingDir(t.Context())
-		assert.True(t, ok)
+		got, found := b.ResumeWorkingDir(t.Context())
+		assert.True(t, found)
+		assert.Equal(t, dir, got)
+	})
+
+	t.Run("resolves relative ref to an existing session", func(t *testing.T) {
+		dir := t.TempDir()
+		store := session.NewInMemorySessionStore()
+		require.NoError(t, store.AddSession(t.Context(), session.New(
+			session.WithID("card-rel"),
+			session.WithWorkingDir(dir),
+		)))
+
+		b := localBackendWithStore(&runExecFlags{sessionID: "-1"}, store)
+
+		got, found := b.ResumeWorkingDir(t.Context())
+		assert.True(t, found)
 		assert.Equal(t, dir, got)
 	})
 
 	t.Run("no --session", func(t *testing.T) {
 		b := localBackendWithStore(&runExecFlags{}, session.NewInMemorySessionStore())
-		_, ok := b.ResumeWorkingDir(t.Context())
-		assert.False(t, ok)
+		_, found := b.ResumeWorkingDir(t.Context())
+		assert.False(t, found)
 	})
 
-	t.Run("relative ref is resume-only and not peeked", func(t *testing.T) {
+	t.Run("relative ref with empty store", func(t *testing.T) {
 		b := localBackendWithStore(&runExecFlags{sessionID: "-1"}, session.NewInMemorySessionStore())
-		_, ok := b.ResumeWorkingDir(t.Context())
-		assert.False(t, ok)
+		_, found := b.ResumeWorkingDir(t.Context())
+		assert.False(t, found)
 	})
 
 	t.Run("unknown ID", func(t *testing.T) {
 		b := localBackendWithStore(&runExecFlags{sessionID: "missing"}, session.NewInMemorySessionStore())
-		_, ok := b.ResumeWorkingDir(t.Context())
-		assert.False(t, ok)
+		_, found := b.ResumeWorkingDir(t.Context())
+		assert.False(t, found)
 	})
 
-	t.Run("session without a stored working dir", func(t *testing.T) {
+	t.Run("session without a stored working dir still reports found", func(t *testing.T) {
 		store := session.NewInMemorySessionStore()
 		require.NoError(t, store.AddSession(t.Context(), session.New(session.WithID("card-2"))))
 
 		b := localBackendWithStore(&runExecFlags{sessionID: "card-2"}, store)
-		_, ok := b.ResumeWorkingDir(t.Context())
-		assert.False(t, ok)
+		got, found := b.ResumeWorkingDir(t.Context())
+		assert.True(t, found)
+		assert.Empty(t, got)
 	})
 
-	t.Run("stored dir that no longer exists", func(t *testing.T) {
+	t.Run("stored dir that no longer exists still reports found", func(t *testing.T) {
 		store := session.NewInMemorySessionStore()
 		require.NoError(t, store.AddSession(t.Context(), session.New(
 			session.WithID("card-3"),
@@ -71,7 +87,17 @@ func TestResumeWorkingDir(t *testing.T) {
 		)))
 
 		b := localBackendWithStore(&runExecFlags{sessionID: "card-3"}, store)
-		_, ok := b.ResumeWorkingDir(t.Context())
-		assert.False(t, ok)
+		got, found := b.ResumeWorkingDir(t.Context())
+		assert.True(t, found)
+		assert.Equal(t, "/no/such/directory", got)
 	})
+}
+
+func TestResumeWorktreeError(t *testing.T) {
+	t.Parallel()
+
+	existingDir := t.TempDir()
+	require.ErrorContains(t, resumeWorktreeError(existingDir), "it continues in "+existingDir)
+	require.ErrorContains(t, resumeWorktreeError("/no/such/directory"), "is no longer available")
+	require.ErrorContains(t, resumeWorktreeError(""), "run it again without --worktree or --worktree-pr")
 }

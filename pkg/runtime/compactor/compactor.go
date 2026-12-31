@@ -132,6 +132,9 @@ type LLMArgs struct {
 	// its own model) is cloned (with structured output disabled and a
 	// hard MaxTokens cap) to perform the summarization.
 	Agent *agent.Agent
+	// Model is the conversation model to use when Agent has no dedicated
+	// compaction model. If nil, Agent.Model(ctx) is used.
+	Model provider.Provider
 	// AdditionalPrompt is an optional extra instruction appended to
 	// the canonical compaction prompt (e.g. "focus on code changes").
 	// Empty in the proactive/overflow paths; populated by the manual
@@ -209,6 +212,9 @@ func RunLLM(ctx context.Context, args LLMArgs) (result *Result, err error) {
 	// resolved against this same model by the runtime, so the token budgets
 	// below are scaled to the window that will actually serve the call.
 	baseModel := args.Agent.CompactionModel()
+	if baseModel == nil {
+		baseModel = args.Model
+	}
 	if baseModel == nil {
 		baseModel = args.Agent.Model(ctx)
 	}

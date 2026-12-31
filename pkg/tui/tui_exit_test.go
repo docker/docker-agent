@@ -3,8 +3,6 @@ package tui
 import (
 	"bytes"
 	"fmt"
-	"reflect"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +24,7 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/components/tour"
 	"github.com/docker/docker-agent/pkg/tui/core/layout"
 	"github.com/docker/docker-agent/pkg/tui/dialog"
+	"github.com/docker/docker-agent/pkg/tui/internal/testutil"
 	"github.com/docker/docker-agent/pkg/tui/messages"
 	"github.com/docker/docker-agent/pkg/tui/page/chat"
 	"github.com/docker/docker-agent/pkg/tui/service"
@@ -199,93 +198,16 @@ func (m *mockEditor) AttachmentAt(int) (editor.AttachmentPreview, bool) {
 func (m *mockEditor) IsHistorySearchActive() bool                 { return false }
 func (m *mockEditor) EnterHistorySearch() (layout.Model, tea.Cmd) { return m, nil }
 
-// isTickCmd reports whether cmd is a timer-backed Bubble Tea Tick/Every command
-// that would block in real time if invoked synchronously in tests.
-func isTickCmd(cmd tea.Cmd) bool {
-	if cmd == nil {
-		return false
-	}
-	fn := runtime.FuncForPC(reflect.ValueOf(cmd).Pointer())
-	if fn == nil {
-		return false
-	}
-	name := fn.Name()
-	return strings.HasPrefix(name, "charm.land/bubbletea/v2.Tick.") ||
-		strings.HasPrefix(name, "charm.land/bubbletea/v2.Every.")
-}
-
-func TestIsTickCmd(t *testing.T) {
-	t.Parallel()
-	assert.True(t, isTickCmd(tea.Tick(time.Hour, func(time.Time) tea.Msg { return nil })))
-	assert.True(t, isTickCmd(tea.Every(time.Hour, func(time.Time) tea.Msg { return nil })))
-	assert.False(t, isTickCmd(func() tea.Msg { return nil }))
-	assert.False(t, isTickCmd(nil))
-}
-
-// collectMsgs executes a command (or batch/sequence of commands) and collects
-// all returned messages, skipping timer-backed tea.Tick/tea.Every commands so
-// unit tests do not sleep in real time on unrelated blink/poll timers.
-// Use collectAllMsgs inside synctest.Test when asserting on tick messages.
 func collectMsgs(cmd tea.Cmd) []tea.Msg {
-	return collectMsgsWithOptions(cmd, false)
+	return testutil.CollectMsgs(cmd)
 }
 
-// collectAllMsgs executes a command (or batch/sequence of commands) including
-// timer-backed tea.Tick/tea.Every commands.
 func collectAllMsgs(cmd tea.Cmd) []tea.Msg {
-	return collectMsgsWithOptions(cmd, true)
-}
-
-func collectMsgsWithOptions(cmd tea.Cmd, includeTicks bool) []tea.Msg {
-	if cmd == nil {
-		return nil
-	}
-	if !includeTicks && isTickCmd(cmd) {
-		return nil
-	}
-
-	msg := cmd()
-	if msg == nil {
-		return nil
-	}
-
-	if batchMsg, ok := msg.(tea.BatchMsg); ok {
-		var msgs []tea.Msg
-		for _, innerCmd := range batchMsg {
-			if innerCmd != nil {
-				msgs = append(msgs, collectMsgsWithOptions(innerCmd, includeTicks)...)
-			}
-		}
-		return msgs
-	}
-
-	// Handle Sequence (unexported type, use reflection)
-	msgValue := reflect.ValueOf(msg)
-	if msgValue.Kind() == reflect.Slice {
-		var msgs []tea.Msg
-		for i := range msgValue.Len() {
-			elem := msgValue.Index(i)
-			if elem.CanInterface() {
-				if innerCmd, ok := reflect.TypeAssert[tea.Cmd](elem); ok && innerCmd != nil {
-					msgs = append(msgs, collectMsgsWithOptions(innerCmd, includeTicks)...)
-				}
-			}
-		}
-		if len(msgs) > 0 {
-			return msgs
-		}
-	}
-
-	return []tea.Msg{msg}
+	return testutil.CollectAllMsgs(cmd)
 }
 
 func hasMsg[T any](msgs []tea.Msg) bool {
-	for _, msg := range msgs {
-		if _, ok := msg.(T); ok {
-			return true
-		}
-	}
-	return false
+	return testutil.HasMsg[T](msgs)
 }
 
 func newTestModel(tb testing.TB) (*appModel, *mockEditor) {

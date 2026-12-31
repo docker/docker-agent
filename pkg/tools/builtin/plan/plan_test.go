@@ -1231,10 +1231,13 @@ func TestPlanTool_UpdateFromFileDirectory(t *testing.T) {
 // over the limit is rejected rather than slurped into a plan.
 func TestPlanTool_UpdateFromFileTooLarge(t *testing.T) {
 	t.Parallel()
+	// Leave storage at its default limits so only the file reader enforces
+	// testSizeLimits and a reader that ignores it cannot be masked by storage.
 	tool := newTestPlanTool(t)
+	tool.limits = testSizeLimits
 
 	src := filepath.Join(t.TempDir(), "big.md")
-	require.NoError(t, os.WriteFile(src, make([]byte, MaxPlanContentSize+1), 0o600))
+	require.NoError(t, os.WriteFile(src, make([]byte, testSizeLimits.contentLimit()+1), 0o600))
 
 	result, err := tool.updatePlanFromFile(t.Context(), UpdatePlanFromFileArgs{Name: "p", Path: src})
 	require.NoError(t, err)
@@ -1243,14 +1246,18 @@ func TestPlanTool_UpdateFromFileTooLarge(t *testing.T) {
 }
 
 // TestPlanTool_UpdateFromFileAtSizeCap proves the advertised content cap is
-// inclusive end to end: a file of exactly MaxPlanContentSize is read and the
+// inclusive end to end: a file of exactly the content cap is read and the
 // plan is persisted through the real storage.
 func TestPlanTool_UpdateFromFileAtSizeCap(t *testing.T) {
 	t.Parallel()
-	tool := newTestPlanTool(t)
+	fs := NewFilesystemStorage(t.TempDir())
+	fs.limits = testSizeLimits
+	tool := New(WithStorage(fs))
+	tool.limits = testSizeLimits
 
+	capBytes := testSizeLimits.contentLimit()
 	src := filepath.Join(t.TempDir(), "exact.md")
-	content := bytes.Repeat([]byte("a"), MaxPlanContentSize)
+	content := bytes.Repeat([]byte("a"), capBytes)
 	require.NoError(t, os.WriteFile(src, content, 0o600))
 
 	result, err := tool.updatePlanFromFile(t.Context(), UpdatePlanFromFileArgs{Name: "p", Path: src})
@@ -1260,7 +1267,7 @@ func TestPlanTool_UpdateFromFileAtSizeCap(t *testing.T) {
 	got, ok, err := tool.storage.Get(t.Context(), "p")
 	require.NoError(t, err)
 	require.True(t, ok)
-	assert.Len(t, got.Content, MaxPlanContentSize)
+	assert.Len(t, got.Content, capBytes)
 }
 
 // TestPlanTool_LargeMetadataAccepted proves metadata stays free-form through

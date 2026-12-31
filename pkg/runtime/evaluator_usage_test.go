@@ -7,7 +7,6 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -26,7 +25,6 @@ import (
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -256,9 +254,7 @@ func TestEvaluatorUsageConcurrentSessions(t *testing.T) {
 
 func TestEvaluatorAccountingPersistsAfterCancellation(t *testing.T) {
 	t.Parallel()
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
+	store := openMemorySQLiteStore(t)
 	sess := session.New()
 	sess.SetUsage(12, 3)
 	require.NoError(t, store.UpdateSession(t.Context(), sess))
@@ -308,9 +304,7 @@ func TestEvaluatorInvalidAccountingFailsClosed(t *testing.T) {
 				})
 				root, tm := evaluationTestAgent(client, "allow")
 				telemetry := &recordingTelemetry{}
-				store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
-				require.NoError(t, err)
-				t.Cleanup(func() { _ = store.Close() })
+				store := openMemorySQLiteStore(t)
 				rt, err := NewLocalRuntime(t.Context(), tm, WithTelemetry(telemetry), WithBudget(&latest.BudgetConfig{MaxCost: 10, MaxTokens: 100}), WithSessionStore(store))
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = rt.Close() })
@@ -374,9 +368,7 @@ func TestEvaluatorAccountsEveryRequest(t *testing.T) {
 				return &evaluator.Result{Type: "boolean", Probability: new(1.0), Usage: evaluator.Usage{InputTokens: 6, OutputTokens: 4}, Cost: new(0.12)}, nil
 			})
 			root, tm := evaluationTestAgent(client, "allow")
-			store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = store.Close() })
+			store := openMemorySQLiteStore(t)
 			rt, err := NewLocalRuntime(t.Context(), tm, WithBudget(&latest.BudgetConfig{MaxCost: limit}), WithClock(func() time.Time { return budgetEpoch.Add(time.Duration(elapsed.Load())) }), WithSessionStore(store))
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = rt.Close() })
@@ -535,9 +527,7 @@ func TestEvaluatorSharedSessionCostOverflow(t *testing.T) {
 	assert.InDelta(t, math.MaxFloat64, snapshot.Cost, 0)
 	assert.InDelta(t, math.MaxFloat64, snapshot.PerAgent[0].Cost, 0)
 	assert.True(t, snapshot.Unpriced)
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
+	store := openMemorySQLiteStore(t)
 	require.NoError(t, store.AddSession(t.Context(), parent))
 	loaded, err := store.GetSession(t.Context(), parent.ID)
 	require.NoError(t, err)

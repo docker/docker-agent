@@ -31,6 +31,7 @@ func project(items []*types.Message, visible tuimessages.VisibleReplies) workPro
 }
 
 func TestProjectWorkVisibleRepliesLimitsProseAnswersPerExchange(t *testing.T) {
+	t.Parallel()
 	// user, then seven prose answers, each separated by a tool call.
 	typesList := []types.MessageType{types.MessageTypeUser}
 	var answers []int
@@ -51,6 +52,7 @@ func TestProjectWorkVisibleRepliesLimitsProseAnswersPerExchange(t *testing.T) {
 		{name: "unknown defaults to three", policy: tuimessages.VisibleReplies("future"), visible: 3},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			items := withProse(workProjectionMessages(typesList...), answers...)
 			projection := project(items, test.policy)
 			require.Len(t, projection.exchanges, 1)
@@ -69,6 +71,7 @@ func TestProjectWorkVisibleRepliesLimitsProseAnswersPerExchange(t *testing.T) {
 }
 
 func TestProjectWorkVisibleRepliesCountsGroupsNotParts(t *testing.T) {
+	t.Parallel()
 	items := withProse(workProjectionMessages(
 		types.MessageTypeUser,
 		types.MessageTypeAssistant,
@@ -87,6 +90,7 @@ func TestProjectWorkVisibleRepliesCountsGroupsNotParts(t *testing.T) {
 }
 
 func TestProjectWorkVisibleRepliesPinsOpenerOutsideTheLimit(t *testing.T) {
+	t.Parallel()
 	items := withProse(workProjectionMessages(
 		types.MessageTypeAssistant,
 		types.MessageTypeToolCall,
@@ -102,6 +106,7 @@ func TestProjectWorkVisibleRepliesPinsOpenerOutsideTheLimit(t *testing.T) {
 }
 
 func TestProjectWorkVisibleRepliesResetsAtHumanExchanges(t *testing.T) {
+	t.Parallel()
 	items := withProse(workProjectionMessages(
 		types.MessageTypeAssistant,
 		types.MessageTypeAssistant,
@@ -119,6 +124,7 @@ func TestProjectWorkVisibleRepliesResetsAtHumanExchanges(t *testing.T) {
 }
 
 func TestProjectWorkAnswersWithoutProseAlwaysStayVisible(t *testing.T) {
+	t.Parallel()
 	items := workProjectionMessages(
 		types.MessageTypeUser,
 		types.MessageTypeAssistant,
@@ -131,6 +137,7 @@ func TestProjectWorkAnswersWithoutProseAlwaysStayVisible(t *testing.T) {
 }
 
 func TestProjectWorkLeavesInteractionsAndTerminalMessagesOutside(t *testing.T) {
+	t.Parallel()
 	items := withProse(workProjectionMessages(
 		types.MessageTypeUser,
 		types.MessageTypeAssistant,
@@ -155,6 +162,7 @@ func TestProjectWorkLeavesInteractionsAndTerminalMessagesOutside(t *testing.T) {
 }
 
 func TestProjectWorkResultsDoNotSplitAnswerGroups(t *testing.T) {
+	t.Parallel()
 	items := withProse(workProjectionMessages(
 		types.MessageTypeUser,
 		types.MessageTypeAssistant,
@@ -170,6 +178,7 @@ func TestProjectWorkResultsDoNotSplitAnswerGroups(t *testing.T) {
 }
 
 func TestProjectWorkWithoutMessagesHasNoExchanges(t *testing.T) {
+	t.Parallel()
 	got := project(nil, tuimessages.VisibleRepliesThree)
 	require.Empty(t, got.exchanges)
 	require.Empty(t, got.bySource)
@@ -179,6 +188,7 @@ func TestProjectWorkWithoutMessagesHasNoExchanges(t *testing.T) {
 // exist upstream, so the result boundary (ToolResult) stands in for them.
 
 func TestProjectWorkVisibleRepliesWorkArrivalsDoNotEvictLatestAnswer(t *testing.T) {
+	t.Parallel()
 	items := withProse(workProjectionMessages(
 		types.MessageTypeUser,
 		types.MessageTypeAssistant,
@@ -193,6 +203,7 @@ func TestProjectWorkVisibleRepliesWorkArrivalsDoNotEvictLatestAnswer(t *testing.
 }
 
 func TestProjectWorkVisibleRepliesRetainsNewestAnswerUntilAnotherAnswer(t *testing.T) {
+	t.Parallel()
 	items := withProse(workProjectionMessages(
 		types.MessageTypeUser,
 		types.MessageTypeAssistant,
@@ -206,6 +217,7 @@ func TestProjectWorkVisibleRepliesRetainsNewestAnswerUntilAnotherAnswer(t *testi
 }
 
 func TestProjectWorkVisibleRepliesIgnoresEmptyAndMediaOnlyReplyGroups(t *testing.T) {
+	t.Parallel()
 	items := withProse(workProjectionMessages(
 		types.MessageTypeUser,
 		types.MessageTypeAssistant,
@@ -222,6 +234,7 @@ func TestProjectWorkVisibleRepliesIgnoresEmptyAndMediaOnlyReplyGroups(t *testing
 }
 
 func TestProjectWorkVisibleRepliesKeepsEmptyPartWithItsProseGroup(t *testing.T) {
+	t.Parallel()
 	items := withProse(workProjectionMessages(
 		types.MessageTypeUser,
 		types.MessageTypeAssistant,
@@ -232,6 +245,7 @@ func TestProjectWorkVisibleRepliesKeepsEmptyPartWithItsProseGroup(t *testing.T) 
 }
 
 func TestProjectWorkKeepsIdentifiedReplyPartsAcrossWork(t *testing.T) {
+	t.Parallel()
 	items := withProse(workProjectionMessages(types.MessageTypeUser, types.MessageTypeAssistant, types.MessageTypeToolCall, types.MessageTypeAssistant, types.MessageTypeAssistant), 1, 3, 4)
 	items[1].MessageID, items[3].MessageID, items[4].MessageID = "one", "one", "two"
 	got := project(items, tuimessages.VisibleRepliesLatest)

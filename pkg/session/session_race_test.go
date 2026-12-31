@@ -182,6 +182,99 @@ func TestForkSessionConcurrentWithSubSessionMutation(t *testing.T) {
 	wg.Wait()
 }
 
+// TestForkSessionConcurrentWithModelOverrideUpdates pins the data-race fix for
+// copySessionMetadata: forking or branching while another goroutine updates
+// model overrides must snapshot overrides, revisions, and custom models
+// together under parent.mu.RLock().
+func TestForkSessionConcurrentWithModelOverrideUpdates(t *testing.T) {
+	t.Parallel()
+
+	parent := New(WithUserMessage("seed"))
+	parent.SetAgentModelOverride("root", "openai/gpt-4o")
+
+	var wg sync.WaitGroup
+	for i := range 50 {
+		wg.Go(func() {
+			if i%2 == 0 {
+				parent.SetAgentModelOverride("root", "openai/gpt-5")
+			} else {
+				parent.ReplaceModelState(map[string]string{"root": "anthropic/claude"}, []string{"anthropic/claude"})
+			}
+		})
+		wg.Go(func() {
+			forked, err := ForkSession(parent, 1)
+			if err != nil {
+				t.Errorf("ForkSession: %v", err)
+				return
+			}
+			if _, ok := forked.AgentModelOverride("root"); ok && forked.AgentModelOverrideRev("root") == 0 {
+				t.Errorf("ForkSession copied override without revision")
+			}
+		})
+		wg.Go(func() {
+			if _, err := BranchSession(parent, 1); err != nil {
+				t.Errorf("BranchSession: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestSetAgentModelOverrideIfRevAtMost(t *testing.T) {
+	t.Parallel()
+
+	sess := New()
+	sess.SetAgentModelOverride("worker", "second")
+	initialRev := sess.AgentModelOverrideRev("worker")
+
+	rev, applied := sess.SetAgentModelOverrideIfRevAtMost("worker", "chosen", initialRev)
+	if !applied || rev <= initialRev {
+		t.Fatalf("expected apply with rev > %d, got rev=%d applied=%v", initialRev, rev, applied)
+	}
+	if got, _ := sess.AgentModelOverride("worker"); got != "chosen" {
+		t.Fatalf("expected override %q, got %q", "chosen", got)
+	}
+
+	// A newer mutation rejects an older maxRev and returns the newer rev untouched.
+	sess.SetAgentModelOverride("worker", "host")
+	hostRev := sess.AgentModelOverrideRev("worker")
+	gotRev, applied := sess.SetAgentModelOverrideIfRevAtMost("worker", "stale", rev)
+	if applied || gotRev != hostRev {
+		t.Fatalf("expected skip returning hostRev=%d, got rev=%d applied=%v", hostRev, gotRev, applied)
+	}
+	if got, _ := sess.AgentModelOverride("worker"); got != "host" {
+		t.Fatalf("expected override %q to survive, got %q", "host", got)
+	}
+
+	// Concurrent host mutation vs conditional copy: the conditional copy's returned
+	// revision must never equal the final host revision when the host ran last.
+	for range 200 {
+		s := New()
+		s.SetAgentModelOverride("worker", "second")
+		baseRev := s.AgentModelOverrideRev("worker")
+		start := make(chan struct{})
+		var copyRev uint64
+		var copyApplied bool
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			<-start
+			copyRev, copyApplied = s.SetAgentModelOverrideIfRevAtMost("worker", "chosen", baseRev)
+		})
+		wg.Go(func() {
+			<-start
+			s.SetAgentModelOverride("worker", "chosen")
+		})
+		close(start)
+		wg.Wait()
+		finalRev := s.AgentModelOverrideRev("worker")
+		if copyApplied && copyRev == finalRev {
+			// copyApplied with copyRev == finalRev is only possible if the copy ran
+			// AFTER the host, which is forbidden because host bumped rev > baseRev.
+			t.Fatalf("conditional copy overwrote or aliased concurrent host mutation (base=%d copy=%d final=%d)", baseRev, copyRev, finalRev)
+		}
+	}
+}
+
 // TestSetTitleAndSetTokensAndCost pins the setter value contracts: SetTitle
 // stores the given title (including via the WithTitle constructor option)
 // and SetTokensAndCost stores both token counts and the session cost

@@ -10,6 +10,7 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -20,7 +21,7 @@ func WithMCPApps(enabled bool) SessionManagerOpt {
 
 func (sm *SessionManager) appRuntime(id string) (*activeRuntimes, runtime.MCPApps, error) {
 	rs, ok := sm.runtimeSessions.Load(id)
-	if !ok || !rs.mcpApps || !sm.runtimeActive(id, rs) {
+	if !ok || !rs.mcpApps || !sm.attachmentCoord().isActive(id, rs) {
 		return nil, nil, tools.ErrMCPAppUnavailable
 	}
 	apps, ok := rs.runtime.(runtime.MCPApps)
@@ -48,11 +49,12 @@ func (s *Server) readMCPApp(c echo.Context) error {
 	if err != nil {
 		return appError(err)
 	}
-	rs.modelSwitch.Lock()
-	sess := rs.session
-	rs.modelSwitch.Unlock()
+	var sess *session.Session
+	rs.state.withMetadataRead(func() {
+		sess = rs.session
+	})
 	result, err := apps.ReadMCPApp(c.Request().Context(), sess, c.Param("app_id"))
-	if !s.sm.runtimeActive(c.Param("id"), rs) {
+	if !s.sm.attachmentCoord().isActive(c.Param("id"), rs) {
 		return appError(tools.ErrMCPAppUnavailable)
 	}
 	if err != nil {
@@ -68,7 +70,9 @@ func (s *Server) callMCPAppTool(c echo.Context) error {
 		Name      string         `json:"name"`
 		Arguments map[string]any `json:"arguments"`
 	}
-	if err := json.NewDecoder(c.Request().Body).Decode(&req); err != nil || strings.TrimSpace(req.Name) == "" {
+	dec := json.NewDecoder(c.Request().Body)
+	dec.UseNumber()
+	if err := dec.Decode(&req); err != nil || strings.TrimSpace(req.Name) == "" {
 		return echo.NewHTTPError(http.StatusBadRequest, "expected a tool name and optional arguments object")
 	}
 	id := c.Param("id")
@@ -76,20 +80,28 @@ func (s *Server) callMCPAppTool(c echo.Context) error {
 	if err != nil {
 		return appError(err)
 	}
-	if !rs.streaming.TryLock() {
+	if !rs.state.tryAcquireStream() {
 		return appError(ErrSessionBusy)
 	}
-	defer rs.unlockStream(s.sm, id)
+	defer s.sm.attachmentCoord().releaseStream(id, rs)
 	ctx, cancel := context.WithCancel(c.Request().Context())
 	defer cancel()
-	rs.modelSwitch.Lock()
-	if !s.sm.runtimeActive(id, rs) {
-		rs.modelSwitch.Unlock()
+	var (
+		sess   *session.Session
+		active bool
+	)
+	rs.state.withMetadataLock(func() func(*session.Session) {
+		if !s.sm.attachmentCoord().isActive(id, rs) {
+			return nil
+		}
+		active = true
+		rs.cancel = cancel
+		sess = rs.session
+		return nil
+	})
+	if !active {
 		return appError(tools.ErrMCPAppUnavailable)
 	}
-	rs.cancel = cancel
-	sess := rs.session
-	rs.modelSwitch.Unlock()
 	stream, err := apps.CallMCPAppTool(ctx, sess, c.Param("app_id"), req.Name, req.Arguments)
 	if err != nil {
 		return appError(err)

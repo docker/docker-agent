@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+	"uuid"
 
 	"go.opentelemetry.io/otel/trace"
 
@@ -53,7 +54,8 @@ type compactionDeps struct {
 	persistCompaction      func(ctx context.Context, sess *session.Session, input, output int64, item session.Item) error
 	now                    func() time.Time
 	resolveSessionAgent    func(sess *session.Session) *agent.Agent
-	getEffectiveModelID    func(ctx context.Context, a *agent.Agent) modelsdev.ID
+	sessionModel           func(ctx context.Context, sess *session.Session, a *agent.Agent) provider.Provider
+	effectiveModelIDFor    func(ctx context.Context, a *agent.Agent, convModel provider.Provider) modelsdev.ID
 	discoveredContextLimit func(ctx context.Context, p provider.Provider) int64
 	storeUsage             func(ctx context.Context, sess *session.Session)
 	emitError              func(ctx context.Context, sess *session.Session, code, msg string, events EventSink)
@@ -109,6 +111,23 @@ func (c *compactionCoordinator) sessionAgentName(sess *session.Session) string {
 	return ""
 }
 
+func (c *compactionCoordinator) sessionModel(ctx context.Context, sess *session.Session, a *agent.Agent) provider.Provider {
+	if c.deps.sessionModel != nil {
+		return c.deps.sessionModel(ctx, sess, a)
+	}
+	return a.Model(ctx)
+}
+
+func (c *compactionCoordinator) effectiveModelID(ctx context.Context, a *agent.Agent, convModel provider.Provider) modelsdev.ID {
+	if c.deps.effectiveModelIDFor != nil {
+		return c.deps.effectiveModelIDFor(ctx, a, convModel)
+	}
+	if convModel != nil {
+		return convModel.ID()
+	}
+	return getAgentModelID(ctx, a)
+}
+
 // compactWithReason runs a session compaction with the supplied reason and
 // emits a TokenUsageEvent so the UI immediately reflects the new context
 // pressure.
@@ -155,8 +174,9 @@ func (c *compactionCoordinator) compactWithReason(ctx context.Context, sess *ses
 	// Emit a TokenUsageEvent so the sidebar immediately reflects the
 	// compaction: tokens drop to the summary size, context % drops, and
 	// cost increases by the summary generation cost.
-	modelID := c.deps.getEffectiveModelID(ctx, a)
-	contextLimit := c.effectiveContextLimit(ctx, a, c.resolveContextLimit(ctx, a.Model(ctx), modelID))
+	convModel := c.sessionModel(ctx, sess, a)
+	modelID := c.effectiveModelID(ctx, a, convModel)
+	contextLimit := c.effectiveContextLimit(ctx, a, c.resolveContextLimit(ctx, convModel, modelID))
 	c.deps.storeUsage(ctx, sess)
 	events.Emit(NewTokenUsageEvent(sess.ID, a.Name(), SessionUsage(sess, contextLimit, a.CompactionTrigger().EffectiveFraction(contextLimit))))
 	return nil
@@ -240,7 +260,8 @@ func (c *compactionCoordinator) doCompact(ctx context.Context, sess *session.Ses
 }
 
 func (c *compactionCoordinator) generate(ctx context.Context, sess *session.Session, a *agent.Agent, additionalPrompt, reason string, events EventSink) (result *compactor.Result) {
-	contextLimit, limitErr := c.contextLimitChecked(ctx, a)
+	convModel := c.sessionModel(ctx, sess, a)
+	contextLimit, limitErr := c.contextLimitCheckedFor(ctx, a, convModel)
 
 	// before_compaction: hooks can veto or supply a custom summary.
 	pre := c.deps.hooks.beforeCompaction(ctx, sess, a, reason, contextLimit, events)
@@ -271,7 +292,7 @@ func (c *compactionCoordinator) generate(ctx context.Context, sess *session.Sess
 	// otherwise the default LLM strategy.
 	result = summaryFromHook(sess, a, pre, contextLimit)
 	if result == nil {
-		native, err := nativeCompactor(ctx, a)
+		native, err := nativeCompactor(ctx, a, convModel)
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to generate session summary", "error", err)
 			c.deps.emitError(ctx, sess, "", err.Error(), events)
@@ -289,13 +310,14 @@ func (c *compactionCoordinator) generate(ctx context.Context, sess *session.Sess
 			if contextLimit <= 0 {
 				slog.WarnContext(ctx, "Session compaction cannot run: summary model context window unknown",
 					"session_id", sess.ID, "agent", a.Name())
-				events.Emit(WarningForSession(sess.ID, unknownContextWindowMessage(ctx, a), a.Name()))
+				events.Emit(WarningForSession(sess.ID, unknownContextWindowMessage(ctx, a, convModel), a.Name()))
 				outcome = CompactionOutcomeFailed
 				return nil
 			}
 			result, err = compactor.RunLLM(ctx, compactor.LLMArgs{
 				Session:          sess,
 				Agent:            a,
+				Model:            convModel,
 				AdditionalPrompt: additionalPrompt,
 				ContextLimit:     contextLimit,
 				RunAgent: func(ctx context.Context, summaryAgent *agent.Agent, summarySession *session.Session) error {
@@ -324,7 +346,7 @@ func (c *compactionCoordinator) generate(ctx context.Context, sess *session.Sess
 }
 
 func (c *compactionCoordinator) applyResult(ctx context.Context, sess *session.Session, a *agent.Agent, result *compactor.Result, reason string, events EventSink) string {
-	contextLimit := c.contextLimit(ctx, a)
+	contextLimit := c.contextLimitFor(ctx, a, c.sessionModel(ctx, sess, a))
 	// Capture the pre-compaction token counts so the after_compaction
 	// hook can observe what was summarized ("compacted from X to Y").
 	// We snapshot before applying the result because the apply step
@@ -333,7 +355,9 @@ func (c *compactionCoordinator) applyResult(ctx context.Context, sess *session.S
 	preInputTokens, preOutputTokens := sess.Usage()
 
 	// Apply and persist the summary as one intrinsic successful-compaction step.
+	compactionID := uuid.NewV4().String()
 	item := session.Item{
+		CompactionID:   compactionID,
 		Summary:        result.Summary,
 		FirstKeptEntry: result.FirstKeptEntry,
 		Cost:           result.Cost,
@@ -355,7 +379,7 @@ func (c *compactionCoordinator) applyResult(ctx context.Context, sess *session.S
 		c.deps.toolDeferrals.Reset(sess.ID)
 	}
 	slog.DebugContext(ctx, "Generated session summary", "session_id", sess.ID, "summary_length", len(result.Summary))
-	events.Emit(SessionSummary(sess.ID, result.Summary, a.Name(), result.FirstKeptEntry, result.Cost, result.Model, summaryUsage(result)))
+	events.Emit(SessionSummaryWithID(sess.ID, compactionID, result.Summary, a.Name(), result.FirstKeptEntry, result.Cost, result.Model, summaryUsage(result)))
 
 	// after_compaction: observational. Fired only when a summary was
 	// actually applied to the session. The hook receives the
@@ -416,7 +440,11 @@ func summaryFromHook(sess *session.Session, a *agent.Agent, pre *hooks.Result, c
 // we pass the cloned summary-call provider so its provider_opts (which match
 // the underlying model) are considered.
 func (c *compactionCoordinator) contextLimit(ctx context.Context, a *agent.Agent) int64 {
-	limit, err := c.contextLimitChecked(ctx, a)
+	return c.contextLimitFor(ctx, a, nil)
+}
+
+func (c *compactionCoordinator) contextLimitFor(ctx context.Context, a *agent.Agent, convModel provider.Provider) int64 {
+	limit, err := c.contextLimitCheckedFor(ctx, a, convModel)
 	if err != nil {
 		slog.DebugContext(ctx, "Compaction context window unresolvable", "error", err)
 	}
@@ -424,10 +452,14 @@ func (c *compactionCoordinator) contextLimit(ctx context.Context, a *agent.Agent
 }
 
 func (c *compactionCoordinator) contextLimitChecked(ctx context.Context, a *agent.Agent) (int64, error) {
+	return c.contextLimitCheckedFor(ctx, a, nil)
+}
+
+func (c *compactionCoordinator) contextLimitCheckedFor(ctx context.Context, a *agent.Agent, convModel provider.Provider) (int64, error) {
 	if a == nil {
 		return 0, nil
 	}
-	model := compactionSummaryModel(ctx, a)
+	model := compactionSummaryModel(ctx, a, convModel)
 	if model == nil {
 		return 0, nil
 	}
@@ -442,19 +474,23 @@ func (c *compactionCoordinator) contextLimitChecked(ctx context.Context, a *agen
 }
 
 // compactionSummaryModel returns the model that makes the summary call: the
-// dedicated compaction model when one is configured, otherwise the agent's own.
-func compactionSummaryModel(ctx context.Context, a *agent.Agent) provider.Provider {
+// dedicated compaction model when one is configured, otherwise convModel (or
+// the agent's own model when convModel is nil).
+func compactionSummaryModel(ctx context.Context, a *agent.Agent, convModel provider.Provider) provider.Provider {
 	if m := a.CompactionModel(); m != nil {
 		return m
+	}
+	if convModel != nil {
+		return convModel
 	}
 	return a.Model(ctx)
 }
 
 // unknownContextWindowMessage tells the user which model's context window is
 // missing and how to declare it, without guessing a limit.
-func unknownContextWindowMessage(ctx context.Context, a *agent.Agent) string {
+func unknownContextWindowMessage(ctx context.Context, a *agent.Agent, convModel provider.Provider) string {
 	const fix = "Define that model in the models section with context_window set to its context window (inline provider/model references cannot set context_window), or point compaction_model at a model with a known context window."
-	model := compactionSummaryModel(ctx, a)
+	model := compactionSummaryModel(ctx, a, convModel)
 	if model == nil {
 		return "Session compaction failed: the summary model's context window is unknown. " + fix
 	}
@@ -672,11 +708,12 @@ func (r *LocalRuntime) compactionDeps() compactionDeps {
 		},
 		now:                    func() time.Time { return r.now() },
 		resolveSessionAgent:    r.resolveSessionAgent,
-		getEffectiveModelID:    r.getEffectiveModelID,
+		sessionModel:           r.sessionModel,
+		effectiveModelIDFor:    r.effectiveModelIDFor,
 		discoveredContextLimit: r.discoveredContextLimit,
 		storeUsage:             r.storeUsage,
 		emitError:              r.emitError,
-		getTools:               r.getTools,
+		getTools:               r.toolsets.getTools,
 		prepareMessages:        r.prepareMessagesForCompaction,
 		budget: compactionBudget{
 			prepareChild: func() (Opt, func(parent *session.Session, a *agent.Agent, events EventSink)) {
@@ -724,7 +761,7 @@ func (r *LocalRuntime) Summarize(ctx context.Context, sess *session.Session, add
 			events.Emit(Authorization(tools.ElicitationActionAccept, r.resolveSessionAgent(sess).Name()))
 		},
 	})
-	r.configureToolsetHandlers(r.resolveSessionAgent(sess))
+	r.toolsets.configureHandlers(r.resolveSessionAgent(sess))
 	if err := r.compaction.compactWithReason(ctx, sess, additionalPrompt, compactionReasonManual, events); err != nil {
 		r.emitError(ctx, sess, "", err.Error(), events)
 	}

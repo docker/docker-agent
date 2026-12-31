@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 
 	sdk "github.com/anthropics/anthropic-sdk-go"
@@ -90,7 +89,7 @@ func TestFallbackBillingRuntimeEvidence(t *testing.T) {
 			require.NoError(t, err)
 			root := agent.New("root", "test", agent.WithModel(model),
 				agent.WithHooks(&latest.HooksConfig{AfterLLMCall: []latest.HookDefinition{{Type: "builtin", Command: "capture-hop-cost"}}}))
-			store := openSessionStore(t, filepath.Join(t.TempDir(), "sessions.db"))
+			store := openMemorySQLiteStore(t)
 			models := catalogStore{costs: map[string]modelsdev.Cost{
 				"anthropic/opus-alias":  {Input: 1000, Output: 2000, CacheRead: 3000, CacheWrite: 4000},
 				"anthropic/" + resolved: {Input: 1000, Output: 2000, CacheRead: 3000, CacheWrite: 4000},

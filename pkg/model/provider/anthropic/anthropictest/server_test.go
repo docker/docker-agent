@@ -35,6 +35,54 @@ func TestServerRepliesAndRecords(t *testing.T) {
 	assert.Equal(t, "m", got[0].Body["model"])
 }
 
+type trackingBody struct {
+	io.Reader
+
+	closed bool
+}
+
+func (b *trackingBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+func TestHandlerRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	handler := anthropictest.NewHandler(anthropictest.TextReply("msg_1", "hi", 42))
+	assert.Empty(t, handler.URL())
+
+	reqBody := &trackingBody{Reader: strings.NewReader(`{"model":"m"}`)}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.anthropic.com/v1/messages", reqBody)
+	require.NoError(t, err)
+	req.Header.Set("anthropic-beta", "a, b")
+	resp, err := handler.RoundTrip(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.True(t, reqBody.closed, "RoundTrip must close a non-nil request body")
+	assert.Equal(t, req, resp.Request)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+
+	assert.Contains(t, string(body), `"input_tokens":42`)
+	assert.Contains(t, string(body), "event: message_stop")
+
+	nilReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://api.anthropic.com/v1/messages", http.NoBody)
+	require.NoError(t, err)
+	nilReq.Body = nil
+	nilResp, err := handler.RoundTrip(nilReq)
+	require.NoError(t, err)
+	defer nilResp.Body.Close()
+	assert.Nil(t, nilReq.Body, "RoundTrip must not mutate a nil request body")
+	assert.Equal(t, nilReq, nilResp.Request)
+
+	got := handler.Requests()
+	require.Len(t, got, 2)
+	assert.Equal(t, []string{"a", "b"}, got[0].Betas)
+	assert.Equal(t, "m", got[0].Body["model"])
+	assert.Empty(t, got[1].Raw)
+}
+
 // The fallback replies must parse with the SDK, which relabels the message
 // with the model that served it.
 func TestFallbackRepliesAccumulate(t *testing.T) {

@@ -5,11 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"path/filepath"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -25,7 +24,6 @@ import (
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/telemetry/genai"
 	"github.com/docker/docker-agent/pkg/tools"
-	"github.com/docker/docker-agent/pkg/tools/builtin/plan"
 	"github.com/docker/docker-agent/pkg/tools/builtin/sessioncontext"
 	"github.com/docker/docker-agent/pkg/userconfig"
 )
@@ -92,7 +90,7 @@ func (r *LocalRuntime) emitHookDrivenShutdown(
 // is bounded rather than unbounded). Consumers must still rely on the channel
 // close, not on receiving StreamStopped, as the one guaranteed terminal
 // signal.
-func (r *LocalRuntime) finalizeEventChannel(ctx context.Context, sess *session.Session, streamID, reason string, finishReason chat.FinishReason, prevElicitationCh chan Event, events chan<- Event) {
+func (r *LocalRuntime) finalizeEventChannel(ctx context.Context, sess *session.Session, streamID, reason string, finishReason chat.FinishReason, prevElicitationCh chan Event, events chan<- Event, releaseRootStream func()) {
 	a := r.resolveSessionAgent(sess)
 
 	if ctx.Err() != nil && reason == "" {
@@ -128,6 +126,11 @@ func (r *LocalRuntime) finalizeEventChannel(ctx context.Context, sess *session.S
 
 	if !sess.IsSubSession() && r.apps != nil {
 		r.apps.end()
+	}
+	// Decrement activeRootStreams before closing events so closing the channel
+	// happens-before consumers observe stream completion.
+	if releaseRootStream != nil {
+		releaseRootStream()
 	}
 	r.elicitation.restoreAndClose(events, prevElicitationCh)
 }
@@ -167,6 +170,8 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 	slog.DebugContext(ctx, "Starting runtime stream", "agent", r.streamStartAgentName(sess), "session_id", sess.ID)
 	events := make(chan Event, defaultEventChannelCapacity)
 	rootStream := !sess.IsSubSession()
+	var releaseRootStream func()
+	goroutineStarted := false
 	if rootStream {
 		if r.apps != nil {
 			if err := r.apps.begin(nil); err != nil {
@@ -176,6 +181,16 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 			}
 		}
 		r.activeRootStreams.Add(1)
+		releaseRootStream = sync.OnceFunc(func() {
+			r.activeRootStreams.Add(-1)
+		})
+		// Release the count if synchronous startup panics before the goroutine
+		// takes ownership; OnceFunc prevents double-decrement.
+		defer func() {
+			if !goroutineStarted {
+				releaseRootStream()
+			}
+		}()
 		// Install a fresh budget for this run. Sub-sessions deliberately
 		// skip this: they share the root's tracker so a fan-out spends
 		// against one wallet rather than one allowance per child.
@@ -188,14 +203,16 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 	entry := r.registerLiveSessionWithIdleRetry(sess, idleRetryPolicy)
 
 	// Persist the root before tools can append root-owned state.
-	r.persistMetadata(ctx, sess, "session", func(ctx context.Context, store session.Store) error {
-		return store.UpdateSession(ctx, sess)
-	})
+	r.persistSessionStart(ctx, sess, rootStream, resume)
+
+	goroutineStarted = true
 	go func() {
-		if rootStream {
-			defer r.activeRootStreams.Add(-1)
+		// Fallback release if a panic unwinds before finalizeEventChannel
+		// reaches releaseRootStream; OnceFunc prevents double-decrement.
+		if releaseRootStream != nil {
+			defer releaseRootStream()
 		}
-		r.runStreamLoop(ctx, sess, entry, resume, events)
+		r.runStreamLoop(ctx, sess, entry, resume, events, releaseRootStream)
 	}()
 	return events
 }
@@ -203,8 +220,8 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 // runStreamLoop is the body of RunStream. Pulled out of the anonymous
 // goroutine so it has a real name in stack traces and is easier to navigate
 // in editors.
-func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session, liveEntry *liveSessionEntry, resume *checkpoint, events chan Event) {
-	ctx, sr := r.newStreamRun(ctx, sess, liveEntry, resume, events)
+func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session, liveEntry *liveSessionEntry, resume *checkpoint, events chan Event, releaseRootStream func()) {
+	ctx, sr := r.newStreamRun(ctx, sess, liveEntry, resume, events, releaseRootStream)
 	// Keep recover() in this deferred closure and register cleanup first so
 	// every exit path (including early returns and panics) settles and closes
 	// the stream after the LIFO defers below finish.
@@ -212,8 +229,14 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		sr.teardown(ctx, recover())
 	}()
 	defer r.finishLiveSession(ctx, liveEntry)
-	defer r.subscribePlanChanges(sess, sr.sink)()
-	defer r.subscribeToolsetEvents(sess, sr.sink)()
+	defer r.toolsets.subscribePlanChanges(sess, sr.sink)()
+	defer r.toolsets.subscribeToolsetEvents(sess, sr.sink)()
+
+	if resume != nil {
+		for _, warning := range resume.warnings {
+			sr.sink.Emit(warning)
+		}
+	}
 
 	ctx, prompt, ok := sr.beginRun(ctx)
 	if !ok {
@@ -947,7 +970,7 @@ func (r *LocalRuntime) afterAnswer(ctx context.Context, t *turn, answer *modelAn
 	// a new turn — the model sees them as fresh input, not a
 	// mid-stream interruption. Each follow-up gets a full
 	// undivided agent turn.
-	if followUp, ok := r.followUpQueue.Dequeue(ctx); ok {
+	if followUp, ok := r.control.dequeueFollowUp(ctx); ok {
 		r.addUserMessage(ctx, sess, followUp, events)
 		text, attached := promptText(followUp.Content, followUp.MultiContent)
 		stop, msg, ctxMsgs := r.hooks.userFollowupSubmit(promptHookContext(ctx, attached), sess, a, text, events)
@@ -1202,171 +1225,6 @@ func usageHasTokens(usage *chat.Usage) bool {
 		usage.CacheWriteTokens > 0
 }
 
-// getTools executes tool retrieval with automatic OAuth handling and applies
-// the session's tool-visibility rules: exclusion filters, the skill
-// sub-session allow-list and extra toolsets, then the internal tool-mode
-// structured-output tool. The internal tool is appended after every session
-// filter so a skill allow-list can never strip active enforcement, and it is
-// omitted entirely for sessions that disable structured output (fork-mode
-// skill children).
-// emitLifecycleEvents controls whether MCPInitStarted/Finished are emitted;
-// pass false when calling from reprobe to avoid spurious TUI spinner flicker.
-func (r *LocalRuntime) getTools(ctx context.Context, sess *session.Session, a *agent.Agent, sessionSpan trace.Span, events EventSink, emitLifecycleEvents bool) ([]tools.Tool, error) {
-	if emitLifecycleEvents && len(a.ToolSets()) > 0 {
-		events.Emit(MCPInitStarted(a.Name()))
-		defer func() { events.Emit(MCPInitFinished(a.Name())) }()
-	}
-
-	// Catalog tools ride through the same session filters below.
-	agentTools, err := listAgentTools(ctx, a)
-	if err == nil {
-		agentTools = filterExcludedTools(agentTools, sess.ExcludedTools)
-		agentTools = r.skillSubSessionTools(ctx, sess, a, agentTools)
-		// Tool-mode structured output rides on the same error path: a name
-		// collision with the reserved internal tool or an uncompilable schema
-		// must fail the turn loudly, not mask one of the two tools.
-		agentTools, err = appendStructuredOutputTool(agentTools, sess, a)
-		agentTools = appendClientTools(agentTools, sess.ClientTools)
-	}
-	if err != nil {
-		slog.ErrorContext(ctx, "Failed to get agent tools", "agent", a.Name(), "error", err)
-		sessionSpan.RecordError(err)
-		sessionSpan.SetStatus(codes.Error, "failed to get tools")
-		r.telemetry.RecordError(ctx, err.Error())
-		return nil, err
-	}
-
-	slog.DebugContext(ctx, "Retrieved agent tools", "agent", a.Name(), "tool_count", len(agentTools))
-	return agentTools, nil
-}
-
-// appendClientTools offers the session's client-executed tools. A tool of
-// the agent keeps its name: a client tool never shadows it.
-func appendClientTools(agentTools, client []tools.Tool) []tools.Tool {
-	if len(client) == 0 {
-		return agentTools
-	}
-	taken := make(map[string]bool, len(agentTools))
-	for _, t := range agentTools {
-		taken[t.Name] = true
-	}
-	for _, t := range client {
-		if taken[t.Name] {
-			continue
-		}
-		t.ClientExecuted = true
-		if t.Parameters == nil {
-			t.Parameters = map[string]any{"type": "object", "properties": map[string]any{}}
-		}
-		agentTools = append(agentTools, t)
-	}
-	return agentTools
-}
-
-// configureToolsetHandlers installs stable request-scoped dispatchers.
-func (r *LocalRuntime) configureToolsetHandlers(a *agent.Agent) {
-	for _, toolset := range a.ToolSets() {
-		tools.ConfigureHandlers(toolset,
-			tools.ScopedElicitationHandler,
-			nil,
-			r.managedOAuth,
-			r.unmanagedOAuthRedirectURI,
-		)
-	}
-}
-
-// subscribePlanChanges subscribes this stream's event sink to every plan
-// ChangeNotifier reachable from the team's toolsets (plus the session's
-// skill-provided extra toolsets) so an open /plans browser refreshes live,
-// and returns a release function that unsubscribes them all. Called once per
-// stream from runStreamLoop — not per iteration — and released before the
-// events channel closes, so subscriptions never leak past the stream.
-// Notifier instances are deduplicated: the registry-created plan toolset is
-// a process-wide singleton shared by all agents, and one mutation must emit
-// one event per stream, not one per agent.
-//
-// The emitted event carries no agent attribution: the shared toolset
-// executes mutations for whichever session's agent is calling, so this
-// subscriber cannot know the mutator (see plan.Change). An empty agent name
-// follows the AgentContext convention for events without a meaningful agent;
-// consumers read the plan's Author field for collaborative attribution.
-//
-// The fan-out is deliberately process-global: the registry plan toolset is
-// one process-wide notifier, so every active local runtime stream subscribed
-// to it — API/SSE streams of other sessions included — receives a
-// PlanChangedEvent for any session's mutation. The payload identifies the
-// plan by name (plus scope, action, and version), never the mutating
-// session; inventing a session attribution here would be false, and the
-// global reach is what keeps every open /plans view live.
-//
-// Non-blocking sink like the RAG forwarder: the callback fires from
-// another session's tool call, and a blocking send into this stream's
-// events channel could hang that session's tool call.
-func (r *LocalRuntime) subscribePlanChanges(sess *session.Session, events EventSink) (release func()) {
-	sink := nonBlocking(events)
-	forward := func(c plan.Change) {
-		sink.Emit(PlanChanged("shared", c.Name, c.Action, c.Revision, ""))
-	}
-
-	toolsets := slices.Clone(sess.ExtraToolSets)
-	for _, name := range r.team.AgentNames() {
-		if a, err := r.team.Agent(name); err == nil {
-			toolsets = append(toolsets, a.ToolSets()...)
-		}
-	}
-
-	seen := make(map[notifierIdentity]struct{})
-	var unsubs []func()
-	for _, ts := range toolsets {
-		for _, notifier := range tools.FindAll[plan.ChangeNotifier](ts) {
-			if key, identifiable := pointerIdentity(notifier); identifiable {
-				if _, dup := seen[key]; dup {
-					continue
-				}
-				seen[key] = struct{}{}
-			}
-			unsubs = append(unsubs, notifier.SubscribeChanges(forward))
-		}
-	}
-	return func() {
-		for _, unsub := range unsubs {
-			unsub()
-		}
-	}
-}
-
-// notifierIdentity keys subscribePlanChanges' dedup map: dynamic type plus
-// pointer, so two pointers of different types sharing an address (an outer
-// struct and its first field) stay distinct.
-type notifierIdentity struct {
-	typ reflect.Type
-	ptr uintptr
-}
-
-// emitAgentWarnings drains and emits any pending toolset warnings as
-// persistent TUI notifications. Failures ("start failed", "list failed")
-// are surfaced so the user can act on them; recoveries are intentionally
-// not emitted — "X is now available" reads as a spurious warning right
-// after the user completes an OAuth dance, and adds no signal for other
-// recoveries either.
-func (r *LocalRuntime) emitAgentWarnings(a *agent.Agent, events EventSink) {
-	warnings := a.DrainWarnings()
-	if len(warnings) == 0 {
-		return
-	}
-	slog.Warn("Tool setup partially failed; continuing", "agent", a.Name(), "warnings", warnings)
-	events.Emit(Warning(formatToolWarning(a, warnings), a.Name()))
-}
-
-func formatToolWarning(a *agent.Agent, warnings []string) string {
-	var builder strings.Builder
-	fmt.Fprintf(&builder, "Some toolsets failed to initialize for agent '%s'.\n\nDetails:\n\n", a.Name())
-	for _, warning := range warnings {
-		fmt.Fprintf(&builder, "- %s\n", warning)
-	}
-	return strings.TrimSuffix(builder.String(), "\n")
-}
-
 // lastSuccessfulToolCallID picks the load point for newly deferred tools.
 // Error results are skipped: Anthropic rejects tool_reference content in an
 // is_error tool_result, and load points never move once set.
@@ -1377,92 +1235,6 @@ func lastSuccessfulToolCallID(messages []chat.Message) string {
 		}
 	}
 	return ""
-}
-
-// filterExcludedTools removes tools whose names appear in the excluded list.
-// This is used by skill sub-sessions to prevent recursive run_skill calls.
-func filterExcludedTools(agentTools []tools.Tool, excluded []string) []tools.Tool {
-	if len(excluded) == 0 {
-		return agentTools
-	}
-	excludeSet := make(map[string]bool, len(excluded))
-	for _, name := range excluded {
-		excludeSet[name] = true
-	}
-	filtered := make([]tools.Tool, 0, len(agentTools))
-	for _, t := range agentTools {
-		if !excludeSet[t.Name] {
-			filtered = append(filtered, t)
-		}
-	}
-	return filtered
-}
-
-// filterAllowedTools keeps only tools whose names match an entry in allowed
-// (filepath.Match-style glob, falling back to an exact match). An empty
-// allow-list imposes no restriction. Used by fork-mode skill sub-sessions
-// that declare an allowed-tools list.
-func filterAllowedTools(agentTools []tools.Tool, allowed []string) []tools.Tool {
-	if len(allowed) == 0 {
-		return agentTools
-	}
-	filtered := make([]tools.Tool, 0, len(agentTools))
-	for _, t := range agentTools {
-		if toolNameMatchesAny(t.Name, allowed) {
-			filtered = append(filtered, t)
-		}
-	}
-	return filtered
-}
-
-// toolNameMatchesAny reports whether name matches any of the patterns. Each
-// pattern is tried as a filepath.Match glob; a malformed pattern falls back
-// to an exact string comparison.
-func toolNameMatchesAny(name string, patterns []string) bool {
-	for _, p := range patterns {
-		if p == name {
-			return true
-		}
-		if ok, err := filepath.Match(p, name); err == nil && ok {
-			return true
-		}
-	}
-	return false
-}
-
-// skillSubSessionTools augments the agent's tools for a fork-mode skill
-// sub-session: it applies the skill's allowed-tools allow-list to the
-// inherited agent tools, then appends the tools from the skill's assistive
-// toolsets (which bypass the allow-list — the skill explicitly asked for
-// them). It is a no-op for ordinary sessions that set neither field.
-func (r *LocalRuntime) skillSubSessionTools(ctx context.Context, sess *session.Session, a *agent.Agent, agentTools []tools.Tool) []tools.Tool {
-	if len(sess.AllowedTools) == 0 && len(sess.ExtraToolSets) == 0 {
-		return agentTools
-	}
-
-	agentTools = filterAllowedTools(agentTools, sess.AllowedTools)
-
-	for i, ts := range sess.ExtraToolSets {
-		tools.ConfigureHandlers(ts,
-			tools.ScopedElicitationHandler,
-			nil,
-			r.managedOAuth,
-			r.unmanagedOAuthRedirectURI,
-		)
-		if err := r.extraToolsetRuns.start(ctx, sess, i, ts); err != nil {
-			slog.WarnContext(ctx, "Skill toolset failed to start; skipping",
-				"agent", a.Name(), "toolset", tools.DescribeToolSet(ts), "error", err)
-			continue
-		}
-		extra, err := ts.Tools(ctx)
-		if err != nil {
-			slog.WarnContext(ctx, "Skill toolset listing failed; skipping",
-				"agent", a.Name(), "toolset", tools.DescribeToolSet(ts), "error", err)
-			continue
-		}
-		agentTools = append(agentTools, extra...)
-	}
-	return agentTools
 }
 
 // reprobe re-runs ensureToolSetsAreStarted after a batch of tool calls.
@@ -1480,14 +1252,14 @@ func (r *LocalRuntime) reprobe(
 	sessionSpan trace.Span,
 	events EventSink,
 ) {
-	updated, err := r.getTools(ctx, sess, a, sessionSpan, events, false)
+	updated, err := r.toolsets.getTools(ctx, sess, a, sessionSpan, events, false)
 	if err != nil {
 		slog.WarnContext(ctx, "reprobe: getTools failed", "agent", a.Name(), "error", err)
 		return
 	}
 
 	// Emit any pending warnings that getTools just generated.
-	r.emitAgentWarnings(a, events)
+	r.toolsets.emitAgentWarnings(a, events)
 
 	// Compute added tools by comparing name-sets (not just counts), so we
 	// correctly handle a toolset that replaced one tool with another.

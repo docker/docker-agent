@@ -45,6 +45,7 @@ func ragWrappedStatusErr(code int) error {
 // backoff-then-recovery cycle for an error shaped like a real RAG toolset
 // hitting a rate-limit (429) during indexing.
 func TestBackoffRegression_RAGShapedFailureAndRecovery(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		inner := &startErrToolSet{}
 		inner.setErr(ragWrappedStatusErr(429))
@@ -196,6 +197,7 @@ func TestBackoffRegression_ConcurrentStartsNoMultiplication(t *testing.T) {
 // TestBackoffRegression_GateSpawnsNoTimersOrGoroutines verifies that the
 // backoff gate is purely a wall-clock check with no background resources.
 func TestBackoffRegression_GateSpawnsNoTimersOrGoroutines(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		inner := &startErrToolSet{}
 		inner.setErr(retryableErr())
@@ -215,6 +217,7 @@ func TestBackoffRegression_GateSpawnsNoTimersOrGoroutines(t *testing.T) {
 // TestBackoffRegression_CancellationNoWindowSet verifies that context
 // cancellation does not arm the backoff gate.
 func TestBackoffRegression_CancellationNoWindowSet(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		inner := &startErrToolSet{}
 		inner.setErr(context.Canceled)
@@ -281,6 +284,7 @@ func http408Err() error {
 // TestBackoffRegression_HTTP408EngagesGate verifies that HTTP 408 (Request
 // Timeout) arms the backoff gate via TryStart.
 func TestBackoffRegression_HTTP408EngagesGate(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		inner := &startErrToolSet{}
 		inner.setErr(http408Err())

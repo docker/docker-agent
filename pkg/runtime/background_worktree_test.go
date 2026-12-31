@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"testing/fstest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -43,16 +46,95 @@ func worktreeGit(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+var worktreeTemplateCache struct {
+	once sync.Once
+	fs   fstest.MapFS
+	err  error
+}
+
+func worktreeTemplate(t *testing.T) fstest.MapFS {
+	t.Helper()
+	worktreeTemplateCache.once.Do(func() {
+		dir := t.TempDir()
+		runGit := func(args ...string) error {
+			cmd := exec.CommandContext(context.WithoutCancel(t.Context()), "git", append([]string{"-C", dir}, args...)...)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				return fmt.Errorf("git %v: %w: %s", args, err, string(out))
+			}
+			return nil
+		}
+		for _, args := range [][]string{
+			{"init", "--template="},
+			{"config", "user.name", "Test"},
+			{"config", "user.email", "test@example.com"},
+			{"config", "commit.gpgsign", "false"},
+		} {
+			if err := runGit(args...); err != nil {
+				worktreeTemplateCache.err = err
+				return
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, "shared.txt"), []byte("base\n"), 0o600); err != nil {
+			worktreeTemplateCache.err = err
+			return
+		}
+		for _, args := range [][]string{
+			{"add", "."},
+			{"commit", "-m", "base"},
+		} {
+			if err := runGit(args...); err != nil {
+				worktreeTemplateCache.err = err
+				return
+			}
+		}
+		snapshot := make(fstest.MapFS)
+		worktreeTemplateCache.err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(dir, path)
+			if err != nil {
+				return err
+			}
+			if rel == "." {
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			name := filepath.ToSlash(rel)
+			if d.IsDir() {
+				snapshot[name] = &fstest.MapFile{Mode: info.Mode()}
+				return nil
+			}
+			if d.Type()&fs.ModeSymlink != 0 {
+				target, err := os.Readlink(path)
+				if err != nil {
+					return err
+				}
+				snapshot[name] = &fstest.MapFile{Data: []byte(target), Mode: info.Mode()}
+				return nil
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			snapshot[name] = &fstest.MapFile{Data: data, Mode: info.Mode()}
+			return nil
+		})
+		if worktreeTemplateCache.err == nil {
+			worktreeTemplateCache.fs = snapshot
+		}
+	})
+	require.NoError(t, worktreeTemplateCache.err)
+	return worktreeTemplateCache.fs
+}
+
 func worktreeRepo(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	worktreeGit(t, dir, "init")
-	worktreeGit(t, dir, "config", "user.name", "Test")
-	worktreeGit(t, dir, "config", "user.email", "test@example.com")
-	worktreeGit(t, dir, "config", "commit.gpgsign", "false")
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "shared.txt"), []byte("base\n"), 0o600))
-	worktreeGit(t, dir, "add", ".")
-	worktreeGit(t, dir, "commit", "-m", "base")
+	require.NoError(t, os.CopyFS(dir, worktreeTemplate(t)))
 	return dir
 }
 
@@ -329,7 +411,7 @@ func TestBackgroundWorktreeRuntimeState(t *testing.T) {
 	nested := child.RunAgent(t.Context(), agenttool.RunParams{})
 	assert.Contains(t, nested.ErrMsg, "nested background agents")
 	assert.NotSame(t, rt.hooks.registry, child.hooks.registry)
-	assert.NotSame(t, rt.steerQueue, child.steerQueue)
+	assert.NotSame(t, rt.control.steerQueue, child.control.steerQueue)
 	assert.Equal(t, wt.Dir, child.workingDir)
 	assert.Equal(t, dir, rt.workingDir)
 	harnessAgent := agent.New("harness", "", agent.WithHarness(&latest.HarnessConfig{Type: "codex"}))

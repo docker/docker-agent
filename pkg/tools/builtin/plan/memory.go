@@ -23,8 +23,9 @@ import (
 // writable filesystem (e.g. js/wasm) and hosts that want isolated plans per
 // session; inject it with WithStorage.
 type MemoryStorage struct {
-	mu    sync.Mutex
-	plans map[string]Plan
+	mu     sync.Mutex
+	plans  map[string]Plan
+	limits sizeLimits
 }
 
 var (
@@ -100,15 +101,17 @@ func (s *MemoryStorage) Upsert(ctx context.Context, req UpsertRequest) (Plan, er
 	// Same checks, order and messages as FilesystemStorage.save, measured on
 	// the representation it would persist, so both backends accept and refuse
 	// exactly the same plans.
-	if len(plan.Content) > MaxPlanContentSize {
-		return Plan{}, fmt.Errorf("plan %q content is too large to store (%d bytes; max %d)", plan.Name, len(plan.Content), MaxPlanContentSize)
+	maxContent := s.limits.contentLimit()
+	if len(plan.Content) > maxContent {
+		return Plan{}, fmt.Errorf("plan %q content is too large to store (%d bytes; max %d)", plan.Name, len(plan.Content), maxContent)
 	}
 	data, err := json.MarshalIndent(plan, "", "  ")
 	if err != nil {
 		return Plan{}, fmt.Errorf("marshaling plan: %w", err)
 	}
-	if len(data) > maxEncodedPlanSize {
-		return Plan{}, fmt.Errorf("plan %q is too large to store (%d bytes; max %d)", plan.Name, len(data), maxEncodedPlanSize)
+	maxEncoded := s.limits.encodedLimit()
+	if len(data) > maxEncoded {
+		return Plan{}, fmt.Errorf("plan %q is too large to store (%d bytes; max %d)", plan.Name, len(data), maxEncoded)
 	}
 
 	if s.plans == nil {

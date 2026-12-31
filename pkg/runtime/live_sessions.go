@@ -151,6 +151,15 @@ func (reg *liveSessionRegistry) treeRootIDLocked(sess *session.Session) string {
 	return sess.ParentID
 }
 
+func (reg *liveSessionRegistry) session(sessionID string) *session.Session {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	if entry := reg.entries[sessionID]; entry != nil {
+		return entry.sess
+	}
+	return nil
+}
+
 func (reg *liveSessionRegistry) remove(entry *liveSessionEntry) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()

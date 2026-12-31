@@ -26,11 +26,11 @@ import (
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/hooks"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	"github.com/docker/docker-agent/pkg/model/provider/catalog"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/transfertask"
@@ -743,15 +743,12 @@ func TestRun_ThreadSurvivesRestart(t *testing.T) {
 	dbPath := sqliteDBPath(t)
 	prov := script(text("one"), text("two"))
 
-	store, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
+	store := sqlitestoretest.OpenFile(t, dbPath)
 	before := startServer(t, singleAgentTeam(prov), store, RunOptions{})
 	before.run(t, userInput("thread-1", "run-1", "u1:first"))
 	require.NoError(t, store.Close())
 
-	reopened, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = reopened.Close() })
+	reopened := sqlitestoretest.OpenFile(t, dbPath)
 	after := startServer(t, singleAgentTeam(prov), reopened, RunOptions{})
 
 	// The restarted server resumes the thread and still recognises u1.
@@ -767,17 +764,14 @@ func TestRun_ResentBatchMemberIsNotReplayed(t *testing.T) {
 	dbPath := sqliteDBPath(t)
 	prov := script(text("one"), text("two"), text("three"))
 
-	store, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
+	store := sqlitestoretest.OpenFile(t, dbPath)
 	before := startServer(t, singleAgentTeam(prov), store, RunOptions{})
 	before.run(t, userInput("thread-1", "run-1", "u1:first", "u2:second"))
 	before.run(t, userInput("thread-1", "run-2", "u1:first", "u3:third"))
 	assert.Equal(t, []string{"user: first\n\nsecond", "assistant: one", "user: third"}, prov.conversation(1))
 	require.NoError(t, store.Close())
 
-	reopened, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = reopened.Close() })
+	reopened := sqlitestoretest.OpenFile(t, dbPath)
 	after := startServer(t, singleAgentTeam(prov), reopened, RunOptions{})
 
 	after.run(t, userInput("thread-1", "run-3", "u1:first", "u4:fourth"))
@@ -1323,15 +1317,12 @@ func TestRun_ResumedThreadFollowsTheServerSafetyPolicy(t *testing.T) {
 	prov := script(toolCall("lookup", "{}"), text("one"), toolCall("lookup", "{}"), text("two"))
 	tm := singleAgentTeam(prov, dagent.WithTools(echoTool(&executions)))
 
-	store, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
+	store := sqlitestoretest.OpenFile(t, dbPath)
 	startServer(t, tm, store, RunOptions{}).run(t, userInput("thread-1", "run-1", "u1:first"))
 	require.EqualValues(t, 1, executions.Load())
 	require.NoError(t, store.Close())
 
-	reopened, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = reopened.Close() })
+	reopened := sqlitestoretest.OpenFile(t, dbPath)
 	restricted := startServerWithSafety(t, tm, reopened, session.SafetyPolicyRestricted, RunOptions{})
 
 	lines := restricted.run(t, userInput("thread-1", "run-2", "u1:first", "u2:second"))

@@ -126,8 +126,9 @@ func TestFilesystemCapabilitiesSessionDiscovery(t *testing.T) {
 					cfg += "        defer: true\n"
 				}
 				a := NewAgent(config.NewBytesSource("agent.yaml", []byte(cfg)), &config.RuntimeConfig{
-					Config:              config.Config{WorkingDir: t.TempDir()},
-					EnvProviderOverride: environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"}),
+					Config:                 config.Config{WorkingDir: t.TempDir()},
+					EnvProviderOverride:    environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"}),
+					ModelsDevStoreOverride: testEmbeddedModelsStore(),
 				}, session.NewInMemorySessionStore())
 				peer := connectFilesystemPeer(t, a)
 				t.Cleanup(func() { require.NoError(t, a.Stop(t.Context())) })

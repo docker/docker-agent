@@ -4,7 +4,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/dgageot/rubocop-go/coptest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -12,7 +11,7 @@ import (
 func TestSessionStateAccessors(t *testing.T) {
 	t.Parallel()
 
-	offenses := coptest.RunProgram(t, SessionStateAccessors, coptest.ProgramFiles{
+	offenses := runProgramInMemory(t, SessionStateAccessors, map[string]string{
 		"go.mod": "module github.com/docker/docker-agent\n\ngo 1.27\n",
 		"pkg/session/session.go": `package session
 

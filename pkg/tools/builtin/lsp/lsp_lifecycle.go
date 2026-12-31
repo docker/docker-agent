@@ -250,6 +250,8 @@ type lspSession struct {
 	waitOnce sync.Once
 	waitErr  error
 	waitDone chan struct{} // pre-allocated in Connect; closed by the wait goroutine.
+
+	onKillTimerFired func() // test hook called after the Close kill timer callback runs
 }
 
 // Wait blocks until the LSP process exits. Safe to call concurrently with
@@ -305,6 +307,9 @@ func (s *lspSession) Close(ctx context.Context) error {
 	// Killing the server unblocks both the handshake below and any request
 	// still holding h.mu while it waits for a reply.
 	timer := time.AfterFunc(s.h.shutdownTimeout, func() {
+		if s.onKillTimerFired != nil {
+			defer s.onKillTimerFired()
+		}
 		select {
 		case <-s.process.exited: // its process group ID may have been reused.
 		default:

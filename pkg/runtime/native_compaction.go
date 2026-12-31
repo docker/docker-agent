@@ -38,8 +38,10 @@ const nativeCompactionOpt = "native_compaction"
 // compaction runs on the conversation model: the block it returns is only
 // meaningful to that provider, so a dedicated compaction_model pointing
 // elsewhere is rejected.
-func nativeCompactor(ctx context.Context, a *agent.Agent) (contracts.ConversationCompactor, error) {
-	model := a.Model(ctx)
+func nativeCompactor(ctx context.Context, a *agent.Agent, model provider.Provider) (contracts.ConversationCompactor, error) {
+	if model == nil {
+		model = a.Model(ctx)
+	}
 	if model == nil {
 		return nil, nil
 	}

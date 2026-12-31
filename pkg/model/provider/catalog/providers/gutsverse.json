@@ -1,5 +1,6 @@
 {
   "name": "gutsverse",
+  "display_name": "Guts Verse",
   "api_type": "openai",
   "api_flavor": "gateway",
   "base_url": "https://api.gutsverse.com/v1",

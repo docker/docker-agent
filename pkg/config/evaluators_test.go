@@ -3,7 +3,6 @@ package config
 import (
 	"encoding/json"
 	"maps"
-	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -60,10 +59,7 @@ func TestEvaluatorCredentialsRespectModelsGateway(t *testing.T) {
 
 func TestEvaluatorHookSchemaEventRestrictions(t *testing.T) {
 	t.Parallel()
-	data, err := os.ReadFile(schemaFile)
-	require.NoError(t, err)
-	schema, err := gojsonschema.NewSchema(gojsonschema.NewBytesLoader(data))
-	require.NoError(t, err)
+	schema := compiledAgentSchema(t)
 	hook := map[string]any{
 		"type": "evaluator", "evaluator": "risk",
 		"evaluator_policy": map[string]any{"decisions": map[string]string{"true": "ask"}, "min_probability": 0.9, "fallback": "ask"},
@@ -85,10 +81,7 @@ func TestEvaluatorHookSchemaEventRestrictions(t *testing.T) {
 
 func TestEvaluatorSchemaRejectsInvalidDefinitions(t *testing.T) {
 	t.Parallel()
-	data, err := os.ReadFile(schemaFile)
-	require.NoError(t, err)
-	schema, err := gojsonschema.NewSchema(gojsonschema.NewBytesLoader(data))
-	require.NoError(t, err)
+	schema := compiledAgentSchema(t)
 	for _, definition := range []string{
 		`{"provider":"typesafe","model":"jev","type":"choice","instructions":"Assess"}`,
 		`{"provider":"typesafe","model":"jev","type":"boolean","instructions":"Assess","choices":{"a":"","b":""}}`,

@@ -1,5 +1,6 @@
 {
   "name": "cloudflare-workers-ai",
+  "display_name": "Cloudflare Workers AI",
   "merge_consecutive_messages": true,
   "api_type": "openai",
   "base_url": "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/v1",

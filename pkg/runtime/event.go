@@ -641,6 +641,7 @@ type SessionSummaryEvent struct {
 
 	Type           string      `json:"type"`
 	SessionID      string      `json:"session_id"`
+	CompactionID   string      `json:"compaction_id,omitempty"`
 	Summary        string      `json:"summary"`
 	FirstKeptEntry int         `json:"first_kept_entry,omitempty"`
 	Cost           float64     `json:"cost,omitempty"`
@@ -654,9 +655,16 @@ type SessionSummaryEvent struct {
 // model and usage attribute that cost to the model that generated the
 // summary; empty/nil when no LLM call ran.
 func SessionSummary(sessionID, summary, agentName string, firstKeptEntry int, cost float64, model string, usage *chat.Usage) Event {
+	return SessionSummaryWithID(sessionID, "", summary, agentName, firstKeptEntry, cost, model, usage)
+}
+
+// SessionSummaryWithID builds the event announcing a committed compaction
+// summary carrying its persisted opaque compactionID.
+func SessionSummaryWithID(sessionID, compactionID, summary, agentName string, firstKeptEntry int, cost float64, model string, usage *chat.Usage) Event {
 	return &SessionSummaryEvent{
 		Type:           "session_summary",
 		SessionID:      sessionID,
+		CompactionID:   compactionID,
 		Summary:        summary,
 		FirstKeptEntry: firstKeptEntry,
 		Cost:           cost,

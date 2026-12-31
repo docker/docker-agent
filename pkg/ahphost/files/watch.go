@@ -66,7 +66,7 @@ func (f *Files) createResourceWatch(p ahptypes.CreateResourceWatchParams) (ahpty
 	if err != nil {
 		return ahptypes.CreateResourceWatchResult{}, fsError(p.Uri, err)
 	}
-	f.hub.Do(func(tx *protocol.Tx) { err = tx.Add(uri, &watchChannel{state: state, watcher: w}) })
+	f.hub.Do(func(tx *protocol.Tx) { err = tx.AddUnique(uri, &watchChannel{state: state, watcher: w}) })
 	if err != nil {
 		w.close()
 		return ahptypes.CreateResourceWatchResult{}, err

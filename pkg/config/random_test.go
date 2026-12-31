@@ -1,7 +1,6 @@
 package config
 
 import (
-	"os"
 	"testing"
 
 	"github.com/goccy/go-yaml"
@@ -13,10 +12,7 @@ import (
 func TestRandomToolsetSchema(t *testing.T) {
 	t.Parallel()
 
-	data, err := os.ReadFile(schemaFile)
-	require.NoError(t, err)
-	schema, err := gojsonschema.NewSchema(gojsonschema.NewBytesLoader(data))
-	require.NoError(t, err)
+	schema := compiledAgentSchema(t)
 
 	for name, input := range map[string]string{
 		"inline": `

@@ -16,6 +16,7 @@ import (
 // the tick stream alive for the rest of the process. Not parallel — the test
 // asserts on the global coordinator.
 func TestStopAnimationsReleasesEverySubscription(t *testing.T) {
+	t.Parallel()
 	ar := animation.NewRuntime()
 	m := NewScrollableView(ar, 80, 24, &service.SessionState{})
 

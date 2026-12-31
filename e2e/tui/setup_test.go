@@ -19,7 +19,6 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/teamloader"
 	loaderdefaults "github.com/docker/docker-agent/pkg/teamloader/defaults"
 	"github.com/docker/docker-agent/pkg/tui"
@@ -30,8 +29,8 @@ import (
 // replaying VCR proxy so the agent's responses are deterministic and offline.
 // It returns a started tuitest.Driver sized to the given terminal dimensions.
 //
-// Home and state directories are redirected to a temp dir, and the SQLite
-// session store lives under t.TempDir() too.
+// Home and state directories are redirected to a temp dir, and sessions are
+// stored in memory.
 //
 // agentFile is a deliberate seam: new scenarios point the harness at other
 // agent configs without touching the helper.
@@ -65,8 +64,7 @@ func newTUIWithProxyOptions(t *testing.T, agentFile string, width, height int, p
 	agent, err := team.AgentOrDefault("")
 	require.NoError(t, err)
 
-	store, err := sqlitestore.New(ctx, filepath.Join(t.TempDir(), "session.db"))
-	require.NoError(t, err)
+	store := session.NewInMemorySessionStore()
 	t.Cleanup(func() { _ = store.Close() })
 
 	rt, err := runtime.New(ctx, team,

@@ -55,7 +55,7 @@ func (m *appModel) handleOpenSettingsDialog() (tea.Model, tea.Cmd) {
 		RenderImages:                  settings.GetRenderImages(),
 		ShowBanner:                    settings.GetShowBanner(),
 		HideSingleTab:                 settings.GetHideSingleTab(),
-		TopMargin:                     m.showTopMargin,
+		TopMargin:                     m.layout.showTopMargin,
 		FadeScrollEdges:               settings.GetFadeScrollEdges(),
 		YOLO:                          settings.YOLO,
 		RestoreTabs:                   settings.GetRestoreTabs(),
@@ -127,10 +127,10 @@ func (m *appModel) handleApplySettings(msg messages.ApplySettingsMsg) (tea.Model
 	m.statusBar.SetShowNewTab(m.tabBar.Height() == 0 && m.supervisor != nil && m.supervisor.Spawner() != nil)
 	cmd = tea.Batch(cmd, m.updateChatCmd(messages.SessionToggleChangedMsg{}))
 	oldMargin := m.topMargin()
-	terminalHeight := m.height + oldMargin
-	m.showTopMargin = preferences.TopMargin
+	terminalHeight := m.layout.height + oldMargin
+	m.layout.showTopMargin = preferences.TopMargin
 	if m.ready && oldMargin != m.topMarginForHeight(terminalHeight) {
-		cmd = tea.Batch(cmd, m.handleWindowResize(m.width, terminalHeight))
+		cmd = tea.Batch(cmd, m.handleWindowResize(m.layout.width, terminalHeight))
 	} else {
 		cmd = tea.Batch(cmd, m.resizeAll())
 	}

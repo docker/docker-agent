@@ -463,17 +463,17 @@ func TestLogoutCommand_HiddenPanePurgesCachedLogoutFrameAfterDismissal(t *testin
 	require.True(t, m.dialogMgr.HasDialog(dialog.IsLogoutDialog))
 
 	assert.Contains(t, ansi.Strip(m.View().Content), accountEmail)
-	assert.True(t, m.viewCacheSensitive)
+	assert.True(t, m.view.sensitive)
 
 	// Simulate hidden pane while dismissing /logout: cached frame must be purged.
-	m.paneHidden = true
+	m.view.paneHidden = true
 	_, escCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
 	runLogoutAppStep(m, escCmd)
 	assert.False(t, m.dialogMgr.HasDialog(dialog.IsLogoutDialog))
 
 	view := m.View()
 	assert.NotContains(t, ansi.Strip(view.Content), accountEmail)
-	assert.False(t, m.viewCacheSensitive)
+	assert.False(t, m.view.sensitive)
 }
 
 func TestLogoutCommand_ShutdownCancelsInFlightLogout(t *testing.T) {

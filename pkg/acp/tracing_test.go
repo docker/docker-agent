@@ -135,7 +135,7 @@ func TestACPTracePromptIsolationWire(t *testing.T) {
 	recorder := installACPTraceRecorder(t)
 	release := make(chan struct{})
 	provider := &tracedACPProvider{mockProvider: mockProvider{id: modelsdev.NewID("test", "traces")}, contexts: make(chan trace.SpanContext, 8), release: release}
-	a := NewAgent(config.NewBytesSource("test", nil), &config.RuntimeConfig{}, session.NewInMemorySessionStore())
+	a := NewAgent(config.NewBytesSource("test", nil), testRuntimeConfig(), session.NewInMemorySessionStore())
 	defer func() { require.NoError(t, a.Stop(t.Context())) }()
 	a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 		return &teamloader.LoadResult{Team: team.New(team.WithAgents(agent.New("root", "test", agent.WithModel(provider))))}, nil

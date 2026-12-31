@@ -101,6 +101,7 @@ func TestLoadEvaluatorsIntegration(t *testing.T) {
 					"CUSTOM_EVALUATOR_KEY": "custom-evaluator-secret",
 					"TYPESAFE_API_KEY":     "wrong-default-key",
 				}),
+				ModelsDevStoreOverride: testModelsDevStore(),
 			}
 			if source == "global provider" {
 				runConfig.Providers = map[string]latest.ProviderConfig{"risk_api": provider}
@@ -200,7 +201,8 @@ func TestLoadEvaluatorsStrictBeforeCredentials(t *testing.T) {
 				Config: config.Config{Providers: map[string]latest.ProviderConfig{
 					"risk_api": {Provider: "typesafe", TokenKey: "CUSTOM_EVALUATOR_KEY"},
 				}},
-				EnvProviderForTests: env,
+				EnvProviderForTests:    env,
+				ModelsDevStoreOverride: testModelsDevStore(),
 			}
 			_, err := Load(t.Context(), config.NewBytesSource("evaluators.yaml", []byte(evaluatorTeamYAML)), runConfig,
 				withTestProviderRegistry(WithStrict(tt.features...))...)
@@ -230,7 +232,8 @@ func TestLoadBindsEmptyEvaluatorScope(t *testing.T) {
 `
 	parentYAML := agentYAML + "    sub_agents: [child:example/helper]\n"
 	tm, err := Load(t.Context(), config.NewBytesSource("parent.yaml", []byte(parentYAML)), &config.RuntimeConfig{
-		EnvProviderForTests: environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "fake-chat-key"}),
+		EnvProviderForTests:    environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "fake-chat-key"}),
+		ModelsDevStoreOverride: testModelsDevStore(),
 	}, withTestProviderRegistry(WithSourceResolver(func(ref string, _ environment.Provider) (config.Source, error) {
 		assert.Equal(t, "example/helper", ref)
 		return config.NewBytesSource("child.yaml", []byte(agentYAML)), nil
@@ -265,7 +268,10 @@ agents:
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			rc := &config.RuntimeConfig{EnvProviderForTests: environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test"})}
+			rc := &config.RuntimeConfig{
+				EnvProviderForTests:    environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test"}),
+				ModelsDevStoreOverride: testModelsDevStore(),
+			}
 			rc.GlobalHooks = &latest.HooksConfig{ToolGuard: latest.HookMatcherConfigs{{Hooks: latest.HookDefinitions{{
 				Type: "evaluator", Evaluator: tc.reference, EvaluatorPolicy: &latest.EvaluatorPolicy{
 					Decisions: map[string]string{"true": "ask"}, MinProbability: 0.9, Fallback: "ask",
@@ -279,7 +285,10 @@ agents:
 
 func TestLoadIgnoresUnusedGlobalProviderAuth(t *testing.T) {
 	t.Parallel()
-	rc := &config.RuntimeConfig{EnvProviderForTests: environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test"})}
+	rc := &config.RuntimeConfig{
+		EnvProviderForTests:    environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test"}),
+		ModelsDevStoreOverride: testModelsDevStore(),
+	}
 	rc.Providers = map[string]latest.ProviderConfig{
 		"unused": {Provider: "anthropic", Auth: &latest.AuthConfig{Type: "typo"}},
 	}
@@ -294,7 +303,10 @@ agents:
 
 func TestLoadValidatesInheritedHooks(t *testing.T) {
 	t.Parallel()
-	rc := &config.RuntimeConfig{EnvProviderForTests: environment.NewNoEnvProvider()}
+	rc := &config.RuntimeConfig{
+		EnvProviderForTests:    environment.NewNoEnvProvider(),
+		ModelsDevStoreOverride: testModelsDevStore(),
+	}
 	rc.GlobalHooks = &latest.HooksConfig{ToolGuard: latest.HookMatcherConfigs{{Matcher: "[", Hooks: latest.HookDefinitions{{
 		Type: "command", Command: "echo test",
 	}}}}}
@@ -337,6 +349,7 @@ func TestLoadLayaEvaluatorExample(t *testing.T) {
 		EnvProviderForTests: environment.NewMapEnvProvider(map[string]string{
 			"OPENAI_API_KEY": "fake-chat-key", "BASETEN_API_KEY": "test-baseten-key",
 		}),
+		ModelsDevStoreOverride: testModelsDevStore(),
 	}
 	registry := NewToolsetRegistry(map[string]ToolsetCreator{"shell": shell.Creator, "filesystem": filesystem.Creator})
 	loaded, err := LoadWithConfig(t.Context(), config.NewBytesSource("laya.yaml", []byte(manifest)), rc,
@@ -387,7 +400,8 @@ func TestLoadEvaluatorsThroughGateway(t *testing.T) {
 				Config: config.Config{ModelsGateway: server.URL, EncryptedConfig: "encrypted", Providers: map[string]latest.ProviderConfig{
 					"risk_api": {Provider: backend, BaseURL: map[string]string{"typesafe": "https://api.typesafe.ai", "openai": "https://api.openai.com/v1"}[backend], TokenKey: "CUSTOM_KEY"},
 				}},
-				EnvProviderOverride: environment.NewMapEnvProvider(map[string]string{environment.DockerDesktopTokenEnv: "docker-token"}),
+				EnvProviderOverride:    environment.NewMapEnvProvider(map[string]string{environment.DockerDesktopTokenEnv: "docker-token"}),
+				ModelsDevStoreOverride: testModelsDevStore(),
 			}
 			loaded, err := LoadWithConfig(t.Context(), config.NewBytesSource("gateway.yaml", []byte(data)), rc,
 				withTestProviderRegistry(WithStrict(config.FeatureHooks, config.FeatureEvaluators))...)
@@ -428,8 +442,9 @@ agents:
     model: openai/gpt-4o
 %s`
 	rc := &config.RuntimeConfig{
-		Config:              config.Config{ModelsGateway: server.URL},
-		EnvProviderOverride: environment.NewMapEnvProvider(map[string]string{environment.DockerDesktopTokenEnv: "docker-token"}),
+		Config:                 config.Config{ModelsGateway: server.URL},
+		EnvProviderOverride:    environment.NewMapEnvProvider(map[string]string{environment.DockerDesktopTokenEnv: "docker-token"}),
+		ModelsDevStoreOverride: testModelsDevStore(),
 	}
 	loaded, err := LoadWithConfig(t.Context(), config.NewBytesSource("parent.yaml", []byte(fmt.Sprintf(manifest, "openai", "    sub_agents: [child:example/helper]\n"))), rc,
 		withTestProviderRegistry(WithSourceResolver(func(string, environment.Provider) (config.Source, error) {
@@ -454,8 +469,9 @@ func TestEvaluatorPreflightEffectiveOptions(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/gateway=%t", source, useGateway), func(t *testing.T) {
 				t.Parallel()
 				rc := &config.RuntimeConfig{
-					Config:              config.Config{Providers: map[string]latest.ProviderConfig{"risk_api": {Provider: "typesafe", TokenKey: "CUSTOM_KEY"}}},
-					EnvProviderOverride: environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "chat-key"}),
+					Config:                 config.Config{Providers: map[string]latest.ProviderConfig{"risk_api": {Provider: "typesafe", TokenKey: "CUSTOM_KEY"}}},
+					EnvProviderOverride:    environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "chat-key"}),
+					ModelsDevStoreOverride: testModelsDevStore(),
 				}
 				gateway := ""
 				if useGateway {

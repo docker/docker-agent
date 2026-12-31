@@ -19,7 +19,6 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
-	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
@@ -108,7 +107,7 @@ func TestPromptDeclinesUnsupportedElicitation(t *testing.T) {
 				t.Parallel()
 				synctest.Test(t, func(t *testing.T) {
 					wd := t.TempDir()
-					a := NewAgent(nil, &config.RuntimeConfig{}, session.NewInMemorySessionStore())
+					a := NewAgent(nil, testRuntimeConfig(), session.NewInMemorySessionStore())
 					a.team = team.New()
 					var approved atomic.Bool
 					outcomes := make(chan elicitationOutcome, 2)

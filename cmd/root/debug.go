@@ -206,7 +206,10 @@ func (f *debugFlags) runDebugToolsetsCommand(cmd *cobra.Command, args []string) 
 			continue
 		}
 
-		agentTools, err := agent.ToolsWithCatalog(ctx)
+		agentTools, err := listDebugTools(ctx, cmd.ErrOrStderr(), agent)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to query tools", "name", agent.Name(), "error", err)
 			continue

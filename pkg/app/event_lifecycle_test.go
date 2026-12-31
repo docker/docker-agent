@@ -45,9 +45,9 @@ func TestEventBusOwnerCancellation(t *testing.T) {
 				default:
 					t.Fatal("retired App still has an active subscriber")
 				}
-				require.Empty(t, a.subs)
+				require.Empty(t, a.events.subs)
 				// Detached final events must not block after the bus has stopped.
-				for range cap(a.events) + 1 {
+				for range cap(a.events.events) + 1 {
 					a.sendEvent(context.WithoutCancel(ownerCtx), runtime.StreamStopped(a.session.ID, "root", "canceled"))
 				}
 				// synctest also requires the throttler and fan-out goroutines to exit.
@@ -70,7 +70,7 @@ func TestEventBusSurvivesSubscriberCancellation(t *testing.T) {
 		synctest.Wait()
 		cancelSub()
 		synctest.Wait()
-		require.Empty(t, a.subs)
+		require.Empty(t, a.events.subs)
 
 		received := make(chan tea.Msg, 1)
 		go a.SubscribeWith(t.Context(), func(msg tea.Msg) { received <- msg })
@@ -96,8 +96,8 @@ func TestEventBusCancellationUnblocksProducer(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		a := New(ctx, &mockRuntime{}, session.New())
-		for range cap(a.events) {
-			a.events <- runtime.SessionTitle(a.session.ID, "full")
+		for range cap(a.events.events) {
+			a.events.events <- runtime.SessionTitle(a.session.ID, "full")
 		}
 		done := make(chan struct{})
 		go func() {
@@ -151,7 +151,7 @@ func TestReplacementStartupDiscardsCanceledTail(t *testing.T) {
 		<-rt.started
 		cancel()
 		synctest.Wait()
-		require.Empty(t, a.events, "canceled startup events must not reach the replacement page")
+		require.Empty(t, a.events.events, "canceled startup events must not reach the replacement page")
 		select {
 		case <-rt.drained:
 		default:

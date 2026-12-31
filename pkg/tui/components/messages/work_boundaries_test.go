@@ -41,6 +41,7 @@ func saveBoundaryTool(sess *session.Session, name string, failed bool) {
 }
 
 func TestCompactWorkHandoffLiveAndReload(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{handoff.ToolNameHandoff, "force_handoff"} {
 		for _, replay := range []bool{false, true} {
 			mode := "live"
@@ -48,6 +49,7 @@ func TestCompactWorkHandoffLiveAndReload(t *testing.T) {
 				mode = "reload"
 			}
 			t.Run(name+"/"+mode, func(t *testing.T) {
+				t.Parallel()
 				m := newCompactParityModel(t)
 				m.SetToolRenderers(defaults.NewRegistry())
 				m.SetCompactWorkLog(true)
@@ -93,6 +95,7 @@ func TestCompactWorkHandoffLiveAndReload(t *testing.T) {
 }
 
 func TestCompactWorkTransferReplayDoesNotInventChildOrReturn(t *testing.T) {
+	t.Parallel()
 	sess := session.New()
 	sess.AddMessage(session.UserMessage("request"))
 	saveBoundaryTool(sess, transfertask.ToolNameTransferTask, false)
@@ -116,8 +119,10 @@ func TestCompactWorkTransferReplayDoesNotInventChildOrReturn(t *testing.T) {
 }
 
 func TestCompactWorkSwitchToolFailureDoesNotChangeControl(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{handoff.ToolNameHandoff, transfertask.ToolNameTransferTask} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			m := newCompactParityModel(t)
 			m.SetToolRenderers(defaults.NewRegistry())
 			m.SetCompactWorkLog(true)
@@ -151,6 +156,7 @@ func TestCompactWorkSwitchToolFailureDoesNotChangeControl(t *testing.T) {
 }
 
 func TestCompactWorkReplyOnlyAfterSwitchKeepsTurnBlock(t *testing.T) {
+	t.Parallel()
 	m := newCompactParityModel(t)
 	m.AddUserMessage("request")
 	m.AppendReasoning("root", "parent work")
@@ -168,6 +174,7 @@ func TestCompactWorkReplyOnlyAfterSwitchKeepsTurnBlock(t *testing.T) {
 }
 
 func TestCompactWorkLiveDelegationAndReturnOrdering(t *testing.T) {
+	t.Parallel()
 	m := newCompactParityModel(t)
 	m.SetToolRenderers(defaults.NewRegistry())
 	m.SetCompactWorkLog(true)
@@ -210,6 +217,7 @@ func TestCompactWorkLiveDelegationAndReturnOrdering(t *testing.T) {
 }
 
 func TestCompactWorkParallelInterleavedAgentsKeepReplyIntact(t *testing.T) {
+	t.Parallel()
 	m := newCompactParityModel(t)
 	m.SetCompactWorkLog(true)
 	m.SetVisibleReplies(messages.VisibleRepliesLatest)

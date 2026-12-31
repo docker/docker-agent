@@ -21,16 +21,19 @@ var procGetEffectiveRightsFromACL = windows.NewLazySystemDLL("advapi32.dll").New
 // while the store is open, for a fresh store and for one reopened over
 // permissive ACLs left by an earlier run.
 func TestStoreFilesAreOwnerOnly(t *testing.T) {
+	t.Parallel()
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	require.NoError(t, err)
 	sid := user.User.Sid
 
 	t.Run("fresh", func(t *testing.T) {
+		t.Parallel()
 		dir := filepath.Join(t.TempDir(), "a2a")
 		openAndCheck(t, dir, sid)
 	})
 
 	t.Run("reopened with permissive ACLs", func(t *testing.T) {
+		t.Parallel()
 		dir := filepath.Join(t.TempDir(), "a2a")
 		s, err := New(t.Context(), dir)
 		require.NoError(t, err)

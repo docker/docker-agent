@@ -753,28 +753,11 @@ func loadFromCache(cacheFile string) (*CachedData, error) {
 }
 
 func loadFromCacheWithStamp(cacheFile string) (*CachedData, cacheFileStamp, error) {
-	f, err := os.Open(cacheFile)
+	cached, info, err := defaultDiskCache.load(cacheFile)
 	if err != nil {
-		return nil, cacheFileStamp{}, fmt.Errorf("failed to read cache file: %w", err)
+		return nil, cacheFileStamp{}, err
 	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return nil, cacheFileStamp{}, fmt.Errorf("failed to stat cache file: %w", err)
-	}
-
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return nil, cacheFileStamp{}, fmt.Errorf("failed to read cache file: %w", err)
-	}
-
-	var cached CachedData
-	if err := json.Unmarshal(data, &cached); err != nil {
-		return nil, cacheFileStamp{}, fmt.Errorf("failed to decode cached data: %w", err)
-	}
-
-	return &cached, cacheFileStamp{exists: true, info: info}, nil
+	return cached, cacheFileStamp{exists: true, info: info}, nil
 }
 
 func saveToCache(cacheFile string, database *Database, etag string, now time.Time) error {
@@ -793,6 +776,7 @@ func saveToCache(cacheFile string, database *Database, etag string, now time.Tim
 		return fmt.Errorf("failed to write cache file: %w", err)
 	}
 
+	defaultDiskCache.invalidate(cacheFile)
 	return nil
 }
 

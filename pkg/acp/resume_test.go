@@ -28,7 +28,7 @@ func newResumeFixture(t *testing.T, wd string, roots ...string) (*Agent, *Sessio
 	store := session.NewInMemorySessionStore()
 	sess := session.New(session.WithWorkingDir(wd))
 	require.NoError(t, store.AddSession(t.Context(), sess))
-	a := NewAgent(nil, nil, store)
+	a := NewAgent(nil, testRuntimeConfig(), store)
 	a.team = team.New()
 	s := &Session{id: sess.ID, sess: sess, rt: &fakeRuntime{}, workingDir: wd, additionalDirs: roots}
 	_, stored, err := registerTestSession(t.Context(), a, s)

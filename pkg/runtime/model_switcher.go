@@ -19,10 +19,18 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 )
 
-// SetAgentModel implements [Runtime.SetAgentModel] for LocalRuntime.
+// SetAgentModel implements [ModelSwitcher.SetAgentModel] for LocalRuntime.
 func (r *LocalRuntime) SetAgentModel(ctx context.Context, agentName, modelRef string) error {
-	_, err := r.setAgentModelInternal(ctx, agentName, modelRef)
-	return err
+	owner := r.modelSwitchOwner()
+	owner.modelSwitchMu.Lock()
+	defer owner.modelSwitchMu.Unlock()
+
+	snap, err := r.setAgentModelInternal(ctx, agentName, modelRef)
+	if err != nil {
+		return err
+	}
+	owner.recordLiveModelSwitch(agentName, "", snap)
+	return nil
 }
 
 // SupportsModelSwitching reports whether the runtime was built with a
@@ -46,7 +54,7 @@ func (r *LocalRuntime) RefreshModelsCatalog(ctx context.Context) error {
 	return refresher.Refresh(ctx)
 }
 
-// CycleAgentThinkingLevel implements [Runtime.CycleAgentThinkingLevel] for
+// CycleAgentThinkingLevel implements [ThinkingLevelController.CycleAgentThinkingLevel] for
 // LocalRuntime. It reads the agent's current effective model, advances the
 // thinking-effort level by one step through the levels that specific model
 // supports (see [modelinfo.SupportedThinkingLevels]), re-creates the
@@ -63,7 +71,7 @@ func (r *LocalRuntime) CycleAgentThinkingLevel(ctx context.Context, agentName st
 	})
 }
 
-// SetAgentThinkingLevel implements [Runtime.SetAgentThinkingLevel] for
+// SetAgentThinkingLevel implements [ThinkingLevelController.SetAgentThinkingLevel] for
 // LocalRuntime. The requested level must be one the agent's current model
 // supports; otherwise an error listing the supported levels is returned.
 func (r *LocalRuntime) SetAgentThinkingLevel(ctx context.Context, agentName string, level effort.Level) (effort.Level, error) {
@@ -363,11 +371,33 @@ func (r *LocalRuntime) setAgentModelInternal(ctx context.Context, agentName, mod
 		return agent.ModelOverrideSnapshot{}, fmt.Errorf("agent not found: %w", err)
 	}
 
-	// Empty modelRef means clear the override (use agent's default)
-	if modelRef == "" {
-		snap := a.SetModelOverride()
+	providers, err := r.resolveModelOverrideProviders(ctx, modelRef)
+	if err != nil {
+		return agent.ModelOverrideSnapshot{}, err
+	}
+
+	snap := a.SetModelOverride(providers...)
+	switch len(providers) {
+	case 0:
 		slog.InfoContext(ctx, "Cleared agent model override (using default)", "agent", agentName)
-		return snap, nil
+	case 1:
+		slog.InfoContext(ctx, "Set agent model override", "agent", agentName, "model", providers[0].ID().String(), "model_ref", modelRef)
+	default:
+		slog.InfoContext(ctx, "Set agent model override (alloy)", "agent", agentName, "model_ref", modelRef, "model_count", len(providers))
+	}
+	return snap, nil
+}
+
+// resolveModelOverrideProviders resolves modelRef to the provider slice to
+// install on an agent without mutating the agent. An empty modelRef resolves
+// to a nil slice (clear override / use default).
+func (r *LocalRuntime) resolveModelOverrideProviders(ctx context.Context, modelRef string) ([]provider.Provider, error) {
+	if r.modelSwitcherCfg == nil {
+		return nil, errors.New("model switching not configured for this runtime")
+	}
+
+	if modelRef == "" {
+		return nil, nil
 	}
 
 	// Check if modelRef is a named model from config
@@ -377,20 +407,16 @@ func (r *LocalRuntime) setAgentModelInternal(ctx context.Context, agentName, mod
 		if isAlloyModelConfig(modelConfig) {
 			providers, err := r.resolveModelRefs(ctx, modelConfig.Model)
 			if err != nil {
-				return agent.ModelOverrideSnapshot{}, fmt.Errorf("failed to create alloy model from config: %w", err)
+				return nil, fmt.Errorf("failed to create alloy model from config: %w", err)
 			}
-			snap := a.SetModelOverride(providers...)
-			slog.InfoContext(ctx, "Set agent model override (alloy)", "agent", agentName, "config_name", modelRef, "model_count", len(providers))
-			return snap, nil
+			return providers, nil
 		}
 
 		prov, err := r.createProviderFromConfig(ctx, &modelConfig)
 		if err != nil {
-			return agent.ModelOverrideSnapshot{}, fmt.Errorf("failed to create model from config: %w", err)
+			return nil, fmt.Errorf("failed to create model from config: %w", err)
 		}
-		snap := a.SetModelOverride(prov)
-		slog.InfoContext(ctx, "Set agent model override", "agent", agentName, "model", prov.ID().String(), "config_name", modelRef)
-		return snap, nil
+		return []provider.Provider{prov}, nil
 	}
 
 	// Check if this is an inline alloy spec (comma-separated provider/model specs)
@@ -398,21 +424,17 @@ func (r *LocalRuntime) setAgentModelInternal(ctx context.Context, agentName, mod
 	if isInlineAlloySpec(modelRef) {
 		providers, err := r.resolveModelRefs(ctx, modelRef)
 		if err != nil {
-			return agent.ModelOverrideSnapshot{}, fmt.Errorf("failed to create inline alloy model: %w", err)
+			return nil, fmt.Errorf("failed to create inline alloy model: %w", err)
 		}
-		snap := a.SetModelOverride(providers...)
-		slog.InfoContext(ctx, "Set agent model override (inline alloy)", "agent", agentName, "model_count", len(providers))
-		return snap, nil
+		return providers, nil
 	}
 
 	// Try single inline spec (provider/model)
 	prov, err := r.resolveModelRef(ctx, modelRef)
 	if err != nil {
-		return agent.ModelOverrideSnapshot{}, fmt.Errorf("failed to resolve model %q: %w", modelRef, err)
+		return nil, fmt.Errorf("failed to resolve model %q: %w", modelRef, err)
 	}
-	snap := a.SetModelOverride(prov)
-	slog.InfoContext(ctx, "Set agent model override (inline)", "agent", agentName, "model", prov.ID().String())
-	return snap, nil
+	return []provider.Provider{prov}, nil
 }
 
 // WithAgentModel applies modelRef as a model override on the named agent
@@ -429,16 +451,73 @@ func (r *LocalRuntime) setAgentModelInternal(ctx context.Context, agentName, mod
 // without nil-checking.
 func (r *LocalRuntime) WithAgentModel(ctx context.Context, agentName, modelRef string) (restore func(), err error) {
 	noop := func() {}
+	owner := r.modelSwitchOwner()
+	owner.modelSwitchMu.Lock()
 	a, err := r.team.Agent(agentName)
 	if err != nil {
+		owner.modelSwitchMu.Unlock()
 		return noop, fmt.Errorf("agent not found: %w", err)
 	}
 	prev := a.SnapshotModelOverride()
 	ours, err := r.setAgentModelInternal(ctx, agentName, modelRef)
 	if err != nil {
+		owner.modelSwitchMu.Unlock()
 		return noop, err
 	}
-	return func() { a.RestoreModelOverride(prev, ours) }, nil
+	scope := &scopedModelOverride{prev: prev, ours: ours}
+	if owner.activeModelScopes == nil {
+		owner.activeModelScopes = make(map[string][]*scopedModelOverride)
+	}
+	owner.activeModelScopes[agentName] = append(owner.activeModelScopes[agentName], scope)
+	owner.modelSwitchMu.Unlock()
+
+	return func() {
+		owner.modelSwitchMu.Lock()
+		if scope.restored {
+			owner.modelSwitchMu.Unlock()
+			return
+		}
+		scope.restored = true
+		scopes := slices.DeleteFunc(owner.activeModelScopes[agentName], func(s *scopedModelOverride) bool {
+			return s == scope
+		})
+		if len(scopes) == 0 {
+			delete(owner.activeModelScopes, agentName)
+		} else {
+			owner.activeModelScopes[agentName] = scopes
+		}
+		if !scope.invalidated || scope.replacementModel == "" {
+			a.RestoreModelOverride(scope.prev, scope.ours)
+			owner.modelSwitchMu.Unlock()
+			return
+		}
+		if a.SnapshotModelOverride() != scope.ours {
+			owner.modelSwitchMu.Unlock()
+			return
+		}
+		replacementModel := scope.replacementModel
+		replacementSessionID := scope.replacementSessionID
+		owner.modelSwitchMu.Unlock()
+
+		restoreCtx := context.Background()
+		if r.ctx != nil {
+			restoreCtx = r.ctx()
+		}
+		providers, err := r.resolveModelOverrideProviders(restoreCtx, replacementModel)
+
+		owner.modelSwitchMu.Lock()
+		defer owner.modelSwitchMu.Unlock()
+		if err != nil {
+			a.RestoreModelOverride(agent.ModelOverrideSnapshot{}, scope.ours)
+			owner.invalidateScopedPredecessor(agentName, scope.ours, "", "")
+			return
+		}
+		if snap, ok := a.CompareAndSwapModelOverride(scope.ours, providers...); ok {
+			owner.recordLiveModelSwitch(agentName, replacementSessionID, snap)
+		} else {
+			owner.invalidateScopedPredecessor(agentName, scope.ours, replacementModel, replacementSessionID)
+		}
+	}, nil
 }
 
 // resolveModelRef resolves a model reference to a single provider.

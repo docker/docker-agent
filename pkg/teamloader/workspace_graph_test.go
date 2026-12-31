@@ -39,7 +39,7 @@ func TestWorkspaceLoaderRebindsEveryAgent(t *testing.T) {
     model: openai/gpt-4o
     instruction: final instruction
 `)
-	tm, err := Load(t.Context(), config.NewBytesSource("graph.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+	tm, err := Load(t.Context(), config.NewBytesSource("graph.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 	require.NoError(t, err)
 	workspace, err := tm.ForWorkingDir(t.Context(), t.TempDir())
 	require.NoError(t, err)
@@ -82,7 +82,7 @@ func TestWorkspaceInitialSkillsDefaultToProcessDirectory(t *testing.T) {
     instruction: test
     skills: [local-only]
 `)
-	tm, err := Load(t.Context(), config.NewBytesSource("skills.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+	tm, err := Load(t.Context(), config.NewBytesSource("skills.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 	require.NoError(t, err)
 	a, err := tm.DefaultAgent()
 	require.NoError(t, err)

@@ -17,10 +17,10 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/hooks"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/filesystem"
@@ -313,10 +313,8 @@ func TestRuntimeEditSnapshotSurvivesOutputTransform(t *testing.T) {
 		ToolResponseTransform: []latest.HookMatcherConfig{{Hooks: []latest.HookDefinition{{Type: "builtin", Command: "rewrite"}}}},
 		PostToolUse:           []latest.HookMatcherConfig{{Hooks: []latest.HookDefinition{{Type: "builtin", Command: "observe"}}}},
 	}))
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, store.Close()) }()
-	rt, err := runtime.New(t.Context(), team.New(team.WithAgents(root)), runtime.WithSessionCompaction(false), runtime.WithSessionStore(store), runtime.WithHooksRegistry(registry))
+	store := sqlitestoretest.OpenMemory(t)
+	rt, err := runtime.New(t.Context(), team.New(team.WithAgents(root)), runtime.WithSessionCompaction(false), runtime.WithSessionStore(store), runtime.WithHooksRegistry(registry), runtime.WithModelStore(testEmptyModelsStore))
 	require.NoError(t, err)
 	defer func() { require.NoError(t, rt.Close()) }()
 	a := fs.agent

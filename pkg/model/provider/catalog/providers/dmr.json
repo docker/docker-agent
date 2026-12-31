@@ -1,5 +1,6 @@
 {
   "name": "dmr",
+  "display_name": "Docker Model Runner",
   "api_type": "dmr",
   "default_model": "ai/qwen3:latest",
   "base_url": "http://model-runner.docker.internal/engines/v1/",

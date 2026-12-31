@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/app"
+	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tui/dialog"
@@ -26,7 +27,8 @@ type delayedModelRuntime struct {
 	err     error
 }
 
-func (*delayedModelRuntime) SupportsModelSwitching() bool { return true }
+func (*delayedModelRuntime) SupportsModelSwitching() bool                        { return true }
+func (*delayedModelRuntime) SetAgentModel(context.Context, string, string) error { return nil }
 func (r *delayedModelRuntime) RefreshModelsCatalog(context.Context) error {
 	close(r.started)
 	<-r.release
@@ -37,6 +39,8 @@ func (r *delayedModelRuntime) AvailableModels(context.Context) []modelcatalog.Mo
 	r.lists.Add(1)
 	return []modelcatalog.ModelChoice{{Name: "original-model", Ref: "original-model"}}
 }
+
+var _ runtime.ModelSwitcher = (*delayedModelRuntime)(nil)
 
 func TestModelRefreshRequestRequiresOriginatingPickerOnTop(t *testing.T) {
 	t.Parallel()

@@ -1,5 +1,6 @@
 {
   "name": "openrouter",
+  "display_name": "OpenRouter",
   "merge_consecutive_messages": true,
   "api_type": "openai",
   "api_flavor": "gateway",

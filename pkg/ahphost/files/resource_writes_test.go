@@ -2,6 +2,7 @@ package files
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -165,5 +166,115 @@ func waitForChange(t *testing.T, sub *ahp.Subscription, uri string) {
 		case <-t.Context().Done():
 			t.Fatalf("no change of %s", uri)
 		}
+	}
+}
+
+type stubWatchNote struct{ state *ahptypes.ChatState }
+
+func newStubWatchNote(uri string) *stubWatchNote {
+	return &stubWatchNote{state: &ahptypes.ChatState{Resource: uri, Title: uri, Turns: []ahptypes.Turn{}}}
+}
+
+func (n *stubWatchNote) Snapshot() ahptypes.SnapshotState {
+	return ahptypes.SnapshotState{Chat: n.state}
+}
+
+func (n *stubWatchNote) Reduce(action ahptypes.StateAction) ahp.ReduceOutcome {
+	return ahp.ApplyActionToChat(n.state, action)
+}
+
+func watchActionsContainURI(t *testing.T, actions []ahptypes.ActionEnvelope, wantURI string) bool {
+	t.Helper()
+	for _, env := range actions {
+		changed, ok := env.Action.Value.(*ahptypes.ResourceWatchChangedAction)
+		if !ok {
+			continue
+		}
+		var batch struct{ Items []ahptypes.ResourceChange }
+		require.NoError(t, json.Unmarshal(changed.Changes, &batch))
+		for _, c := range batch.Items {
+			if c.Uri == wantURI {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestResourceWatchReconnectAfterUnrelatedChurn(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		churnCount       int
+		churnURILen      int
+		includeFreshSess bool
+	}{
+		{
+			name:             "unrelated churn within retired budget replays fresh session and watch",
+			churnCount:       50,
+			churnURILen:      512,
+			includeFreshSess: true,
+		},
+		{
+			name:        "unrelated churn overflowing retired replays watch",
+			churnCount:  200,
+			churnURILen: 6 << 10,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := startHost(t)
+			dir := t.TempDir()
+
+			const freshSessionURI = "ahp-session:/fresh"
+			longPrefix := "ahp-chat:/" + strings.Repeat("u", tc.churnURILen) + "/"
+			h.Server.Hub().Do(func(tx *protocol.Tx) {
+				for i := range tc.churnCount {
+					uri := fmt.Sprintf("%s%d", longPrefix, i)
+					require.NoError(t, tx.Add(uri, newStubWatchNote(uri)))
+					tx.Remove(uri)
+				}
+				if tc.includeFreshSess {
+					require.NoError(t, tx.Add(freshSessionURI, newStubWatchNote(freshSessionURI)))
+				}
+			})
+
+			client1, _ := h.Connect(t)
+			client2, _ := h.Connect(t)
+
+			if tc.includeFreshSess {
+				_, _, err := client1.Subscribe(t.Context(), freshSessionURI)
+				require.NoError(t, err)
+			}
+
+			var created ahptypes.CreateResourceWatchResult
+			require.NoError(t, client1.Request(t.Context(), "createResourceWatch", ahptypes.CreateResourceWatchParams{
+				Channel: ahptypes.RootResourceURI, Uri: wire.FileURI(dir),
+			}, &created))
+
+			snap1, _, err := client1.Subscribe(t.Context(), created.Channel)
+			require.NoError(t, err)
+			lastSeen := snap1.Snapshot.FromSeq
+
+			// Second subscriber keeps the watch alive while client1 disconnects.
+			_, sub2, err := client2.Subscribe(t.Context(), created.Channel)
+			require.NoError(t, err)
+			require.NoError(t, client1.Shutdown(t.Context()))
+
+			// Trigger a file change while client1 is disconnected and wait until client2 sees it.
+			changedPath := filepath.Join(dir, "missed.txt")
+			changedURI := wire.FileURI(changedPath)
+			require.NoError(t, os.WriteFile(changedPath, []byte("hello"), 0o644))
+			waitForChange(t, sub2, changedURI)
+
+			subs := []string{created.Channel}
+			if tc.includeFreshSess {
+				subs = append([]string{freshSessionURI}, subs...)
+			}
+			res, err := h.Dial(t).Reconnect(t.Context(), ahptest.ClientID, lastSeen, subs)
+			require.NoError(t, err)
+
+			replay, ok := res.Value.(*ahptypes.ReconnectReplayResult)
+			require.True(t, ok, "got %T", res.Value)
+			assert.True(t, watchActionsContainURI(t, replay.Actions, changedURI), "missed file change must be in replay actions")
+		})
 	}
 }

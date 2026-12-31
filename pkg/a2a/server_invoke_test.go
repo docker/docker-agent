@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -26,7 +27,6 @@ import (
 	"github.com/docker/docker-agent/pkg/a2a/pushsender"
 	dagent "github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
-	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/servesafety"
@@ -387,6 +387,9 @@ func startLiveTask(t *testing.T, dir string) *liveTask {
 	case <-time.After(10 * time.Second):
 		t.Fatal("tool never started")
 	}
+	// Wait until the SDK has persisted and pushed TASK_STATE_WORKING before
+	// returning so callers reading the task immediately never observe SUBMITTED.
+	waitPushState(t, received, a2a.TaskStateWorking)
 	return &liveTask{task: task, server: server, endpoint: endpoint, store: store, received: received, unblock: release}
 }
 
@@ -435,7 +438,7 @@ func TestServer_InFlightTaskFailedAfterRestart(t *testing.T) {
 // A second server on the same session DB must not recover, and so fail, the
 // tasks a live server is running.
 func TestRun_SecondServerOnSameSessionDBLeavesLiveTasks(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "DUMMY")
+	t.Parallel()
 
 	sessionDB := filepath.Join(t.TempDir(), "session.db")
 	live := startLiveTask(t, a2astore.DirFor(sessionDB))
@@ -443,20 +446,26 @@ func TestRun_SecondServerOnSameSessionDBLeavesLiveTasks(t *testing.T) {
 
 	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, "testdata/basic.yaml", "root", sessionDB, &config.RuntimeConfig{}, ln, RunOptions{PushAllowPrivateNetworks: true})
+		done <- Run(ctx, "testdata/basic.yaml", "root", sessionDB, offlineRuntimeConfig(), ln, RunOptions{PushAllowPrivateNetworks: true})
 	}()
 	select {
 	case err := <-done:
 		require.ErrorIs(t, err, a2astore.ErrInUse)
 	case <-time.After(10 * time.Second):
 		cancel()
-		require.NoError(t, <-done)
-		t.Fatal("second server started on a store in use")
+		select {
+		case err := <-done:
+			t.Fatalf("second server did not fail with ErrInUse within timeout (err=%v)", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("second server did not fail with ErrInUse or exit after cancel")
+		}
 	}
+	assert.NoFileExists(t, sessionDB, "second server must fail on in-use a2astore before opening SQLite session DB")
 
 	got, err := newA2AClient(t, live.endpoint).GetTask(t.Context(), &a2a.GetTaskRequest{ID: live.task.ID})
 	require.NoError(t, err)
@@ -521,66 +530,70 @@ func startInvokeServer(t *testing.T, tm *team.Team, store session.Store, safety 
 func TestServer_CompletesBeforeBackgroundAgentCleanup(t *testing.T) {
 	t.Parallel()
 
-	entered := make(chan struct{})
-	release := make(chan struct{})
-	var releaseOnce sync.Once
-	releaseCleanup := func() { releaseOnce.Do(func() { close(release) }) }
-	t.Cleanup(releaseCleanup)
-	hold := tools.Tool{
-		Name:        "hold",
-		Description: "test tool",
-		Parameters:  map[string]any{},
-		Handler: func(context.Context, tools.ToolCall, tools.Runtime) (*tools.ToolCallResult, error) {
-			close(entered)
-			<-release
-			return tools.ResultSuccess("released"), nil
-		},
-	}
-	worker := dagent.New("worker", "You work",
-		dagent.WithModel(&sequentialMockProvider{id: modelsdev.NewID("test", "worker"), streams: []chat.MessageStream{toolCallStream(hold.Name)}}),
-		dagent.WithTools(hold),
-	)
-	root := dagent.New("root", "You delegate",
-		dagent.WithModel(&dispatchingProvider{ready: entered}),
-		dagent.WithSubAgents(worker),
-		dagent.WithToolSets(agenttool.New()),
-	)
+	synctest.Test(t, func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		releaseCleanup := sync.OnceFunc(func() { close(release) })
+		t.Cleanup(releaseCleanup)
+		hold := tools.Tool{
+			Name:        "hold",
+			Description: "test tool",
+			Parameters:  map[string]any{},
+			Handler: func(context.Context, tools.ToolCall, tools.Runtime) (*tools.ToolCallResult, error) {
+				close(entered)
+				<-release
+				return tools.ResultSuccess("released"), nil
+			},
+		}
+		worker := dagent.New("worker", "You work",
+			dagent.WithModel(&sequentialMockProvider{id: modelsdev.NewID("test", "worker"), streams: []chat.MessageStream{toolCallStream(hold.Name)}}),
+			dagent.WithTools(hold),
+		)
+		root := dagent.New("root", "You delegate",
+			dagent.WithModel(&dispatchingProvider{ready: entered}),
+			dagent.WithSubAgents(worker),
+			dagent.WithToolSets(agenttool.New()),
+		)
 
-	approvals := newApprovalRegistry(t.Context(), false)
-	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	e, err := newServer(t.Context(), team.New(team.WithAgents(root, worker)), "test.yaml", "root",
-		session.NewInMemorySessionStore(), newTestTaskDeps(t),
-		servesafety.Resolved{Policy: session.SafetyPolicyAutonomous},
-		testWorkspaceRoot, ln.Addr().String(), RunOptions{approvals: approvals})
-	require.NoError(t, err)
-	go func() { _ = e.Server.Serve(ln) }()
-	t.Cleanup(func() { _ = e.Server.Close() })
+		approvals := newApprovalRegistry(t.Context(), false)
+		t.Cleanup(approvals.close)
+		e, err := newServer(t.Context(), team.New(team.WithAgents(root, worker)), "test.yaml", "root",
+			session.NewInMemorySessionStore(), newTestTaskDeps(t),
+			servesafety.Resolved{Policy: session.SafetyPolicyAutonomous},
+			testWorkspaceRoot, "127.0.0.1:0", RunOptions{approvals: approvals})
+		require.NoError(t, err)
+		client, err := a2aclient.NewFromEndpoints(t.Context(), []*a2a.AgentInterface{
+			a2a.NewAgentInterface("http://127.0.0.1/invoke", a2a.TransportProtocolJSONRPC),
+		}, a2aclient.WithJSONRPCTransport(&http.Client{Transport: echoRoundTripper{e: e}}))
+		require.NoError(t, err)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	got, err := newA2AClient(t, fmt.Sprintf("http://%s/invoke", ln.Addr())).SendMessage(ctx, &a2a.SendMessageRequest{
-		Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("dispatch")),
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		got, err := client.SendMessage(ctx, &a2a.SendMessageRequest{
+			Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("dispatch")),
+		})
+		require.NoError(t, err, "the task must not wait for the background agent's cleanup")
+		task, ok := got.(*a2a.Task)
+		require.True(t, ok)
+		require.Equal(t, a2a.TaskStateCompleted, task.Status.State)
+
+		shutdown := make(chan struct{})
+		go func() {
+			approvals.close()
+			close(shutdown)
+		}()
+		synctest.Wait()
+		select {
+		case <-shutdown:
+			t.Fatal("shutdown must wait for the background agent's cleanup")
+		default:
+		}
+		releaseCleanup()
+		synctest.Wait()
+		select {
+		case <-shutdown:
+		default:
+			t.Fatal("shutdown did not return once the cleanup finished")
+		}
 	})
-	require.NoError(t, err, "the task must not wait for the background agent's cleanup")
-	task, ok := got.(*a2a.Task)
-	require.True(t, ok)
-	require.Equal(t, a2a.TaskStateCompleted, task.Status.State)
-
-	shutdown := make(chan struct{})
-	go func() {
-		approvals.close()
-		close(shutdown)
-	}()
-	select {
-	case <-shutdown:
-		t.Fatal("shutdown must wait for the background agent's cleanup")
-	case <-time.After(100 * time.Millisecond):
-	}
-	releaseCleanup()
-	select {
-	case <-shutdown:
-	case <-time.After(5 * time.Second):
-		t.Fatal("shutdown did not return once the cleanup finished")
-	}
 }

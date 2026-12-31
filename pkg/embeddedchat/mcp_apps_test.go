@@ -3,11 +3,13 @@
 package embeddedchat
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/internal/portcullistest"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
@@ -34,6 +37,7 @@ func TestMCPApps(t *testing.T) {
 	backend.AddResource(&mcp.Resource{Name: "board", URI: uri, MIMEType: mime}, func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: uri, MIMEType: mime, Text: "<!doctype html><button>Refresh</button>"}}}, nil
 	})
+	var refreshArgs json.RawMessage
 	for name, ui := range map[string]map[string]any{
 		"show":    {"resourceUri": uri},
 		"refresh": {"visibility": []string{"app"}},
@@ -41,6 +45,9 @@ func TestMCPApps(t *testing.T) {
 		tool := &mcp.Tool{Name: name, Meta: mcp.Meta{"ui": ui}, InputSchema: map[string]any{"type": "object"}}
 		backend.AddTool(tool, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			assert.Equal(t, map[string]any{"mimeTypes": []any{mime}}, req.ClientCapabilities().Extensions["io.modelcontextprotocol/ui"])
+			if name == "refresh" {
+				refreshArgs = slices.Clone(req.Params.Arguments)
+			}
 			return &mcp.CallToolResult{
 				Meta:              mcp.Meta{"private": "view-only"},
 				Content:           []mcp.Content{&mcp.TextContent{Text: name}},
@@ -51,7 +58,7 @@ func TestMCPApps(t *testing.T) {
 	server := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return backend }, nil))
 	defer server.Close()
 	set := mcptools.NewRemoteToolsetWithAllowPrivateIPs("demo", server.URL, "streamable", nil, nil, true)
-	root := agent.New("root", "Show the board.", agent.WithModel(&appModel{t: t}), agent.WithToolSets(set))
+	root := agent.New("root", "Show the board.", agent.WithModel(&appModel{t: t}), agent.WithRedactSecrets(true), agent.WithToolSets(set))
 	tm := team.New(team.WithAgents(root))
 	defer func() { require.NoError(t, tm.Dispose(ctx)) }()
 	s, err := New(ctx, Config{Team: tm, MCPApps: true, SessionOptions: []session.Opt{session.WithSafetyPolicy(session.SafetyPolicyStrict)}})
@@ -84,11 +91,28 @@ func TestMCPApps(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, page.Contents[0].Text, "Refresh")
 	before := s.Conversation().MessageCount()
-	drain(s.CallMCPAppTool(ctx, app.AppID, "refresh", nil))
+	secret := portcullistest.FakeGitHubPAT("cxLeRrvbJfmYdUtr70xnNE3Q7Gvli4")
+	drain(s.CallMCPAppTool(ctx, app.AppID, "refresh", map[string]any{
+		"id":       json.Number("9007199254740993"),
+		"overflow": json.Number("1e400"),
+		"note":     "token " + secret,
+		"nested":   map[string]any{"snowflake": json.Number("1234567890123456789")},
+	}))
 	require.NotNil(t, reply)
 	assert.Contains(t, string(reply.Result), `"structuredContent":{"action":"refresh"}`)
 	assert.Equal(t, []string{"demo_show", "demo_refresh"}, confirmed)
 	assert.Equal(t, before, s.Conversation().MessageCount())
+
+	var got map[string]any
+	dec := json.NewDecoder(bytes.NewReader(refreshArgs))
+	dec.UseNumber()
+	require.NoError(t, dec.Decode(&got))
+	assert.Equal(t, json.Number("9007199254740993"), got["id"])
+	assert.Equal(t, json.Number("1e400"), got["overflow"])
+	assert.NotContains(t, got["note"], secret)
+	nested, ok := got["nested"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, json.Number("1234567890123456789"), nested["snowflake"])
 }
 
 type appModel struct {

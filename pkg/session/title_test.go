@@ -153,8 +153,8 @@ func TestStores_TitleOwnershipRefinementAndMigration(t *testing.T) {
 
 		// Stale UpdateSession must preserve manual title and version.
 		staleHandle.Title = "Stale Auto"
-		staleHandle.titleSource = TitleSourceAuto
-		staleHandle.titleVersion = 1
+		staleHandle.titleMeta.source = TitleSourceAuto
+		staleHandle.titleMeta.version = 1
 		require.NoError(t, store.UpdateSession(ctx, staleHandle))
 
 		got, err := store.GetSession(ctx, sess.ID)

@@ -205,60 +205,19 @@ remote MCP endpoints.
 
 ## Models, providers & routing
 
+Individual starter configs for built-in providers live alongside these examples
+— typically named `examples/<provider>.yaml`, with a few historical filenames
+linked directly from their provider pages (see the
+[Providers Overview](../docs/providers/overview/index.md) for the full list of
+built-in providers and credentials).
+
 | File | What it shows |
 |------|---------------|
 | [`custom_provider.yaml`](custom_provider.yaml) | Talking to any OpenAI-compatible endpoint via a custom provider. |
-| [`opencode-zen.yaml`](opencode-zen.yaml) | OpenCode Zen gateway (`opencode`). |
 | [`compose-secrets.yaml`](compose-secrets.yaml) | Reading API keys from Docker Compose / Swarm secrets. |
 | [`env_placeholders.yaml`](env_placeholders.yaml) | `${env.VAR}` substitution inside the YAML. |
 | [`model_env_substitution.yaml`](model_env_substitution.yaml) | `${env.VAR}` substitution in a model's `model` / `base_url`. |
-| [`api-route.yaml`](api-route.yaml) | API Route multi-model gateway provider. |
-| [`atlascloud.yaml`](atlascloud.yaml) | Atlas Cloud open-model host (`atlascloud`). |
-| [`popnow.yaml`](popnow.yaml) | PopNow multi-vendor model API (`popnow`). |
-| [`synap402.yaml`](synap402.yaml) | Synap402 OpenAI-compatible multi-model API (`synap402`). |
-| [`martllm.yaml`](martllm.yaml) | MartLLM OpenAI-compatible multi-model API (`martllm`). |
-| [`baseten.yaml`](baseten.yaml) | Baseten cloud provider. |
-| [`daoxe.yaml`](daoxe.yaml) | DaoXE multi-model gateway provider. |
-| [`opper.yaml`](opper.yaml) | Opper multi-model gateway provider. |
-| [`lunaroute.yaml`](lunaroute.yaml) | Lunaroute OpenAI-compatible provider. |
-| [`orcarouter.yaml`](orcarouter.yaml) | OrcaRouter multi-model gateway provider. |
-| [`ovhcloud.yaml`](ovhcloud.yaml) | OVHcloud AI Endpoints provider. |
-| [`runcrate.yaml`](runcrate.yaml) | Runcrate open-model host (`runcrate`). |
-| [`groq.yaml`](groq.yaml) | Groq fast-inference provider. |
-| [`fireworks.yaml`](fireworks.yaml) | Fireworks AI open-model inference (`fireworks-ai`). |
-| [`deepseek.yaml`](deepseek.yaml) | DeepSeek chat and reasoning provider. |
-| [`cerebras.yaml`](cerebras.yaml) | Cerebras fast-inference provider. |
-| [`together.yaml`](together.yaml) | Together AI open-model inference (`togetherai`). |
-| [`huggingface.yaml`](huggingface.yaml) | Hugging Face Inference Providers open-model router. |
-| [`moonshot.yaml`](moonshot.yaml) | Moonshot AI Kimi provider (`moonshotai`). |
-| [`nebius.yaml`](nebius.yaml) | Nebius Token Factory open-model inference (`nebius`). |
-| [`vercel.yaml`](vercel.yaml) | Vercel AI Gateway multi-provider router. |
-| [`cloudgpu.yaml`](cloudgpu.yaml) | CloudGPU OpenAI-compatible provider (`cloudgpu`). |
-| [`obscurify.yaml`](obscurify.yaml) | Obscurify.ai multi-model provider (`obscurify`). |
-| [`hopbase.yaml`](hopbase.yaml) | HopBase multi-model gateway (`hopbase`). |
-| [`straitly.yaml`](straitly.yaml) | Straitly multi-model gateway (`straitly`). |
-| [`morse.yaml`](morse.yaml) | Morse open-weight model provider (`morse`). |
-| [`uncensoredlabs.yaml`](uncensoredlabs.yaml) | UncensoredLabs standard and abliterated model provider (`uncensoredlabs`). |
-| [`infer.yaml`](infer.yaml) | Infer multi-model API with per-model routes (`infer`). |
-| [`trustedrouter.yaml`](trustedrouter.yaml) | TrustedRouter OpenAI-compatible router (`trustedrouter`). |
-| [`lunomi.yaml`](lunomi.yaml) | Lunomi 1M-context uncensored FP8 model provider (`lunomi`). |
-| [`droprouter.yaml`](droprouter.yaml) | DropRouter prepaid multi-model API (`droprouter`). |
-| [`nodecode.yaml`](nodecode.yaml) | Nodecode Cyber v1 security and coding model provider (`nodecode`). |
-| [`scrokroad.yaml`](scrokroad.yaml) | Scrokroad open-weight and uncensored model API (`scrokroad`). |
-| [`airub.yaml`](airub.yaml) | airub OpenAI-compatible API gateway (`airub`). |
-| [`fluence.yaml`](fluence.yaml) | Fluence Inference OpenAI-compatible API (`fluence`). |
-| [`gmicloud.yaml`](gmicloud.yaml) | GMI Cloud OpenAI-compatible inference API (`gmicloud`). |
-| [`inference.yaml`](inference.yaml) | Inference.net OpenAI-compatible multi-model provider (`inference`). |
-| [`bf16.yaml`](bf16.yaml) | bf16.ai 1M-context uncensored open-weight model provider (`bf16`). |
-| [`niceai.yaml`](niceai.yaml) | NiceAI OpenAI-compatible API gateway for Claude, GPT and Gemini models (`niceai`). |
-| [`hopscotch.yaml`](hopscotch.yaml) | Hopscotch OpenAI-compatible LLM router (`hopscotch`). |
-| [`sidehop.yaml`](sidehop.yaml) | Sidehop OpenAI-compatible open-weight and uncensored model API (`sidehop`). |
-| [`gutsverse.yaml`](gutsverse.yaml) | Guts Verse OpenAI-compatible multi-model API gateway (`gutsverse`). |
-| [`cloudflare-workers-ai.yaml`](cloudflare-workers-ai.yaml) | Cloudflare Workers AI edge-hosted open models. |
-| [`cloudflare-ai-gateway.yaml`](cloudflare-ai-gateway.yaml) | Cloudflare AI Gateway multi-provider router. |
-| [`grok.yaml`](grok.yaml) | xAI Grok model. |
 | [`chatgpt-images.yaml`](chatgpt-images.yaml) + [`chatgpt-images.png`](chatgpt-images.png) | ChatGPT image input with an attached sample image and automatic capability detection. |
-| [`github-copilot.yaml`](github-copilot.yaml) | GitHub Copilot models via OAuth device-flow. |
 | [`fallback_models.yaml`](fallback_models.yaml) | Automatic fallback to a secondary model when the primary fails. |
 | [`model_picker.yaml`](model_picker.yaml) | Lets the agent itself swap to a stronger model mid-conversation. |
 | [`per_tool_model_routing.yaml`](per_tool_model_routing.yaml) | Use a cheap/fast model to interpret tool results, the primary model for reasoning. |

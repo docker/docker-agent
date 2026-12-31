@@ -3,7 +3,6 @@ package agui
 import (
 	"context"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -26,9 +25,10 @@ func TestRun_ServesUntilCanceled(t *testing.T) {
 	ln := listen(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	dbPath := sqliteDBPath(t)
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, "testdata/basic.yaml", "", filepath.Join(t.TempDir(), "session.db"), testRuntimeConfig(), ln, RunOptions{AuthToken: "secret"})
+		done <- Run(ctx, "testdata/basic.yaml", "", dbPath, testRuntimeConfig(), ln, RunOptions{AuthToken: "secret"})
 	}()
 
 	post := func(token string) int {
@@ -58,7 +58,7 @@ func TestRun_ServesUntilCanceled(t *testing.T) {
 func TestRun_UnknownAgent(t *testing.T) {
 	t.Parallel()
 
-	err := Run(t.Context(), "testdata/basic.yaml", "missing", filepath.Join(t.TempDir(), "session.db"), testRuntimeConfig(), listen(t), RunOptions{})
+	err := Run(t.Context(), "testdata/basic.yaml", "missing", sqliteDBPath(t), testRuntimeConfig(), listen(t), RunOptions{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to get agent")
 }

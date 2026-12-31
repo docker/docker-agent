@@ -9,6 +9,7 @@ import (
 )
 
 func TestInstructionContextUnavailableReadKeepsCurrentValue(t *testing.T) {
+	t.Parallel()
 	sess := New()
 	sess.PrepareInstructionContext([]InstructionSource{{Key: "core/value", Content: "known", Available: true}})
 
@@ -18,6 +19,7 @@ func TestInstructionContextUnavailableReadKeepsCurrentValue(t *testing.T) {
 }
 
 func TestInstructionContextPersistsInSQLite(t *testing.T) {
+	t.Parallel()
 	store, err := newSQLiteStoreForTest(t, filepath.Join(t.TempDir(), "sessions.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
@@ -38,6 +40,7 @@ func TestInstructionContextPersistsInSQLite(t *testing.T) {
 }
 
 func TestInstructionContextEmptySnapshotReloadAllowsLaterUpdates(t *testing.T) {
+	t.Parallel()
 	store, err := newSQLiteStoreForTest(t, filepath.Join(t.TempDir(), "sessions.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })

@@ -281,7 +281,9 @@ func TestTodoListDeleteRollback(t *testing.T) {
 
 func TestTodoListSQLiteDeletionWithoutForeignKeys(t *testing.T) {
 	t.Parallel()
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "sessions.db"))
+	path := filepath.Join(t.TempDir(), "sessions.db")
+	seedSQLiteDBForTest(t, path)
+	db, err := sql.Open("sqlite", path)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	store, err := NewSQLiteSessionStoreFromDB(t.Context(), db)

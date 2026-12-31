@@ -1,5 +1,7 @@
 {
   "name": "moonshotai",
+  "display_name": "Moonshot AI",
+  "docs_slug": "moonshot",
   "api_type": "openai",
   "base_url": "https://api.moonshot.ai/v1",
   "default_model": "kimi-k3",

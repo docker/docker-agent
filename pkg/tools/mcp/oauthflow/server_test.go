@@ -81,13 +81,12 @@ func newTestTransport(t *testing.T) *http.Transport {
 func TestRequestAuthorizationCodeSuccess(t *testing.T) {
 	t.Parallel()
 	client := &http.Client{Transport: newTestTransport(t), Timeout: 5 * time.Second}
-	var address CallbackAddress
+	listen, listener := captureCallbackListener(t)
 	code, state, err := requestAuthorizationCode(t.Context(), 0, func(ctx context.Context, bound CallbackAddress) (AuthorizationRequest, error) {
-		address = bound
 		require.Positive(t, bound.Port())
 		require.Equal(t, fmt.Sprintf("https://proxy/cb?port=%d", bound.Port()), bound.ResolveRedirectURI("https://proxy/cb?port=${callbackPort}"))
 		return AuthorizationRequest{URL: bound.RedirectURI() + "?code=authcode&state=expected", State: "expected"}, nil
-	}, (&net.ListenConfig{}).Listen, func(ctx context.Context, authURL string) error {
+	}, listen, func(ctx context.Context, authURL string) error {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, authURL, http.NoBody)
 		require.NoError(t, err)
 		response, err := client.Do(req)
@@ -102,7 +101,7 @@ func TestRequestAuthorizationCodeSuccess(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "authcode", code)
 	assert.Equal(t, "expected", state)
-	assertCallbackPortReleased(t, address)
+	assertCallbackListenerClosed(t, listener())
 }
 
 func TestRequestAuthorizationCodeOccupiedPort(t *testing.T) {
@@ -126,9 +125,8 @@ func TestRequestAuthorizationCodeFailuresReleasePort(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			want := errors.New(kind)
-			var address CallbackAddress
-			_, _, err := requestAuthorizationCode(ctx, 0, func(_ context.Context, bound CallbackAddress) (AuthorizationRequest, error) {
-				address = bound
+			listen, listener := captureCallbackListener(t)
+			_, _, err := requestAuthorizationCode(ctx, 0, func(context.Context, CallbackAddress) (AuthorizationRequest, error) {
 				if kind == "prepare" {
 					return AuthorizationRequest{}, want
 				}
@@ -137,7 +135,7 @@ func TestRequestAuthorizationCodeFailuresReleasePort(t *testing.T) {
 					state = ""
 				}
 				return AuthorizationRequest{URL: "https://auth.example/", State: state}, nil
-			}, (&net.ListenConfig{}).Listen, func(context.Context, string) error {
+			}, listen, func(context.Context, string) error {
 				if kind == "browser" {
 					return want
 				}
@@ -152,7 +150,7 @@ func TestRequestAuthorizationCodeFailuresReleasePort(t *testing.T) {
 			default:
 				require.ErrorIs(t, err, want)
 			}
-			assertCallbackPortReleased(t, address)
+			assertCallbackListenerClosed(t, listener())
 		})
 	}
 }
@@ -248,7 +246,6 @@ func TestRequestAuthorizationCodeServeFailureCancelsPrepare(t *testing.T) {
 	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = listener.Close() })
-	address := CallbackAddress{port: listener.Addr().(*net.TCPAddr).Port}
 	_, _, err = requestAuthorizationCode(t.Context(), 0, func(ctx context.Context, _ CallbackAddress) (AuthorizationRequest, error) {
 		require.NoError(t, listener.Close())
 		<-ctx.Done()
@@ -258,14 +255,28 @@ func TestRequestAuthorizationCodeServeFailureCancelsPrepare(t *testing.T) {
 		return nil
 	}, time.Second)
 	require.ErrorContains(t, err, "callback server failed")
-	assertCallbackPortReleased(t, address)
+	assertCallbackListenerClosed(t, listener)
 }
 
-func assertCallbackPortReleased(t *testing.T, address CallbackAddress) {
+func captureCallbackListener(t *testing.T) (callbackListen, func() net.Listener) {
 	t.Helper()
-	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", fmt.Sprintf("127.0.0.1:%d", address.Port()))
-	require.NoError(t, err, "callback port remains bound")
-	require.NoError(t, listener.Close())
+	var listener net.Listener
+	listen := func(ctx context.Context, network, address string) (net.Listener, error) {
+		l, err := (&net.ListenConfig{}).Listen(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		t.Cleanup(func() { _ = l.Close() })
+		listener = l
+		return l, nil
+	}
+	return listen, func() net.Listener { return listener }
+}
+
+func assertCallbackListenerClosed(t *testing.T, listener net.Listener) {
+	t.Helper()
+	require.NotNil(t, listener, "callback listener was not bound")
+	require.ErrorIs(t, listener.Close(), net.ErrClosed, "callback listener remains open")
 }
 
 func TestRequestAuthorizationCodeConcurrentRuns(t *testing.T) {
@@ -303,9 +314,8 @@ func TestRequestAuthorizationCodeConcurrentRuns(t *testing.T) {
 func TestRequestAuthorizationCodeForcesIdleConnectionClosed(t *testing.T) {
 	t.Parallel()
 	var conn net.Conn
-	var address CallbackAddress
+	listen, listener := captureCallbackListener(t)
 	_, _, err := requestAuthorizationCode(t.Context(), 0, func(ctx context.Context, bound CallbackAddress) (AuthorizationRequest, error) {
-		address = bound
 		var err error
 		conn, err = (&net.Dialer{}).DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", bound.Port()))
 		if err != nil {
@@ -316,7 +326,7 @@ func TestRequestAuthorizationCodeForcesIdleConnectionClosed(t *testing.T) {
 			return AuthorizationRequest{}, err
 		}
 		return AuthorizationRequest{URL: "https://auth.example", State: "expected"}, nil
-	}, (&net.ListenConfig{}).Listen, func(context.Context, string) error { return errors.New("browser failed") }, 20*time.Millisecond)
+	}, listen, func(context.Context, string) error { return errors.New("browser failed") }, 20*time.Millisecond)
 	require.ErrorContains(t, err, "browser failed")
 	require.NotNil(t, conn)
 	defer conn.Close()
@@ -326,7 +336,7 @@ func TestRequestAuthorizationCodeForcesIdleConnectionClosed(t *testing.T) {
 	if timeout, ok := errors.AsType[net.Error](err); ok {
 		require.False(t, timeout.Timeout(), "forced close left the connection open")
 	}
-	assertCallbackPortReleased(t, address)
+	assertCallbackListenerClosed(t, listener())
 }
 
 func TestRequestAuthorizationCodeWaitsForResponseWrite(t *testing.T) {
@@ -411,10 +421,9 @@ func TestRequestAuthorizationCodeCanceledTransferredListener(t *testing.T) {
 	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = listener.Close() })
-	address := CallbackAddress{port: listener.Addr().(*net.TCPAddr).Port}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	_, _, err = RequestAuthorizationCodeOnListenerForTesting(ctx, listener, nil)
 	require.ErrorIs(t, err, context.Canceled)
-	assertCallbackPortReleased(t, address)
+	assertCallbackListenerClosed(t, listener)
 }

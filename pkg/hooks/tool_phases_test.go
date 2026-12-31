@@ -12,7 +12,7 @@ import (
 // failingHandlerRegistry returns a registry whose "fail" hook type
 // reports the given handler outcome.
 func failingHandlerRegistry(res HandlerResult, err error) *Registry {
-	registry := NewRegistry()
+	registry := stdoutCommandRegistry()
 	registry.Register("fail", func(HandlerEnv, Hook) (Handler, error) {
 		return pipelineHandlerFunc(func(context.Context, []byte) (HandlerResult, error) {
 			return res, err
@@ -24,7 +24,7 @@ func failingHandlerRegistry(res HandlerResult, err error) *Registry {
 func TestToolInputTransformComposesPatchesAndKeepsInputEventName(t *testing.T) {
 	t.Parallel()
 
-	registry := NewRegistry()
+	registry := stdoutCommandRegistry()
 	require.NoError(t, registry.RegisterBuiltin("append", func(_ context.Context, in *Input, args []string) (*Output, error) {
 		assert.Equal(t, EventToolInputTransform, in.HookEventName)
 		return &Output{HookSpecificOutput: &HookSpecificOutput{
@@ -34,7 +34,7 @@ func TestToolInputTransformComposesPatchesAndKeepsInputEventName(t *testing.T) {
 	exec := NewExecutorWithRegistry(&Config{ToolInputTransform: []MatcherConfig{
 		{Matcher: "other", Hooks: []Hook{{Type: HookTypeCommand, Command: "exit 2"}}},
 		{Matcher: "shell", Hooks: []Hook{
-			{Type: HookTypeCommand, Command: `echo '{"hook_specific_output":{"updated_input":{"cmd":"ls"}}}'`},
+			{Type: HookTypeCommand, Command: `{"hook_specific_output":{"updated_input":{"cmd":"ls"}}}`},
 			{Type: HookTypeBuiltin, Command: "append", Args: []string{" -l"}},
 		}},
 		{Matcher: "*", Hooks: []Hook{{Type: HookTypeBuiltin, Command: "append", Args: []string{" -h"}}}},
@@ -71,7 +71,7 @@ func TestToolInputTransformFailurePolicy(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			exec := pipelineTestExecutor(t, EventToolInputTransform, []Hook{
-				{Type: HookTypeCommand, Command: `echo '{"hook_specific_output":{"updated_input":{"cmd":"first"}}}'`},
+				{Type: HookTypeCommand, Command: `{"hook_specific_output":{"updated_input":{"cmd":"first"}}}`},
 				{Type: "fail", Command: "fail", OnError: tc.onError},
 			}, failingHandlerRegistry(tc.result, tc.err))
 
@@ -181,7 +181,7 @@ func TestToolGuardFailsClosed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			exec := pipelineTestExecutor(t, EventToolGuard, []Hook{
-				{Type: HookTypeCommand, Command: `echo '{"hook_specific_output":{"permission_decision":"allow","permission_decision_reason":"fine"}}'`},
+				{Type: HookTypeCommand, Command: `{"hook_specific_output":{"permission_decision":"allow","permission_decision_reason":"fine"}}`},
 				{Type: "fail", Command: "fail", OnError: tc.onError},
 			}, failingHandlerRegistry(tc.result, tc.err))
 

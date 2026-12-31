@@ -5,11 +5,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -270,6 +270,24 @@ func (s releasedPushSender) SendPush(ctx context.Context, cfg *a2a.PushConfig, e
 	return s.Sender.SendPush(ctx, cfg, event)
 }
 
+type gatedPushSender struct {
+	received    chan<- a2a.Event
+	failedSeen  chan<- struct{}
+	releasePush <-chan struct{}
+}
+
+func (s gatedPushSender) SendPush(_ context.Context, _ *a2a.PushConfig, event a2a.Event) error {
+	if pushState(event) == a2a.TaskStateFailed {
+		select {
+		case s.failedSeen <- struct{}{}:
+		default:
+		}
+		<-s.releasePush
+	}
+	s.received <- event
+	return nil
+}
+
 // Shutdown landing between the park and the persisted INPUT_REQUIRED still
 // fails the task and enqueues its webhook before close returns, which is when
 // Run closes the webhook sender and the task store.
@@ -286,78 +304,109 @@ func TestServer_ToolApproval_ShutdownDuringPauseHandoff(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			var executions atomic.Int32
-			deps := newTestTaskDeps(t)
-			gate := &releasedDeps{}
-			deps.tasks = releasedTaskStore{Store: deps.tasks, deps: gate}
-			deps.pushSender = releasedPushSender{Sender: deps.pushSender, deps: gate}
-			// The registry shuts down while the HTTP server keeps serving the task.
-			reg := newApprovalRegistry(t.Context(), true)
-			paused := make(chan a2a.TaskID, 1)
-			release := make(chan struct{})
-			reg.hook = func(point approvalHookPoint, id a2a.TaskID) {
-				if point == tc.at {
-					paused <- id
-					<-release
+			synctest.Test(t, func(t *testing.T) {
+				var executions atomic.Int32
+				received := make(chan a2a.Event, 16)
+				failedSeen := make(chan struct{}, 1)
+				releasePush := make(chan struct{})
+				releasePushOnce := sync.OnceFunc(func() { close(releasePush) })
+				t.Cleanup(releasePushOnce)
+				gate := &releasedDeps{}
+				deps := taskDeps{
+					tasks:       releasedTaskStore{Store: taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{Authenticator: a2asrv.NewTaskStoreAuthenticator()}), deps: gate},
+					pushConfigs: push.NewInMemoryStore(),
+					pushSender: releasedPushSender{
+						Sender: gatedPushSender{received: received, failedSeen: failedSeen, releasePush: releasePush},
+						deps:   gate,
+					},
 				}
-			}
-			client, _ := startApprovalServerWith(t, t.Context(), approvalTeam(&executions), session.NewInMemorySessionStore(), deps, RunOptions{ToolApproval: true, approvals: reg})
-
-			received := make(chan a2a.Event, 16)
-			webhook := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-				var sr a2a.StreamResponse
-				if assert.NoError(t, json.NewDecoder(r.Body).Decode(&sr)) {
-					received <- sr.Event
+				// The registry shuts down while the HTTP server keeps serving the task.
+				reg := newApprovalRegistry(t.Context(), true)
+				t.Cleanup(reg.close)
+				paused := make(chan a2a.TaskID, 1)
+				release := make(chan struct{})
+				releaseOnce := sync.OnceFunc(func() { close(release) })
+				t.Cleanup(releaseOnce)
+				reg.hook = func(point approvalHookPoint, id a2a.TaskID) {
+					if point == tc.at {
+						paused <- id
+						<-release
+					}
 				}
-			}))
-			t.Cleanup(webhook.Close)
-			go func() {
-				_, _ = client.SendMessage(context.WithoutCancel(t.Context()), &a2a.SendMessageRequest{
-					Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("run the tool")),
-					Config:  &a2a.SendMessageConfig{PushConfig: &a2a.PushConfig{URL: webhook.URL, Token: "tok"}},
-				})
-			}()
-			var taskID a2a.TaskID
-			select {
-			case taskID = <-paused:
-			case <-time.After(10 * time.Second):
-				t.Fatal("the run did not reach the pause")
-			}
+				client := newInProcessApprovalClientWith(t, t.Context(), approvalTeam(&executions), session.NewInMemorySessionStore(), deps, RunOptions{ToolApproval: true, approvals: reg})
 
-			closed := make(chan struct{})
-			go func() {
-				reg.close()
-				close(closed)
-			}()
-			select {
-			case <-reg.done:
-			case <-time.After(10 * time.Second):
-				t.Fatal("shutdown did not release the parked runs")
-			}
-			select {
-			case <-closed:
-				t.Fatal("shutdown returned while the pause was still being handed off")
-			case <-time.After(50 * time.Millisecond):
-			}
-			close(release)
-			select {
-			case <-closed:
-			case <-time.After(10 * time.Second):
-				t.Fatal("shutdown did not stop the runtime")
-			}
-			gate.released.Store(true)
+				sendDone := make(chan struct{})
+				go func() {
+					defer close(sendDone)
+					_, _ = client.SendMessage(context.WithoutCancel(t.Context()), &a2a.SendMessageRequest{
+						Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("run the tool")),
+						Config:  &a2a.SendMessageConfig{PushConfig: &a2a.PushConfig{URL: "https://webhook.example/hook", Token: "tok"}},
+					})
+				}()
+				var taskID a2a.TaskID
+				select {
+				case taskID = <-paused:
+				case <-time.After(10 * time.Second):
+					t.Fatal("the run did not reach the pause")
+				}
 
-			// No polling: Run closes the sender and the store right after close.
-			assert.Equal(t, int32(1), gate.writes.Load(), "the task must be failed before shutdown returns")
-			assert.Equal(t, int32(1), gate.pushes.Load(), "the failure webhook must be enqueued before shutdown returns")
-			ctx, _ := a2asrv.NewCallContext(t.Context(), nil)
-			stored, err := deps.tasks.Get(ctx, taskID)
-			require.NoError(t, err)
-			assert.Equal(t, a2a.TaskStateFailed, stored.Task.Status.State, "the task must not stay waiting for an approval nobody can resume")
-			assert.Equal(t, approvalShutdownReason, statusText(stored.Task))
-			waitPushState(t, received, a2a.TaskStateFailed)
-			assert.Zero(t, gate.late.Load(), "nothing may reach the task store or the webhook sender after shutdown")
-			assert.Zero(t, executions.Load())
+				var writesAtClose, pushesAtClose int32
+				closed := make(chan struct{})
+				go func() {
+					reg.close()
+					gate.released.Store(true)
+					writesAtClose = gate.writes.Load()
+					pushesAtClose = gate.pushes.Load()
+					close(closed)
+				}()
+				synctest.Wait()
+				select {
+				case <-reg.done:
+				default:
+					t.Fatal("shutdown did not release the parked runs")
+				}
+				select {
+				case <-closed:
+					t.Fatal("shutdown returned while the pause was still being handed off")
+				default:
+				}
+				releaseOnce()
+				synctest.Wait()
+				select {
+				case <-failedSeen:
+				default:
+					t.Fatal("the failure webhook was not reached during handoff")
+				}
+				select {
+				case <-closed:
+					t.Fatal("shutdown returned before the failure webhook completed")
+				default:
+				}
+				releasePushOnce()
+				synctest.Wait()
+				select {
+				case <-closed:
+				default:
+					t.Fatal("shutdown did not stop the runtime")
+				}
+				select {
+				case <-sendDone:
+				default:
+					t.Fatal("SendMessage goroutine did not exit")
+				}
+
+				// No polling: Run closes the sender and the store right after close.
+				assert.Equal(t, int32(1), writesAtClose, "the task must be failed before shutdown returns")
+				assert.Equal(t, int32(1), pushesAtClose, "the failure webhook must be enqueued before shutdown returns")
+				ctx, _ := a2asrv.NewCallContext(t.Context(), nil)
+				stored, err := deps.tasks.Get(ctx, taskID)
+				require.NoError(t, err)
+				assert.Equal(t, a2a.TaskStateFailed, stored.Task.Status.State, "the task must not stay waiting for an approval nobody can resume")
+				assert.Equal(t, approvalShutdownReason, statusText(stored.Task))
+				waitPushState(t, received, a2a.TaskStateFailed)
+				assert.Zero(t, gate.late.Load(), "nothing may reach the task store or the webhook sender after shutdown")
+				assert.Zero(t, executions.Load())
+			})
 		})
 	}
 }
@@ -698,7 +747,7 @@ func TestServer_ToolApproval_RawArgsNotCarriedToNextPause(t *testing.T) {
 func TestServer_ToolApproval_ApproveToolSurvivesRestart(t *testing.T) {
 	t.Parallel()
 
-	dbPath := filepath.Join(t.TempDir(), "sessions.db")
+	dbPath := newTestSessionDB(t)
 	openStore := func() session.Store {
 		store, err := sqlitestore.New(t.Context(), dbPath)
 		require.NoError(t, err)
@@ -851,100 +900,124 @@ func TestServer_ToolApproval_CancelAfterPublishReportsCanceled(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-			defer cancel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+				defer cancel()
 
-			var executions atomic.Int32
-			reg := newApprovalRegistry(t.Context(), true)
-			paused := make(chan a2a.TaskID, 1)
-			release := make(chan struct{})
-			releaseOnce := sync.OnceFunc(func() { close(release) })
-			var client *a2aclient.Client
-			var pending atomic.Pointer[pausedRun]
-			reg.hook = func(point approvalHookPoint, id a2a.TaskID) {
-				switch point {
-				case hookAfterFinalEvent:
-					paused <- id
-					<-release
-				case hookBeforeCancelEvent:
-					if tc.callers > 1 {
-						assert.Eventually(t, func() bool {
-							reg.mu.Lock()
-							defer reg.mu.Unlock()
-							return reg.cancelCalls[id] == tc.callers
-						}, 10*time.Second, time.Millisecond)
-						// a2a-go joins them to this cancellation without a signal.
-						time.Sleep(50 * time.Millisecond) //nolint:forbidigo // no observable join point
-					}
-					if !tc.pipeClosed {
-						// The execution keeps its pipe until the cancel event is written
-						// (hookAfterCancelEvent): a2a-go reports INPUT_REQUIRED.
-						return
-					}
-					releaseOnce()
-					// a2a-go answers a follow-up with "cancelation is in progress"
-					// only once the execution is gone and its pipe closed.
-					run := pending.Load()
-					reply := answerToolCall(&a2a.Task{ID: id, ContextID: run.contextID}, run.callID, map[string]any{"decision": "approve"})
-					assert.Eventually(t, func() bool {
-						_, err := client.SendMessage(ctx, &a2a.SendMessageRequest{Message: reply})
-						return err != nil && strings.Contains(err.Error(), "cancelation is in progress")
-					}, 10*time.Second, 5*time.Millisecond)
-				case hookAfterCancelEvent:
-					if !tc.pipeClosed {
-						releaseOnce()
+				var executions atomic.Int32
+				reg := newApprovalRegistry(t.Context(), true)
+				t.Cleanup(reg.close)
+				paused := make(chan a2a.TaskID, 1)
+				release := make(chan struct{})
+				releaseOnce := sync.OnceFunc(func() { close(release) })
+				t.Cleanup(releaseOnce)
+				cancelEntered := make(chan struct{}, 1)
+				releaseCancel := make(chan struct{})
+				releaseCancelOnce := sync.OnceFunc(func() { close(releaseCancel) })
+				t.Cleanup(releaseCancelOnce)
+
+				reg.hook = func(point approvalHookPoint, id a2a.TaskID) {
+					switch point {
+					case hookAfterFinalEvent:
+						paused <- id
+						<-release
+					case hookBeforeCancelEvent:
+						select {
+						case cancelEntered <- struct{}{}:
+						default:
+						}
+						<-releaseCancel
+					case hookAfterCancelEvent:
+						if !tc.pipeClosed {
+							releaseOnce()
+						}
 					}
 				}
-			}
-			client, _ = startApprovalServer(t, approvalTeam(&executions), session.NewInMemorySessionStore(), RunOptions{ToolApproval: true, approvals: reg})
+				client := newInProcessApprovalClient(t, t.Context(), approvalTeam(&executions), session.NewInMemorySessionStore(), RunOptions{ToolApproval: true, approvals: reg})
 
-			go func() {
-				_, _ = client.SendMessage(context.WithoutCancel(t.Context()), &a2a.SendMessageRequest{
-					Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("run the tool")),
-				})
-			}()
-			var taskID a2a.TaskID
-			select {
-			case taskID = <-paused:
-			case <-ctx.Done():
-				t.Fatal("the run did not publish INPUT_REQUIRED")
-			}
-			run, ok := reg.pending(taskID)
-			require.True(t, ok)
-			pending.Store(run)
-			require.Eventually(t, func() bool {
-				_, err := client.GetTask(ctx, &a2a.GetTaskRequest{ID: taskID})
-				return err == nil
-			}, 10*time.Second, 5*time.Millisecond)
-
-			type result struct {
-				task *a2a.Task
-				err  error
-			}
-			results := make(chan result, tc.callers)
-			for range tc.callers {
+				sendDone := make(chan struct{})
 				go func() {
-					task, err := client.CancelTask(ctx, &a2a.CancelTaskRequest{ID: taskID})
-					results <- result{task, err}
+					defer close(sendDone)
+					_, _ = client.SendMessage(context.WithoutCancel(t.Context()), &a2a.SendMessageRequest{
+						Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("run the tool")),
+					})
 				}()
-			}
-			for range tc.callers {
-				res := <-results
-				require.NoError(t, res.err, "every cancel request canceled the task")
-				assert.Equal(t, a2a.TaskStateCanceled, res.task.Status.State)
-				assert.Equal(t, taskID, res.task.ID)
-			}
+				var taskID a2a.TaskID
+				select {
+				case taskID = <-paused:
+				case <-ctx.Done():
+					t.Fatal("the run did not publish INPUT_REQUIRED")
+				}
+				synctest.Wait()
+				run, ok := reg.pending(taskID)
+				require.True(t, ok)
+				_, err := client.GetTask(ctx, &a2a.GetTaskRequest{ID: taskID})
+				require.NoError(t, err)
 
-			got, err := client.GetTask(ctx, &a2a.GetTaskRequest{ID: taskID})
-			require.NoError(t, err)
-			assert.Equal(t, a2a.TaskStateCanceled, got.Status.State)
-			_, parked := reg.pending(taskID)
-			assert.False(t, parked)
-			reg.mu.Lock()
-			assert.Empty(t, reg.canceled, "the fallback is dropped once its requests end")
-			assert.Empty(t, reg.cancelCalls)
-			reg.mu.Unlock()
-			assert.Zero(t, executions.Load())
+				type result struct {
+					task *a2a.Task
+					err  error
+				}
+				results := make(chan result, tc.callers)
+				for range tc.callers {
+					go func() {
+						task, err := client.CancelTask(ctx, &a2a.CancelTaskRequest{ID: taskID})
+						results <- result{task, err}
+					}()
+				}
+				select {
+				case <-cancelEntered:
+				case <-ctx.Done():
+					t.Fatal("cancel did not reach hookBeforeCancelEvent")
+				}
+				synctest.Wait()
+				reg.mu.Lock()
+				assert.Equal(t, tc.callers, reg.cancelCalls[taskID])
+				reg.mu.Unlock()
+
+				if tc.pipeClosed {
+					releaseOnce()
+					synctest.Wait()
+					select {
+					case <-sendDone:
+					default:
+						t.Fatal("SendMessage did not exit before releasing cancel")
+					}
+					// a2a-go answers a follow-up with "cancelation is in progress"
+					// only once the execution is gone and its pipe closed.
+					reply := answerToolCall(&a2a.Task{ID: taskID, ContextID: run.contextID}, run.callID, map[string]any{"decision": "approve"})
+					_, err := client.SendMessage(ctx, &a2a.SendMessageRequest{Message: reply})
+					require.ErrorContains(t, err, "cancelation is in progress")
+				}
+				releaseCancelOnce()
+
+				for range tc.callers {
+					select {
+					case res := <-results:
+						require.NoError(t, res.err, "every cancel request canceled the task")
+						assert.Equal(t, a2a.TaskStateCanceled, res.task.Status.State)
+						assert.Equal(t, taskID, res.task.ID)
+					case <-ctx.Done():
+						t.Fatal("timed out waiting for cancel result")
+					}
+				}
+				select {
+				case <-sendDone:
+				case <-ctx.Done():
+					t.Fatal("SendMessage goroutine did not exit")
+				}
+
+				got, err := client.GetTask(ctx, &a2a.GetTaskRequest{ID: taskID})
+				require.NoError(t, err)
+				assert.Equal(t, a2a.TaskStateCanceled, got.Status.State)
+				_, parked := reg.pending(taskID)
+				assert.False(t, parked)
+				reg.mu.Lock()
+				assert.Empty(t, reg.canceled, "the fallback is dropped once its requests end")
+				assert.Empty(t, reg.cancelCalls)
+				reg.mu.Unlock()
+				assert.Zero(t, executions.Load())
+			})
 		})
 	}
 }

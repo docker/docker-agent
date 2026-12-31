@@ -18,7 +18,8 @@ import (
 func (r *chatRunner) onElicitation(e *runtime.ElicitationRequestEvent) {
 	request, in, err := translate.InputRequest(e)
 	r.mu.Lock()
-	running := r.active != nil
+	run := r.active
+	running := run != nil && !run.cancelled && r.runs[run.id] == run
 	if err == nil && running {
 		r.inputs[request.Id] = in
 	}
@@ -27,7 +28,7 @@ func (r *chatRunner) onElicitation(e *runtime.ElicitationRequestEvent) {
 		_ = r.chat.AnswerElicitation(r.ctx, e.ElicitationID, tools.ElicitationActionDecline, nil)
 		return
 	}
-	r.publish(r.uri, ahptypes.StateAction{Value: &ahptypes.ChatInputRequestedAction{
+	r.publishRun(run, ahptypes.StateAction{Value: &ahptypes.ChatInputRequestedAction{
 		Type: ahptypes.ActionTypeChatInputRequested, Request: request,
 	}})
 }

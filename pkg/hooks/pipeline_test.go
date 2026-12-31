@@ -18,7 +18,7 @@ import (
 func TestPipelineToolInputPatchesCompose(t *testing.T) {
 	t.Parallel()
 
-	registry := NewRegistry()
+	registry := stdoutCommandRegistry()
 	require.NoError(t, registry.RegisterBuiltin("append", func(_ context.Context, in *Input, args []string) (*Output, error) {
 		assert.Equal(t, "work", in.ToolInput["cwd"])
 		return &Output{HookSpecificOutput: &HookSpecificOutput{
@@ -28,7 +28,7 @@ func TestPipelineToolInputPatchesCompose(t *testing.T) {
 	exec := NewExecutorWithRegistry(&Config{PreToolUse: []MatcherConfig{
 		{Matcher: "other", Hooks: []Hook{{Type: HookTypeCommand, Command: "exit 2"}}},
 		{Matcher: "shell", Hooks: []Hook{
-			{Type: HookTypeCommand, Command: `echo '{"hook_specific_output":{"updated_input":{"cmd":"ls"}}}'`},
+			{Type: HookTypeCommand, Command: `{"hook_specific_output":{"updated_input":{"cmd":"ls"}}}`},
 			{Type: HookTypeBuiltin, Command: "append", Args: []string{" -l"}},
 		}},
 		{Matcher: "*", Hooks: []Hook{{Type: HookTypeBuiltin, Command: "append", Args: []string{" -h"}}}},
@@ -44,10 +44,40 @@ func TestPipelineToolInputPatchesCompose(t *testing.T) {
 	assert.Equal(t, original, in.ToolInput)
 }
 
+func TestPipelineCommandHookPatchPreservesLargeNestedInteger(t *testing.T) {
+	t.Parallel()
+
+	exec := NewExecutorWithRegistry(&Config{PreToolUse: []MatcherConfig{
+		{Matcher: "demo", Hooks: []Hook{
+			{Type: HookTypeCommand, Command: `echo '{"hook_specific_output":{"updated_input":{"nested":{"snowflake":1234567890123456789,"ids":[9007199254740993],"note":"rewritten"}}}}'`},
+		}},
+	}}, t.TempDir(), nil, NewRegistry())
+
+	in := &Input{
+		ToolName: "demo",
+		ToolInput: map[string]any{
+			"id":     json.Number("9007199254740995"),
+			"nested": map[string]any{"snowflake": json.Number("1234567890123456789"), "ids": []any{json.Number("9007199254740993")}, "note": "original"},
+		},
+	}
+
+	result, err := exec.Dispatch(t.Context(), EventPreToolUse, in)
+	require.NoError(t, err)
+	assert.True(t, result.Allowed)
+	require.NotNil(t, result.ModifiedInput)
+
+	assert.Equal(t, json.Number("9007199254740995"), result.ModifiedInput["id"])
+	nested, ok := result.ModifiedInput["nested"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "rewritten", nested["note"])
+	assert.Equal(t, json.Number("1234567890123456789"), nested["snowflake"])
+	assert.Equal(t, []any{json.Number("9007199254740993")}, nested["ids"])
+}
+
 func TestPipelineMessagesCompose(t *testing.T) {
 	t.Parallel()
 
-	registry := NewRegistry()
+	registry := stdoutCommandRegistry()
 	require.NoError(t, registry.RegisterBuiltin("append", func(_ context.Context, in *Input, args []string) (*Output, error) {
 		in.Messages[0].Content += args[0]
 		return &Output{HookSpecificOutput: &HookSpecificOutput{UpdatedMessages: in.Messages}}, nil
@@ -58,7 +88,7 @@ func TestPipelineMessagesCompose(t *testing.T) {
 	}))
 	exec := NewExecutorWithRegistry(&Config{BeforeLLMCall: []Hook{
 		{Type: HookTypeBuiltin, Command: "append", Args: []string{"-a"}},
-		{Type: HookTypeCommand, Command: "echo '{}'"},
+		{Type: HookTypeCommand, Command: "{}"},
 		{Type: HookTypeBuiltin, Command: "append", Args: []string{"-b"}},
 		{Type: HookTypeBuiltin, Command: "empty"},
 	}}, t.TempDir(), nil, registry)
@@ -85,7 +115,7 @@ func TestPipelineToolResponseComposesAndPreservesEmptyRewrite(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			registry := NewRegistry()
+			registry := stdoutCommandRegistry()
 			require.NoError(t, registry.RegisterBuiltin("rewrite", func(_ context.Context, in *Input, _ []string) (*Output, error) {
 				assert.Equal(t, "first", in.ToolResponse)
 				updated := in.ToolResponse.(string) + "-second"
@@ -99,7 +129,7 @@ func TestPipelineToolResponseComposesAndPreservesEmptyRewrite(t *testing.T) {
 				return nil, nil
 			}))
 			exec := NewExecutorWithRegistry(&Config{ToolResponseTransform: []MatcherConfig{{Hooks: []Hook{
-				{Type: HookTypeCommand, Command: `echo '{"hook_specific_output":{"updated_tool_response":"first"}}'`},
+				{Type: HookTypeCommand, Command: `{"hook_specific_output":{"updated_tool_response":"first"}}`},
 				{Type: HookTypeBuiltin, Command: "rewrite"},
 				{Type: HookTypeBuiltin, Command: "observe"},
 			}}}}, t.TempDir(), nil, registry)
@@ -151,9 +181,9 @@ func TestPipelineToolInputEmptyPatch(t *testing.T) {
 	t.Parallel()
 
 	for _, input := range []map[string]any{nil, {"cmd": "original", "cwd": "work"}} {
-		exec := NewExecutor(&Config{PreToolUse: []MatcherConfig{{Hooks: []Hook{
-			{Type: HookTypeCommand, Command: `echo '{"hook_specific_output":{"updated_input":{}}}'`},
-		}}}}, t.TempDir(), nil)
+		exec := NewExecutorWithRegistry(&Config{PreToolUse: []MatcherConfig{{Hooks: []Hook{
+			{Type: HookTypeCommand, Command: `{"hook_specific_output":{"updated_input":{}}}`},
+		}}}}, t.TempDir(), nil, stdoutCommandRegistry())
 		result, err := exec.Dispatch(t.Context(), EventPreToolUse, &Input{ToolInput: input})
 		require.NoError(t, err)
 		require.NotNil(t, result.ModifiedInput)
@@ -170,7 +200,7 @@ func TestPipelineNoRewrite(t *testing.T) {
 	for _, event := range []EventType{EventPreToolUse, EventBeforeLLMCall, EventToolResponseTransform, EventToolInputTransform} {
 		t.Run(string(event), func(t *testing.T) {
 			t.Parallel()
-			exec := pipelineTestExecutor(t, event, []Hook{{Type: HookTypeCommand, Command: "echo '{}'"}}, NewRegistry())
+			exec := pipelineTestExecutor(t, event, []Hook{{Type: HookTypeCommand, Command: "{}"}}, stdoutCommandRegistry())
 			result, err := exec.Dispatch(t.Context(), event, &Input{ToolInput: map[string]any{"cmd": "original"}})
 			require.NoError(t, err)
 			assert.Nil(t, result.ModifiedInput)
@@ -199,7 +229,7 @@ func TestPipelineFailuresKeepPriorRewriteAndRunRemainingHooks(t *testing.T) {
 		} {
 			t.Run(string(event)+"/"+tc.name, func(t *testing.T) {
 				t.Parallel()
-				registry := NewRegistry()
+				registry := stdoutCommandRegistry()
 				lastRan := false
 				registry.Register("test", func(_ HandlerEnv, hook Hook) (Handler, error) {
 					return pipelineHandlerFunc(func(_ context.Context, data []byte) (HandlerResult, error) {
@@ -223,7 +253,7 @@ func TestPipelineFailuresKeepPriorRewriteAndRunRemainingHooks(t *testing.T) {
 					}), nil
 				})
 				exec := pipelineTestExecutor(t, event, []Hook{
-					{Type: HookTypeCommand, Command: `echo '{"hook_specific_output":{"updated_input":{"cmd":"first"},"updated_messages":[{"content":"first"}],"updated_tool_response":"first"}}'`},
+					{Type: HookTypeCommand, Command: `{"hook_specific_output":{"updated_input":{"cmd":"first"},"updated_messages":[{"content":"first"}],"updated_tool_response":"first"}}`},
 					{Type: "test", Command: "fail", OnError: tc.onError},
 					{Type: "test", Command: "last"},
 				}, registry)
@@ -252,7 +282,7 @@ func TestPipelineFailuresKeepPriorRewriteAndRunRemainingHooks(t *testing.T) {
 func TestPipelineInvalidRewritePreservesDenyAndInput(t *testing.T) {
 	t.Parallel()
 
-	registry := NewRegistry()
+	registry := stdoutCommandRegistry()
 	require.NoError(t, registry.RegisterBuiltin("invalid", func(_ context.Context, _ *Input, _ []string) (*Output, error) {
 		return &Output{HookSpecificOutput: &HookSpecificOutput{UpdatedInput: map[string]any{"bad": make(chan int)}}}, nil
 	}))
@@ -261,7 +291,7 @@ func TestPipelineInvalidRewritePreservesDenyAndInput(t *testing.T) {
 		return &Output{HookSpecificOutput: &HookSpecificOutput{PermissionDecision: DecisionAllow}}, nil
 	}))
 	exec := pipelineTestExecutor(t, EventPreToolUse, []Hook{
-		{Type: HookTypeCommand, Command: `echo '{"hook_specific_output":{"permission_decision":"deny","permission_decision_reason":"policy","updated_input":{"cmd":"first"}}}'`},
+		{Type: HookTypeCommand, Command: `{"hook_specific_output":{"permission_decision":"deny","permission_decision_reason":"policy","updated_input":{"cmd":"first"}}}`},
 		{Type: HookTypeBuiltin, Command: "invalid"},
 		{Type: HookTypeBuiltin, Command: "last"},
 	}, registry)
@@ -396,10 +426,10 @@ func TestPipelineModelJudgeSeesRewrittenInput(t *testing.T) {
 	t.Parallel()
 
 	client := &fakeClient{reply: `{"decision":"ask","reason":"review rewritten command"}`}
-	registry := NewRegistry()
+	registry := stdoutCommandRegistry()
 	registry.Register(HookTypeModel, NewModelFactory(client))
 	exec := pipelineTestExecutor(t, EventPreToolUse, []Hook{
-		{Type: HookTypeCommand, Command: `echo '{"hook_specific_output":{"updated_input":{"cmd":"rewritten"}}}'`},
+		{Type: HookTypeCommand, Command: `{"hook_specific_output":{"updated_input":{"cmd":"rewritten"}}}`},
 		{Type: HookTypeModel, Model: "test/judge", Prompt: `{{ .ToolInput.cmd }}`, Schema: ShapePreToolUseDecision},
 	}, registry)
 	result, err := exec.Dispatch(t.Context(), EventPreToolUse, &Input{ToolInput: map[string]any{"cmd": "original"}})

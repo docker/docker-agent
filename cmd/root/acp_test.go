@@ -8,6 +8,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/docker/docker-agent/pkg/modelsdev"
 )
 
 func TestACPArgs(t *testing.T) {
@@ -43,7 +45,9 @@ func TestACPWithoutAgent(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	sessionDB := filepath.Join(t.TempDir(), "session.db")
 
-	cmd := newACPCmd()
+	cmd := newACPCmd(func(f *acpFlags) {
+		f.runConfig.ModelsDevStoreOverride = modelsdev.NewDatabaseStore(&modelsdev.Database{})
+	})
 	cmd.SetArgs([]string{"--session-db", sessionDB})
 	cmd.SetIn(strings.NewReader(""))
 	cmd.SetOut(io.Discard)

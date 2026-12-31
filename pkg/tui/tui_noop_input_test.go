@@ -36,10 +36,11 @@ func fillScrollableRoot(root *appModel) {
 	_ = root.activeTab.chatPage.Init()
 	root.handleWindowResize(100, 35)
 	root.activeTab.chatPage.ScrollToBottom()
-	root.viewCacheValid = false
+	root.view.valid = false
 }
 
 func TestEffectiveScrollInputRendersImmediately(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		msg  tea.Msg
@@ -48,6 +49,7 @@ func TestEffectiveScrollInputRendersImmediately(t *testing.T) {
 		{name: "key", msg: tea.KeyPressMsg{Code: tea.KeyPgUp}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			root := populateScrollableRoot(t)
 			root.focusedPanel = PanelContent
 			_ = root.activeTab.chatPage.FocusMessages()
@@ -63,6 +65,7 @@ func TestEffectiveScrollInputRendersImmediately(t *testing.T) {
 }
 
 func TestStreamChunkRendersBeforeRecoveryClick(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		wrap func(tea.Msg) tea.Msg
@@ -73,16 +76,17 @@ func TestStreamChunkRendersBeforeRecoveryClick(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			root, _, _ := wallClockRoot(t, 120, 40)
 			seed := session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleAssistant, Content: "first chunk"})
 			root.application.Session().Messages = append(root.application.Session().Messages, session.NewMessageItem(seed))
 			_ = root.activeTab.chatPage.Init()
-			root.viewCacheValid = false
+			root.view.valid = false
 			_ = root.View()
 
 			_, _ = root.Update(tc.wrap(agentruntime.AgentChoice("root", "profile", " STREAM-IDLE-MARKER")))
 			immediate := root.View().Content
-			_, _ = root.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: 0, Y: root.height - 1})
+			_, _ = root.Update(tea.MouseClickMsg{Button: tea.MouseLeft, X: 0, Y: root.layout.height - 1})
 			afterClick := root.View().Content
 
 			require.Contains(t, ansi.Strip(immediate), "STREAM-IDLE-MARKER", "chunk stayed hidden until pointer input")
@@ -128,6 +132,7 @@ func (w *cacheProgramWriter) snapshot() string {
 }
 
 func TestActualProgramWritesAfterEffectiveIdleInput(t *testing.T) {
+	t.Parallel()
 	root := populateScrollableRoot(t)
 	model := &cacheProgramModel{root: root}
 	writer := &cacheProgramWriter{}
@@ -156,6 +161,7 @@ func TestActualProgramWritesAfterEffectiveIdleInput(t *testing.T) {
 }
 
 func TestNoOpPointerAndWheelReuseRootCache(t *testing.T) {
+	t.Parallel()
 	root, _, _ := wallClockRoot(t, 120, 40)
 	root.focusedPanel = PanelContent
 	_ = root.activeTab.chatPage.FocusMessages()
@@ -163,15 +169,15 @@ func TestNoOpPointerAndWheelReuseRootCache(t *testing.T) {
 	first := root.View()
 	for range 100 {
 		_, _ = root.Update(messages.WheelCoalescedMsg{Delta: -1, X: 1, Y: 1})
-		if got := root.View(); got.Content != first.Content || !root.viewCacheValid {
+		if got := root.View(); got.Content != first.Content || !root.view.valid {
 			t.Fatal("top-boundary wheel invalidated cached root view")
 		}
 	}
-	_, _ = root.Update(tea.MouseMotionMsg{X: 0, Y: root.height - 1})
+	_, _ = root.Update(tea.MouseMotionMsg{X: 0, Y: root.layout.height - 1})
 	first = root.View()
 	for range 100 {
-		_, _ = root.Update(tea.MouseMotionMsg{X: 0, Y: root.height - 1})
-		if got := root.View(); got.Content != first.Content || !root.viewCacheValid {
+		_, _ = root.Update(tea.MouseMotionMsg{X: 0, Y: root.layout.height - 1})
+		if got := root.View(); got.Content != first.Content || !root.view.valid {
 			t.Fatal("identical no-op motion invalidated cached root view")
 		}
 	}

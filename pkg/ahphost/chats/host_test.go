@@ -43,8 +43,9 @@ type fakeBackend struct {
 	chats []*fakeChat
 	dirs  []string
 	// mcpState is the state of the fake "github" MCP server.
-	mcpState lifecycle.State
-	restarts []string
+	mcpState  lifecycle.State
+	restarts  []string
+	onNewChat func(context.Context) error
 }
 
 func (b *fakeBackend) Agents() []ahptypes.AgentInfo {
@@ -57,10 +58,16 @@ func (b *fakeBackend) Safety(string) session.SafetyPolicy { return session.Safet
 
 func (b *fakeBackend) DefaultProvider() string { return "root" }
 
-func (b *fakeBackend) NewChat(_ context.Context, _, workingDir string) (Conversation, error) {
+func (b *fakeBackend) NewChat(ctx context.Context, _, workingDir string) (Conversation, error) {
 	b.mu.Lock()
 	b.dirs = append(b.dirs, workingDir)
+	hook := b.onNewChat
 	b.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			return nil, err
+		}
+	}
 	return b.newChat(nil), nil
 }
 
@@ -380,8 +387,32 @@ func (m *chatMirror) until(t *testing.T, done func(*ahptypes.ChatState) bool) {
 			ahp.ApplyActionToChat(&m.state, action.Envelope.Action)
 		case <-deadline:
 			state, _ := json.Marshal(m.state)
+			if len(m.rejected) > 0 {
+				rejected, _ := json.Marshal(m.rejected)
+				t.Fatalf("timed out; chat state: %s; rejected: %s", state, rejected)
+			}
 			t.Fatalf("timed out; chat state: %s", state)
 		}
+	}
+}
+
+// untilAccepted waits for the action dispatched by originClientID with handle
+// to arrive in the mirror and fails immediately if the host rejected it.
+func (m *chatMirror) untilAccepted(t *testing.T, originClientID string, handle ahp.DispatchHandle) {
+	t.Helper()
+	var matched *ahptypes.ActionEnvelope
+	m.until(t, func(*ahptypes.ChatState) bool {
+		for i := range m.envelopes {
+			env := &m.envelopes[i]
+			if env.Origin != nil && env.Origin.ClientId == originClientID && env.Origin.ClientSeq == handle.ClientSeq {
+				matched = env
+				return true
+			}
+		}
+		return false
+	})
+	if matched.RejectionReason != nil {
+		t.Fatalf("action from %s seq %d rejected: %s", originClientID, handle.ClientSeq, *matched.RejectionReason)
 	}
 }
 
@@ -418,13 +449,14 @@ func createSessionWith(t *testing.T, client *ahp.Client, params ahptypes.CreateS
 	return *sessionState.DefaultChat
 }
 
-func startTurn(t *testing.T, client *ahp.Client, chat, turnID, text string) {
+func startTurn(t *testing.T, client *ahp.Client, chat, turnID, text string) ahp.DispatchHandle {
 	t.Helper()
-	_, err := client.Dispatch(t.Context(), chat, ahptypes.StateAction{Value: &ahptypes.ChatTurnStartedAction{
+	handle, err := client.Dispatch(t.Context(), chat, ahptypes.StateAction{Value: &ahptypes.ChatTurnStartedAction{
 		Type: ahptypes.ActionTypeChatTurnStarted, TurnId: turnID, StartedAt: wire.Timestamp(time.Now()),
 		Message: ahptypes.Message{Text: text, Origin: ahptypes.MessageOrigin{Kind: ahptypes.MessageKindUser}},
 	}})
 	require.NoError(t, err)
+	return handle
 }
 
 // activeToolCallID is the ID the host gave the active turn's first tool call.

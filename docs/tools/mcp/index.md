@@ -131,7 +131,7 @@ MCP servers can expose **prompts** — named, parameterized templates that the s
 
 MCP tool results can include embedded resources — images, PDFs, and text files returned directly in the tool response. Docker Agent preserves these as attachments and forwards them to the model as native content blocks:
 
-- **Anthropic** — images become `image` blocks in the `tool_result`; PDFs and other documents become `document` blocks.
+- **Anthropic** — images become `image` blocks in the `tool_result`; PDFs and other documents become `document` blocks. Anthropic rejects these blocks in a failed tool result, so for a failed call Docker Agent sends only the text (including text documents) and notes that the attachments were omitted.
 - **OpenAI** — images are forwarded as `input_image` data URIs; PDFs as `input_file` data URIs in the tool result content.
 - **OpenAI Chat Completions** (`api_type: openai_chatcompletions`, selected automatically for models without Responses API support or set explicitly) — tool messages only accept text, so images (including image documents) are sent as text in the tool message as their data URI or URL. PDFs and other documents are attached in a follow-up user message labeled "Attached content from tool result:".
 - **Bedrock** and **Gemini** — receive equivalent provider-native representations.
@@ -206,6 +206,8 @@ toolsets:
 ```
 
 See [Toolset Lifecycle](../../configuration/tools/index.md#toolset-lifecycle) for all profiles and tuning knobs, and [`/toolset-restart`](../../features/tui/index.md) to force a reconnect from the TUI.
+
+**Lost connections during a tool call:** Docker Agent reconnects, and repeats the call once only when the server did not accept it (the server no longer knows the session, or no session is established yet). If the connection drops while waiting for the result, the call is not repeated: the model gets an error saying the tool may have already run, and the reconnect happens in the background.
 
 **Startup failure behaviour:** local MCP failures (missing binary, connection refused, bad auth) fail fast — each turn retries immediately with no artificial delay. Remote MCP servers (Streamable HTTP / SSE) that respond with one of a fixed set of retryable HTTP statuses — 429 Too Many Requests, 408 Request Timeout, 500/502/503/504, or 529 (Anthropic-style "overloaded") — are paced by the same [bounded exponential backoff gate](../rag/index.md#indexing-failures-retries-and-backoff) that RAG embedding calls use, so a temporarily-overloaded remote MCP server does not trigger a new connect attempt on every agent turn. This is a fixed enumeration, not a full 5xx range: less-common codes such as 501, 505, or the Cloudflare 520–527 family do not arm the gate. MCP paces every connection attempt on this set; RAG's own trigger set differs slightly — 429 arms the gate on the very first failure, while 408/5xx only arm it once every file in an indexing run has hit one of these retryable statuses with none indexed successfully (see [RAG's retry-policy table](../rag/index.md#what-triggers-backoff)). This pacing also applies when toolsets are wrapped in [code mode](../../features/code-mode/index.md#limits--security-notes): a retryable failure in the degraded subset paces that subset's retry the same way, while the composite's healthy tools stay available.
 

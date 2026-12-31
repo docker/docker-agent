@@ -219,9 +219,12 @@ type Supervisor struct {
 	// fresh channel by Start when transitioning out of a terminal state.
 	done chan struct{}
 
-	// watchDone is closed by the current watcher goroutine. Stop waits on it
-	// after closing the session so no transport goroutines are left behind.
-	watchDone chan struct{}
+	// watchDone is closed by the current watcher goroutine. Stop cancels
+	// watchCancel and waits on watchDone so restart backoff sleeps are
+	// interrupted and cooperating reconnects observe cancellation instead
+	// of stalling shutdown.
+	watchDone   chan struct{}
+	watchCancel context.CancelFunc
 
 	// inflightConnect holds a connector.Connect that a startup timeout left
 	// running (see connect). At most one exists at a time; the next Start
@@ -265,6 +268,17 @@ func (s *Supervisor) State() StateInfo { return s.tracker.Snapshot() }
 // IsReady reports whether the supervisor is in a state that should serve
 // requests (Ready or Degraded).
 func (s *Supervisor) IsReady() bool { return s.tracker.State().IsUsable() }
+
+// CurrentSession returns the active usable Session, or nil while the
+// supervisor is stopped, starting, restarting, or failed.
+func (s *Supervisor) CurrentSession() Session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.tracker.State().IsUsable() {
+		return nil
+	}
+	return s.session
+}
 
 // PendingCrashLoopError returns the crash-loop report awaiting the next
 // Start, without consuming it — a peek, unlike Start's one-shot read.
@@ -357,9 +371,13 @@ func (s *Supervisor) Start(ctx context.Context) error {
 		return ErrNotStarted
 	}
 	s.session = sess
+	var watchCtx context.Context
+	var watchCancel context.CancelFunc
 	spawnWatcher := !s.watcherAlive
 	if spawnWatcher {
 		s.watchDone = make(chan struct{})
+		watchCtx, watchCancel = context.WithCancel(context.WithoutCancel(ctx))
+		s.watchCancel = watchCancel
 	}
 	s.watcherAlive = true
 	// Recovering from a terminal state (Failed → Start, or a watcher
@@ -378,8 +396,8 @@ func (s *Supervisor) Start(ctx context.Context) error {
 	s.tracker.ResetRestarts()
 
 	if spawnWatcher {
-		// The watcher must outlive ctx; the only way to stop it is Stop.
-		go s.watch(context.WithoutCancel(ctx))
+		// The watcher must outlive ctx; Stop cancels watchCtx to interrupt backoff or reconnect.
+		go s.watch(watchCtx, watchCancel)
 	}
 
 	s.policy.logger().Debug("supervisor: ready", "name", s.name)
@@ -515,6 +533,8 @@ func (s *Supervisor) Stop(ctx context.Context) error {
 	sess := s.session
 	s.session = nil
 	watchDone := s.watchDone
+	watchCancel := s.watchCancel
+	s.watchCancel = nil
 	pending := s.inflightConnect
 	s.inflightConnect = nil
 	var connectReaped chan struct{}
@@ -527,9 +547,13 @@ func (s *Supervisor) Stop(ctx context.Context) error {
 	// one that spans an intentional stop/start cycle.
 	s.crashLoopErr = nil
 	s.crashTimes = nil
+	s.tracker.Set(StateStopped)
 	s.mu.Unlock()
 
-	s.tracker.Set(StateStopped)
+	if watchCancel != nil {
+		watchCancel()
+	}
+
 	s.signalDone()
 
 	// Reap a Connect left in flight by a startup timeout so its eventual
@@ -615,6 +639,21 @@ func waitForWatcher(ctx context.Context, done <-chan struct{}) error {
 // call Start when terminal. The Toolset.Restart wrappers in pkg/tools/mcp
 // and pkg/tools/builtin do exactly that.
 func (s *Supervisor) RestartAndWait(ctx context.Context, timeout time.Duration) error {
+	return s.RestartAndWaitIf(ctx, timeout, func(Session) bool { return true })
+}
+
+// RestartAndWaitIf ensures a healthy session is available before returning.
+// When a usable session is already active and not closing:
+//   - if match != nil && match(sess) is true, it detaches and closes sess in
+//     the background and waits for the next reconnect;
+//   - if match == nil || !match(sess) (a pre-dispatch miss or a failure on an
+//     already-replaced session), it returns nil immediately without disturbing
+//     the healthy session.
+//
+// When no usable session is active or teardown is already in progress, it
+// waits for the next reconnect, supervisor shutdown, ctx cancellation, or
+// timeout.
+func (s *Supervisor) RestartAndWaitIf(ctx context.Context, timeout time.Duration, match func(Session) bool) error {
 	s.mu.Lock()
 	if s.stopping {
 		s.mu.Unlock()
@@ -624,13 +663,30 @@ func (s *Supervisor) RestartAndWait(ctx context.Context, timeout time.Duration) 
 	doneCh := s.done
 	state := s.tracker.State()
 	sess := s.session
-	s.forceRestart = true
-	s.mu.Unlock()
-
-	// Only force-close if currently usable. If the watcher already detected
-	// the disconnect, closing now would race with tryRestart.
 	if state.IsUsable() && sess != nil {
-		_ = sess.Close(context.WithoutCancel(ctx))
+		canAccept := true
+		if checker, ok := sess.(interface{ CanAcceptCalls() bool }); ok {
+			canAccept = checker.CanAcceptCalls()
+		}
+		if !s.forceRestart && canAccept && (match == nil || !match(sess)) {
+			s.mu.Unlock()
+			return nil
+		}
+		shouldClose := !s.forceRestart && canAccept
+		if shouldClose {
+			s.forceRestart = true
+		}
+		s.mu.Unlock()
+		if shouldClose {
+			if detacher, ok := sess.(interface{ Detach() }); ok {
+				detacher.Detach()
+			}
+			go func() {
+				_ = sess.Close(context.WithoutCancel(ctx))
+			}()
+		}
+	} else {
+		s.mu.Unlock()
 	}
 
 	select {
@@ -649,6 +705,40 @@ func (s *Supervisor) RestartAndWait(ctx context.Context, timeout time.Duration) 
 	}
 }
 
+// RequestRestart triggers a background reconnect when the supervisor currently
+// has a usable session matching match (or any usable session when match is
+// nil), without blocking the caller until reconnection finishes.
+func (s *Supervisor) RequestRestart(ctx context.Context, match func(Session) bool) {
+	s.mu.Lock()
+	if s.stopping {
+		s.mu.Unlock()
+		return
+	}
+	state := s.tracker.State()
+	sess := s.session
+	if !state.IsUsable() || sess == nil || s.forceRestart {
+		s.mu.Unlock()
+		return
+	}
+	if match != nil && !match(sess) {
+		s.mu.Unlock()
+		return
+	}
+	s.forceRestart = true
+	s.mu.Unlock()
+
+	// Detach synchronously when supported so subsequent callers immediately
+	// observe an uninitialized session instead of racing onto the dying one,
+	// while slow transport teardown runs off the caller's return path.
+	if detacher, ok := sess.(interface{ Detach() }); ok {
+		detacher.Detach()
+	}
+
+	go func() {
+		_ = sess.Close(context.WithoutCancel(ctx))
+	}()
+}
+
 // signalDone closes the done channel if it is not already closed. Idempotent.
 // Takes mu so concurrent Start can replace `done` without racing.
 func (s *Supervisor) signalDone() {
@@ -664,12 +754,14 @@ func (s *Supervisor) signalDone() {
 // watch runs in a single goroutine for the lifetime of the supervisor,
 // from first Start until Stop. It blocks on session.Wait, reacts to
 // disconnects, and triggers restarts according to policy.
-func (s *Supervisor) watch(ctx context.Context) {
+func (s *Supervisor) watch(ctx context.Context, cancel context.CancelFunc) {
 	defer func() {
+		cancel()
 		s.mu.Lock()
 		s.watcherAlive = false
 		watchDone := s.watchDone
 		s.watchDone = nil
+		s.watchCancel = nil
 		s.mu.Unlock()
 		if watchDone != nil {
 			close(watchDone)
@@ -700,9 +792,9 @@ func (s *Supervisor) watch(ctx context.Context) {
 		// exit) ever counts toward the loop: those are handled entirely by
 		// the ordinary restart policy below.
 		crashLooping := !forced && errors.Is(waitErr, ErrServerCrashed) && s.recordCrashLocked(time.Now())
+		s.tracker.Fail(StateRestarting, waitErr)
 		s.mu.Unlock()
 
-		s.tracker.Fail(StateRestarting, waitErr)
 		log.Warn("supervisor: session lost", "name", s.name, "error", waitErr, "forced", forced)
 
 		if cb := s.policy.OnDisconnect; cb != nil {
@@ -793,9 +885,15 @@ func (s *Supervisor) tryRestart(ctx context.Context) bool {
 
 	for attempt := 0; ; attempt++ {
 		if maxAttempts > 0 && attempt >= maxAttempts {
+			s.mu.Lock()
+			if s.stopping {
+				s.mu.Unlock()
+				return false
+			}
 			lastErr := s.tracker.LastError()
-			log.Error("supervisor: giving up after max attempts", "name", s.name, "attempts", attempt)
 			s.tracker.Fail(StateFailed, lastErr)
+			s.mu.Unlock()
+			log.Error("supervisor: giving up after max attempts", "name", s.name, "attempts", attempt)
 			if cb := s.policy.OnFailed; cb != nil {
 				cb(lastErr)
 			}
@@ -827,9 +925,16 @@ func (s *Supervisor) tryRestart(ctx context.Context) bool {
 			// server-side invalid_token) must not be retried: doing so would
 			// burn through the budget and mask the real failure. Symmetric
 			// with the shouldRestart check on the Wait() path.
-			if IsPermanent(err) {
-				log.Warn("supervisor: permanent error on reconnect; not retrying", "name", s.name, "error", err)
+			permanent := IsPermanent(err)
+			s.mu.Lock()
+			if s.stopping {
+				s.mu.Unlock()
+				return false
+			}
+			if permanent {
 				s.tracker.Fail(StateFailed, err)
+				s.mu.Unlock()
+				log.Warn("supervisor: permanent error on reconnect; not retrying", "name", s.name, "error", err)
 				if cb := s.policy.OnFailed; cb != nil {
 					cb(err)
 				}
@@ -838,6 +943,7 @@ func (s *Supervisor) tryRestart(ctx context.Context) bool {
 			}
 			s.tracker.Fail(StateRestarting, err)
 			s.tracker.IncRestarts()
+			s.mu.Unlock()
 			log.Warn("supervisor: restart failed", "name", s.name, "attempt", attempt+1, "error", err)
 			continue
 		}
@@ -849,6 +955,7 @@ func (s *Supervisor) tryRestart(ctx context.Context) bool {
 			return false
 		}
 		s.session = sess
+		s.forceRestart = false
 		// Transition to Ready before unblocking RestartAndWait so callers
 		// observe the new state, not a stale Restarting.
 		s.tracker.Set(StateReady)

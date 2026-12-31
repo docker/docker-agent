@@ -18,7 +18,6 @@ import (
 	"github.com/docker/docker-agent/pkg/api"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
-	"github.com/docker/docker-agent/pkg/effort"
 	agentruntime "github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
@@ -913,18 +912,6 @@ func (r *Runtime) SetAgentModel(_ context.Context, _, modelRef string) error {
 	return nil
 }
 
-// CycleAgentThinkingLevel is unsupported on remote runtimes; the server owns
-// model configuration including thinking-effort selection.
-func (r *Runtime) CycleAgentThinkingLevel(context.Context, string) (effort.Level, error) {
-	return "", agentruntime.ErrUnsupported
-}
-
-// SetAgentThinkingLevel is unsupported on remote runtimes; the server owns
-// model configuration including thinking-effort selection.
-func (r *Runtime) SetAgentThinkingLevel(context.Context, string, effort.Level) (effort.Level, error) {
-	return "", agentruntime.ErrUnsupported
-}
-
 // SupportsModelSwitching returns true for remote runtimes (model switching is handled server-side).
 func (r *Runtime) SupportsModelSwitching() bool {
 	return true
@@ -1385,7 +1372,13 @@ func (r *Runtime) SetSessionStarred(ctx context.Context, starred bool) error {
 	return r.client.SetSessionStarred(ctx, sessionID, starred)
 }
 
-var _ agentruntime.Runtime = (*Runtime)(nil)
+var (
+	_ agentruntime.Runtime         = (*Runtime)(nil)
+	_ agentruntime.ModelSwitcher   = (*Runtime)(nil)
+	_ agentruntime.MCPPromptRunner = (*Runtime)(nil)
+	_ agentruntime.ToolsetManager  = (*Runtime)(nil)
+	_ agentruntime.PauseController = (*Runtime)(nil)
+)
 
 // SessionStore wraps a Backend to implement the session.Store interface.
 type SessionStore struct {

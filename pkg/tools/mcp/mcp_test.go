@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -15,6 +19,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -401,6 +406,97 @@ func TestCallToolPreservesLargeIntegers(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, json.Number("1234567890123456789"), nested["snowflake"])
 	assert.Equal(t, []any{json.Number("9007199254740995")}, nested["ids"])
+}
+
+func TestAppToolPreservesLargeIntegers(t *testing.T) {
+	t.Parallel()
+
+	var capturedRaw json.RawMessage
+
+	server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+	showTool := &mcp.Tool{
+		Name:        "show",
+		Meta:        mcp.Meta{"ui": map[string]any{"resourceUri": "ui://board/view.html"}},
+		InputSchema: map[string]any{"type": "object"},
+	}
+	refreshTool := &mcp.Tool{
+		Name:        "refresh",
+		Meta:        mcp.Meta{"ui": map[string]any{"visibility": []any{"app"}}},
+		InputSchema: map[string]any{"type": "object"},
+	}
+	server.AddTool(showTool, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+	})
+	server.AddTool(refreshTool, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		capturedRaw = slices.Clone(req.Params.Arguments)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+	})
+
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	ss, err := server.Connect(t.Context(), serverTransport, nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, ss.Close()) }()
+
+	client := &sessionClient{}
+	sdkClient := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1"}, nil)
+	cs, err := sdkClient.Connect(t.Context(), clientTransport, nil)
+	require.NoError(t, err)
+	client.setSession(cs)
+	defer func() { require.NoError(t, cs.Close()) }()
+
+	ts := newTestToolset("db", "test", struct {
+		mcpClient
+		appClient
+	}{&mockMCPClient{}, client})
+	ts.EnableMCPApps()
+	ts.appTools = map[string]*mcp.Tool{
+		"show":    showTool,
+		"refresh": refreshTool,
+	}
+	ts.markStartedForTesting()
+
+	origin := ts.appSource("show")
+	require.NotNil(t, origin)
+	tool, err := origin.Tool("refresh")
+	require.NoError(t, err)
+
+	res, err := tool.Handler(t.Context(), tools.ToolCall{
+		Function: tools.FunctionCall{
+			Name:      tool.Name,
+			Arguments: `{"id": 9007199254740993, "nested": {"snowflake": 1234567890123456789, "ids": [9007199254740995]}, "optional": null}`,
+		},
+	}, tools.NopRuntime{})
+	require.NoError(t, err)
+	assert.Equal(t, "ok", res.Output)
+
+	var got map[string]any
+	dec := json.NewDecoder(bytes.NewReader(capturedRaw))
+	dec.UseNumber()
+	require.NoError(t, dec.Decode(&got))
+
+	assert.Equal(t, json.Number("9007199254740993"), got["id"])
+	assert.Contains(t, got, "optional")
+	assert.Nil(t, got["optional"])
+
+	nested, ok := got["nested"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, json.Number("1234567890123456789"), nested["snowflake"])
+	assert.Equal(t, []any{json.Number("9007199254740995")}, nested["ids"])
+
+	// Optional empty arguments still decode as an empty object.
+	capturedRaw = nil
+	res, err = tool.Handler(t.Context(), tools.ToolCall{
+		Function: tools.FunctionCall{Name: tool.Name},
+	}, tools.NopRuntime{})
+	require.NoError(t, err)
+	assert.Equal(t, "ok", res.Output)
+	assert.JSONEq(t, `{}`, string(capturedRaw))
+
+	// Invalid or trailing JSON arguments fail.
+	_, err = tool.Handler(t.Context(), tools.ToolCall{
+		Function: tools.FunctionCall{Name: tool.Name, Arguments: `{"id": 1} trailing`},
+	}, tools.NopRuntime{})
+	require.Error(t, err)
 }
 
 func TestProcessMCPContent(t *testing.T) {
@@ -960,4 +1056,422 @@ func TestMergeChildEnv_ToolsetEnvWins(t *testing.T) {
 	if len(got) != 2 || got[len(got)-1] != "DOCKER_AGENT_ENV_PRECEDENCE_PROBE=toolset" {
 		t.Fatalf("configured env must come last for exec.Cmd to prefer it, got %v", got)
 	}
+}
+
+func TestCallToolDoesNotReplayAfterLostResponse(t *testing.T) {
+	t.Parallel()
+
+	var invocations, initCount, dropped atomic.Int32
+
+	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "1.0.0"}, nil)
+	mcp.AddTool(server, &mcp.Tool{Name: "side_effect", Description: "runs a side effect"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, struct{}, error) {
+		invocations.Add(1)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, struct{}{}, nil
+	})
+
+	inner := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{
+		JSONResponse: true,
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+
+			var rpc struct {
+				Method string `json:"method"`
+			}
+			if json.Unmarshal(body, &rpc) == nil {
+				switch rpc.Method {
+				case "initialize":
+					initCount.Add(1)
+				case "tools/call":
+					if dropped.CompareAndSwap(0, 1) {
+						inner.ServeHTTP(httptest.NewRecorder(), r)
+						hj, ok := w.(http.Hijacker)
+						if !ok {
+							http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+							return
+						}
+						conn, _, err := hj.Hijack()
+						if err == nil {
+							_ = conn.Close()
+						}
+						return
+					}
+				}
+			}
+		}
+		inner.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	ts := NewRemoteToolsetWithAllowPrivateIPs(
+		"remote",
+		srv.URL,
+		"streamable",
+		nil,
+		nil,
+		true,
+		lifecycle.Policy{
+			Backoff: lifecycle.Backoff{
+				Initial:    time.Millisecond,
+				Max:        5 * time.Millisecond,
+				Multiplier: 2,
+			},
+		},
+	)
+	require.NoError(t, ts.Start(t.Context()))
+	t.Cleanup(func() { _ = ts.Stop(context.WithoutCancel(t.Context())) })
+
+	_, err := ts.callTool(t.Context(), tools.ToolCall{
+		Function: tools.FunctionCall{
+			Name:      "remote_side_effect",
+			Arguments: `{}`,
+		},
+	}, tools.NopRuntime{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "may have already run")
+	assert.Equal(t, int32(1), invocations.Load(), "lost response must not replay the tool call")
+
+	res, err := ts.callTool(t.Context(), tools.ToolCall{
+		Function: tools.FunctionCall{
+			Name:      "remote_side_effect",
+			Arguments: `{}`,
+		},
+	}, tools.NopRuntime{})
+	require.NoError(t, err)
+	assert.Equal(t, "ok", res.Output)
+	assert.Equal(t, int32(2), invocations.Load(), "subsequent call must succeed after reconnecting")
+	assert.GreaterOrEqual(t, initCount.Load(), int32(2), "supervisor must have reconnected for subsequent calls")
+}
+
+func TestCallToolDoesNotReplayAfterClosedSSEResponse(t *testing.T) {
+	t.Parallel()
+
+	var invocations, initCount, dropped atomic.Int32
+
+	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "1.0.0"}, nil)
+	mcp.AddTool(server, &mcp.Tool{Name: "side_effect", Description: "runs a side effect"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, struct{}, error) {
+		invocations.Add(1)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, struct{}{}, nil
+	})
+
+	// Default StreamableHTTPOptions uses SSE responses (JSONResponse: false).
+	inner := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+
+			var rpc struct {
+				Method string `json:"method"`
+			}
+			if json.Unmarshal(body, &rpc) == nil {
+				switch rpc.Method {
+				case "initialize":
+					initCount.Add(1)
+				case "tools/call":
+					if dropped.CompareAndSwap(0, 1) {
+						inner.ServeHTTP(httptest.NewRecorder(), r)
+						w.Header().Set("Content-Type", "text/event-stream")
+						w.WriteHeader(http.StatusOK)
+						if flusher, ok := w.(http.Flusher); ok {
+							flusher.Flush()
+						}
+						return
+					}
+				}
+			}
+		}
+		inner.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	ts := NewRemoteToolsetWithAllowPrivateIPs(
+		"remote",
+		srv.URL,
+		"streamable",
+		nil,
+		nil,
+		true,
+		lifecycle.Policy{
+			Backoff: lifecycle.Backoff{
+				Initial:    time.Millisecond,
+				Max:        5 * time.Millisecond,
+				Multiplier: 2,
+			},
+		},
+	)
+	require.NoError(t, ts.Start(t.Context()))
+	t.Cleanup(func() { _ = ts.Stop(context.WithoutCancel(t.Context())) })
+
+	_, err := ts.callTool(t.Context(), tools.ToolCall{
+		Function: tools.FunctionCall{
+			Name:      "remote_side_effect",
+			Arguments: `{}`,
+		},
+	}, tools.NopRuntime{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "may have already run")
+	assert.Contains(t, err.Error(), "request terminated without response")
+	assert.Equal(t, int32(1), invocations.Load(), "closed SSE response must not replay the tool call")
+
+	res, err := ts.callTool(t.Context(), tools.ToolCall{
+		Function: tools.FunctionCall{
+			Name:      "remote_side_effect",
+			Arguments: `{}`,
+		},
+	}, tools.NopRuntime{})
+	require.NoError(t, err)
+	assert.Equal(t, "ok", res.Output)
+	assert.Equal(t, int32(2), invocations.Load(), "subsequent call must succeed after reconnecting")
+	assert.GreaterOrEqual(t, initCount.Load(), int32(2), "supervisor must have reconnected for subsequent calls")
+}
+
+func TestCallToolRetryClassification(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		err          error
+		wantReplay   bool
+		wantConnLoss bool
+	}{
+		{
+			name:         "typed ErrSessionMissing replays",
+			err:          fmt.Errorf("tools/call: %w", mcp.ErrSessionMissing),
+			wantReplay:   true,
+			wantConnLoss: true,
+		},
+		{
+			name:         "typed errSessionNotInitialized replays",
+			err:          errSessionNotInitialized,
+			wantReplay:   true,
+			wantConnLoss: true,
+		},
+		{
+			name:         "untyped session not found string does not replay",
+			err:          errors.New("session not found"),
+			wantReplay:   false,
+			wantConnLoss: true,
+		},
+		{
+			name:         "io.EOF is ambiguous disconnect",
+			err:          io.EOF,
+			wantReplay:   false,
+			wantConnLoss: true,
+		},
+		{
+			name:         "io.ErrUnexpectedEOF is ambiguous disconnect",
+			err:          io.ErrUnexpectedEOF,
+			wantReplay:   false,
+			wantConnLoss: true,
+		},
+		{
+			name:         "ErrConnectionClosed wrapping ErrSessionMissing is ambiguous disconnect",
+			err:          fmt.Errorf("%w: calling %q: %w", mcp.ErrConnectionClosed, "tools/call", mcp.ErrSessionMissing),
+			wantReplay:   false,
+			wantConnLoss: true,
+		},
+		{
+			name:         "mcp.ErrConnectionClosed is ambiguous disconnect",
+			err:          mcp.ErrConnectionClosed,
+			wantReplay:   false,
+			wantConnLoss: true,
+		},
+		{
+			name:         "jsonrpc error alongside io.EOF is ambiguous disconnect",
+			err:          fmt.Errorf("%w: %w", &jsonrpc.Error{Code: -32005, Message: "rejected by transport"}, io.EOF),
+			wantReplay:   false,
+			wantConnLoss: true,
+		},
+		{
+			name:         "streamable SSE request terminated without response is ambiguous disconnect",
+			err:          errors.New("request terminated without response"),
+			wantReplay:   false,
+			wantConnLoss: true,
+		},
+		{
+			name:         "jsonrpc error mentioning request terminated without response is not connection error",
+			err:          &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "request terminated without response"},
+			wantReplay:   false,
+			wantConnLoss: false,
+		},
+		{
+			name:         "jsonrpc error mentioning EOF is not connection error",
+			err:          &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "upstream EOF"},
+			wantReplay:   false,
+			wantConnLoss: false,
+		},
+		{
+			name:         "jsonrpc error mentioning session not found is not connection error",
+			err:          &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "session not found"},
+			wantReplay:   false,
+			wantConnLoss: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.wantReplay, canReplayCallTool(tt.err))
+			assert.Equal(t, tt.wantConnLoss, isConnectionError(tt.err))
+		})
+	}
+}
+
+func TestCallToolAmbiguousDisconnectOnRetryRecoversWithoutSecondReplay(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		var callCount atomic.Int32
+		mock := newReconnectableMock()
+		mock.callToolFn = func(_ context.Context, _ *mcp.CallToolParams) (*mcp.CallToolResult, error) {
+			switch callCount.Add(1) {
+			case 1:
+				return nil, fmt.Errorf("tools/call: %w", mcp.ErrSessionMissing)
+			case 2:
+				return nil, io.EOF
+			default:
+				return callToolResult(&mcp.TextContent{Text: "unexpected"}), nil
+			}
+		}
+
+		ts := newTestToolset("test-server", "test-server", mock)
+		require.NoError(t, ts.Start(t.Context()))
+		t.Cleanup(func() { _ = ts.Stop(context.WithoutCancel(t.Context())) })
+
+		_, err := ts.callTool(t.Context(), tools.ToolCall{
+			Function: tools.FunctionCall{Name: "test_tool", Arguments: `{}`},
+		}, tools.NopRuntime{})
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "may have already run")
+		assert.Equal(t, int32(2), callCount.Load(), "ambiguous disconnect on the permitted retry must not replay a second time")
+
+		// Confirm RequestRestart triggered a background reconnect for the replacement session.
+		select {
+		case <-ts.supervisor.Restarted():
+		case <-time.After(5 * time.Second):
+			t.Fatal("supervisor did not reconnect after ambiguous disconnect on retry")
+		}
+	})
+}
+
+func TestClientSessionDelayedCloseDoesNotCloseReplacement(t *testing.T) {
+	t.Parallel()
+
+	var closeCount atomic.Int32
+	mock := &countingCloseMock{closeCount: &closeCount}
+	ts := newTestToolset("test-server", "test-server", mock)
+	connector := &clientConnector{ts: ts}
+
+	s1, err := connector.Connect(t.Context())
+	require.NoError(t, err)
+	s2, err := connector.Connect(t.Context())
+	require.NoError(t, err)
+
+	// Delayed Close on the older session must not close the replacement.
+	require.NoError(t, s1.Close(t.Context()))
+	assert.Equal(t, int32(0), closeCount.Load())
+
+	// Closing the active session still closes the client once.
+	require.NoError(t, s2.Close(t.Context()))
+	assert.Equal(t, int32(1), closeCount.Load())
+}
+
+type countingCloseMock struct {
+	mockMCPClient
+
+	closeCount *atomic.Int32
+}
+
+func (m *countingCloseMock) Close(context.Context) error {
+	m.closeCount.Add(1)
+	return nil
+}
+
+func TestBoundSessionCleanupPreservesReplacementState(t *testing.T) {
+	t.Parallel()
+
+	oldEvents := &eventClient{}
+	oldSkills := &skillClient{}
+	newEvents := &eventClient{}
+	newSkills := &skillClient{}
+
+	sc := &sessionClient{
+		events: oldEvents,
+		skills: oldSkills,
+	}
+	oldSnap := sc.captureBoundSession()
+
+	// Simulate replacement Initialize publishing new events/skills while
+	// c.session is still nil.
+	sc.mu.Lock()
+	sc.events = newEvents
+	sc.skills = newSkills
+	sc.mu.Unlock()
+
+	require.NoError(t, sc.closeBoundSession(oldSnap))
+
+	sc.mu.RLock()
+	defer sc.mu.RUnlock()
+	assert.Same(t, newEvents, sc.events, "delayed close must not clear replacement events")
+	assert.Same(t, newSkills, sc.skills, "delayed close must not clear replacement skills")
+}
+
+func TestClientSessionSessionOwnedUsesCustomClose(t *testing.T) {
+	t.Parallel()
+
+	wantErr := errors.New("sanitized session-owned close error")
+	client := &sessionOwnedCustomCloseClient{closeErr: wantErr}
+	ts := newTestToolset("session-owned", "session-owned", client)
+	ts.sessionOwned = true
+	connector := &clientConnector{ts: ts}
+
+	sess, err := connector.Connect(t.Context())
+	require.NoError(t, err)
+	require.ErrorIs(t, sess.Close(t.Context()), wantErr)
+	assert.Equal(t, int32(1), client.closeCalls.Load())
+}
+
+type sessionOwnedCustomCloseClient struct {
+	sessionClient
+
+	closeCalls atomic.Int32
+	closeErr   error
+}
+
+func (c *sessionOwnedCustomCloseClient) Initialize(context.Context, *mcp.InitializeRequest) (*mcp.InitializeResult, error) {
+	return &mcp.InitializeResult{}, nil
+}
+
+func (c *sessionOwnedCustomCloseClient) Close(context.Context) error {
+	c.closeCalls.Add(1)
+	return c.closeErr
+}
+
+func TestDispatchCallToolRequiresPublishedSupervisorSession(t *testing.T) {
+	t.Parallel()
+
+	client := &sessionOwnedCustomCloseClient{}
+	// Simulate Initialize publishing an SDK session before the supervisor
+	// installs its lifecycle.Session.
+	client.setSession(&mcp.ClientSession{})
+
+	ts := newTestToolset("remote", "remote", client)
+	res, dispatched, _, err := ts.dispatchCallTool(t.Context(), &mcp.CallToolParams{Name: "tool"})
+	require.ErrorIs(t, err, errSessionNotInitialized)
+	assert.Nil(t, res)
+	assert.Nil(t, dispatched)
 }

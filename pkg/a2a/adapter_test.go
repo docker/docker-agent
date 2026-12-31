@@ -7,7 +7,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/genai"
 
-	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/sources"
 	"github.com/docker/docker-agent/pkg/servesafety"
 	"github.com/docker/docker-agent/pkg/session"
@@ -16,12 +15,12 @@ import (
 )
 
 func TestNewDockerAgentAdapter(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "DUMMY")
+	t.Parallel()
 
 	agentSource, err := sources.Resolve("testdata/basic.yaml", nil)
 	require.NoError(t, err)
 
-	team, err := teamloader.Load(t.Context(), agentSource, &config.RuntimeConfig{}, loaderdefaults.Opts()...)
+	team, err := teamloader.Load(t.Context(), agentSource, offlineRuntimeConfig(), loaderdefaults.Opts()...)
 	require.NoError(t, err)
 	defer func() {
 		require.NoError(t, team.StopToolSets(t.Context()))
@@ -35,12 +34,12 @@ func TestNewDockerAgentAdapter(t *testing.T) {
 }
 
 func TestNewCAgentAdapter_NonExistent(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "DUMMY")
+	t.Parallel()
 
 	agentSource, err := sources.Resolve("testdata/basic.yaml", nil)
 	require.NoError(t, err)
 
-	team, err := teamloader.Load(t.Context(), agentSource, &config.RuntimeConfig{}, loaderdefaults.Opts()...)
+	team, err := teamloader.Load(t.Context(), agentSource, offlineRuntimeConfig(), loaderdefaults.Opts()...)
 	require.NoError(t, err)
 	defer func() {
 		require.NoError(t, team.StopToolSets(t.Context()))

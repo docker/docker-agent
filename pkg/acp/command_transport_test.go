@@ -16,7 +16,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/agent"
-	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/skills"
@@ -280,7 +279,7 @@ func TestNewSessionNotificationDoesNotStrandCommandBudget(t *testing.T) {
 	// Make each advertisement > half of maxPendingCommandBytes so a single stranded
 	// notification would block a subsequent valid session/new from advertising commands.
 	largeDesc := strings.Repeat("d", maxPendingCommandBytes/2+1024)
-	a := NewAgent(nil, &config.RuntimeConfig{}, session.NewInMemorySessionStore())
+	a := NewAgent(nil, testRuntimeConfig(), session.NewInMemorySessionStore())
 	a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 		root := agent.New("root", "test",
 			agent.WithModel(&mockProvider{id: modelsdev.NewID("test", "commands")}),

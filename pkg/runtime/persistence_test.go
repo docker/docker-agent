@@ -1,7 +1,6 @@
 package runtime
 
 import (
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -12,16 +11,13 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	sessionprompt "github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 )
 
 func TestStoreUsageKeepsSubSessionCostAfterCompaction(t *testing.T) {
 	t.Parallel()
 
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, store.Close()) })
+	store := openMemorySQLiteStore(t)
 	r := &LocalRuntime{sessionStore: store, now: time.Now}
 
 	sess := session.New(session.WithUserMessage("hi"))
@@ -73,7 +69,7 @@ func TestEmitErrorPersistsErrorItem(t *testing.T) {
 func TestRunStreamPersistsPromptCreatedAt(t *testing.T) {
 	t.Parallel()
 
-	store := openSessionStore(t, filepath.Join(t.TempDir(), "session.db"))
+	store := openMemorySQLiteStore(t)
 	model := &queueProvider{id: "test/main", streams: []chat.MessageStream{
 		newStreamBuilder().AddContent("reply").AddStopWithUsage(10, 5).Build(),
 	}}
@@ -99,7 +95,7 @@ func TestRunStreamPersistsPromptCreatedAt(t *testing.T) {
 func TestRunStreamPersistsPromptRecall(t *testing.T) {
 	t.Parallel()
 
-	store := openSessionStore(t, filepath.Join(t.TempDir(), "session.db"))
+	store := openMemorySQLiteStore(t)
 	model := &queueProvider{id: "test/main", streams: []chat.MessageStream{
 		newStreamBuilder().AddContent("reply").AddStopWithUsage(10, 5).Build(),
 	}}
@@ -126,7 +122,7 @@ func TestRunStreamPersistsPromptCreatedAt_EdgeCases(t *testing.T) {
 	t.Run("empty CreatedAt gets fallback timestamp", func(t *testing.T) {
 		t.Parallel()
 
-		store := openSessionStore(t, filepath.Join(t.TempDir(), "session.db"))
+		store := openMemorySQLiteStore(t)
 		model := &queueProvider{id: "test/main", streams: []chat.MessageStream{
 			newStreamBuilder().AddContent("reply").AddStopWithUsage(10, 5).Build(),
 		}}
@@ -154,7 +150,7 @@ func TestRunStreamPersistsPromptCreatedAt_EdgeCases(t *testing.T) {
 	t.Run("request-assembly marks do not leak into storage", func(t *testing.T) {
 		t.Parallel()
 
-		store := openSessionStore(t, filepath.Join(t.TempDir(), "session.db"))
+		store := openMemorySQLiteStore(t)
 		model := &queueProvider{id: "test/main", streams: []chat.MessageStream{
 			newStreamBuilder().AddContent("reply").AddStopWithUsage(10, 5).Build(),
 		}}

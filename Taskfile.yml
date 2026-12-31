@@ -87,6 +87,42 @@ tasks:
     cmds:
       - CHECK_MODELS_DEV_LIVE=1 go test -count=1 -run TestExamplesAgainstLiveModelsDev ./pkg/config/
 
+  install-acp-tck:
+    desc: One-time networked setup for offline ACP v1 checks (downloads Go deps, builds docker-agent and acptck runner, installs pinned acp-tck v0.6.0 into .cache/acp-tck-venv; requires Python >= 3.14)
+    cmds:
+      - go mod download
+      - task: build
+      - mkdir -p .cache/bin
+      - go build -ldflags="-s -w" -o .cache/bin/acptck{{exeExt}} ./scripts/acptck
+      - |
+        set -eu
+        VENV_DIR=".cache/acp-tck-venv"
+        PIN="git+https://github.com/agentclientprotocol/acp-tck.git@9ac481c8f418471fe53cc3305990cba219f8345c"
+        mkdir -p .cache
+        if command -v uv >/dev/null 2>&1; then
+          uv venv --clear "$VENV_DIR"
+          uv pip install --python "$VENV_DIR" "$PIN"
+        else
+          python3 -m venv --clear "$VENV_DIR"
+          if [ -f "$VENV_DIR/Scripts/python.exe" ]; then
+            VENV_PY="$VENV_DIR/Scripts/python.exe"
+          else
+            VENV_PY="$VENV_DIR/bin/python"
+          fi
+          "$VENV_PY" -m pip install --upgrade pip
+          "$VENV_PY" -m pip install "$PIN"
+        fi
+
+  check-acp-tck:
+    desc: Run offline ACP v1 compatibility check using pre-built .cache/bin/acptck, ./bin/docker-agent, and pre-installed acp-tck (no network or Go toolchain access)
+    cmds:
+      - |
+        if [ ! -f ".cache/bin/acptck{{exeExt}}" ]; then
+          echo "acptck runner not built at .cache/bin/acptck{{exeExt}}; run 'task install-acp-tck' once with network access first." >&2
+          exit 2
+        fi
+        ./.cache/bin/acptck{{exeExt}} --binary ./bin/docker-agent{{exeExt}} {{.CLI_ARGS}}
+
   check-plan-cross:
     desc: Cross-compile the plan storage and host plans packages for every file-lock build-tag variant (plus the plan-consuming CLI and TUI packages on windows)
     cmds:
@@ -95,6 +131,11 @@ tasks:
       - GOOS=js GOARCH=wasm go build ./pkg/tools/builtin/plan/ ./pkg/plans/
       - GOOS=wasip1 GOARCH=wasm go build ./pkg/tools/builtin/plan/ ./pkg/plans/
       - GOOS=plan9 GOARCH=amd64 go build ./pkg/tools/builtin/plan/ ./pkg/plans/
+
+  generate-providers:
+    desc: Regenerate the provider credentials table in docs/providers/overview/index.md from catalog JSON
+    cmds:
+      - go run ./scripts/genproviders
 
   generate-ts:
     desc: Generate the TypeScript SDK types and JSON Schemas from the Go API types
@@ -204,6 +245,13 @@ tasks:
       - go test -ldflags="-w" -count=1 -tags docker_agent_no_hook_templates -run HookTemplatesDisabled ./pkg/hooks ./pkg/hooks/builtins
       - go test -ldflags="-w" -count=1 -tags docker_agent_no_js_expansion ./pkg/js ./pkg/upstream ./pkg/tools/builtin/fetch ./pkg/tools/builtin/api/...
 
+  warm-cross-cache:
+    desc: Compile cross-compile targets without executing tests to warm the CI build cache
+    cmds:
+      - task: check-plan-cross
+      - go test -ldflags="-w" -c -o /dev/null -tags docker_agent_no_hook_templates ./pkg/hooks ./pkg/hooks/builtins
+      - go test -ldflags="-w" -c -o /dev/null -tags docker_agent_no_js_expansion ./pkg/js ./pkg/upstream ./pkg/tools/builtin/fetch ./pkg/tools/builtin/api/...
+
   test-race:
     desc: Run tests with the race detector and shuffled order (slow; CI runs it on main only)
     cmds:
@@ -222,6 +270,7 @@ tasks:
 
   prepare-wasm-small:
     internal: true
+    run: once
     sources:
       - go.mod
       - go.sum
@@ -235,32 +284,93 @@ tasks:
   # under `task test`, so CI calls this to avoid recompiling the e2e package.
   test-wasm-js:
     desc: Run portable runtime, tool and provider tests under GOOS=js (requires Node)
+    deps:
+      - test-wasm-js-default
+      - test-wasm-js-filtered
+      - test-wasm-js-rag
+      - test-wasm-js-cloud
+      - test-wasm-js-small
+
+  test-wasm-js-default:
+    internal: true
+    cmds:
+      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" ./cmd/wasm ./pkg/embeddedchat ./pkg/fuzzy/... ./pkg/tools/builtin/calculator ./pkg/tools/builtin/datetime ./pkg/tools/builtin/deferred ./pkg/tools/builtin/think ./pkg/tools/builtin/random ./pkg/tools/builtin/todo ./pkg/tools/builtin/memory ./pkg/memory/database/inmemory ./pkg/tools/codemode ./pkg/tools/toon ./pkg/rag ./pkg/rag/strategy
+
+  test-wasm-js-filtered:
+    internal: true
+    cmds:
+      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" pkg/model/provider/factory_js_openai_vendor_test.go
+      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" -run '^TestLimitLargeToolResults|^TestEnvironmentInfo' ./pkg/hooks/builtins
+      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" -run 'MemoryStorage|Conformance' ./pkg/tools/builtin/plan
+      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" -run 'Egress|TestWithOAuthTokenStore' ./pkg/httpclient ./pkg/tools/mcp
+
+  test-wasm-js-rag:
+    internal: true
+    cmds:
+      - GOOS=js GOARCH=wasm go test -tags docker_agent_wasm_rag -exec="{{.WASM_EXEC}}" ./cmd/wasm
+
+  test-wasm-js-cloud:
+    internal: true
+    cmds:
+      - GOOS=js GOARCH=wasm go test -tags docker_agent_wasm_cloud -exec="{{.WASM_EXEC}}" ./cmd/wasm ./pkg/model/provider/bedrock ./pkg/model/provider/gemini ./pkg/model/provider/anthropic/vertex ./pkg/model/provider/vertexai
+
+  test-wasm-js-small:
+    internal: true
     deps: [prepare-wasm-small]
     cmds:
-      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" ./cmd/wasm
-      - GOOS=js GOARCH=wasm go test -tags docker_agent_wasm_rag -exec="{{.WASM_EXEC}}" ./cmd/wasm
       - go test -mod=readonly -modfile=bin/wasm-small/small.mod github.com/anthropics/anthropic-sdk-go/internal/apijson github.com/openai/openai-go/v3/internal/apijson github.com/pb33f/ordered-map/v2
       - go test -mod=readonly -modfile=bin/wasm-small/small.mod -run '^Test(ChatCompletionParamsPreserveUnknown|DecisionInputMessagesWithoutType|ParamUnionListRoot|StandaloneParamUnion)' github.com/openai/openai-go/v3
       - GOOS=js GOARCH=wasm go test -mod=readonly -modfile=bin/wasm-small/small.mod -tags {{.WASM_SMALL_TAGS}} -run '^Test(SmallProfile|DemoProviders)' -exec="{{.WASM_EXEC}}" ./cmd/wasm
-      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" pkg/model/provider/factory_js_openai_vendor_test.go
-      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" -run '^TestLimitLargeToolResults|^TestEnvironmentInfo' ./pkg/hooks/builtins
-      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" ./pkg/embeddedchat ./pkg/fuzzy/... ./pkg/tools/builtin/calculator ./pkg/tools/builtin/datetime ./pkg/tools/builtin/deferred ./pkg/tools/builtin/think ./pkg/tools/builtin/random ./pkg/tools/builtin/todo ./pkg/tools/builtin/memory ./pkg/memory/database/inmemory ./pkg/tools/codemode ./pkg/tools/toon ./pkg/rag ./pkg/rag/strategy
-      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" -run 'MemoryStorage|Conformance' ./pkg/tools/builtin/plan
-      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" -run 'Egress|TestWithOAuthTokenStore' ./pkg/httpclient ./pkg/tools/mcp
-      - GOOS=js GOARCH=wasm go test -tags docker_agent_wasm_cloud -exec="{{.WASM_EXEC}}" ./cmd/wasm ./pkg/model/provider/bedrock ./pkg/model/provider/gemini ./pkg/model/provider/anthropic/vertex ./pkg/model/provider/vertexai
 
   test-wasm-bridge:
     desc: Build WASM variants and test their JavaScript API under Node
+    deps:
+      - test-wasm-bridge-default
+      - test-wasm-bridge-rag
+      - test-wasm-bridge-small
+
+  test-wasm-bridge-default:
+    internal: true
     cmds:
-      - GOOS=js GOARCH=wasm go build -tags docker_agent_wasm_rag -o cmd/wasm/web/docker-agent.wasm ./cmd/wasm
-      - node cmd/wasm/smoke_test.js
-      - node --test cmd/wasm/node/rag_test.js
-      - task: build-wasm-small
-      - node --test cmd/wasm/node/small_test.js
       - GOOS=js GOARCH=wasm go build -o cmd/wasm/web/docker-agent.wasm ./cmd/wasm
       - node --test cmd/wasm/web/events_test.js
-      - node cmd/wasm/smoke_test.js
-      - node --test cmd/wasm/node/bridge_test.js cmd/wasm/node/rag_off_test.js
+      - DOCKER_AGENT_WASM="" node cmd/wasm/smoke_test.js
+      - DOCKER_AGENT_WASM="" node --test cmd/wasm/node/bridge_test.js cmd/wasm/node/rag_off_test.js
+
+  test-wasm-bridge-rag:
+    internal: true
+    cmds:
+      - GOOS=js GOARCH=wasm go build -tags docker_agent_wasm_rag -o bin/wasm-bridge/rag.wasm ./cmd/wasm
+      - DOCKER_AGENT_WASM=bin/wasm-bridge/rag.wasm node cmd/wasm/smoke_test.js
+      - DOCKER_AGENT_WASM=bin/wasm-bridge/rag.wasm node --test cmd/wasm/node/rag_test.js
+
+  test-wasm-bridge-small:
+    internal: true
+    cmds:
+      - task: build-wasm-small
+        vars:
+          WASM_OUT: bin/wasm-small/docker-agent.wasm
+      - DOCKER_AGENT_WASM=bin/wasm-small/docker-agent.wasm node --test cmd/wasm/node/small_test.js
+
+  warm-wasm-js-cache:
+    desc: Compile WASM JS test targets without executing tests to warm the CI build cache
+    deps: [prepare-wasm-small]
+    cmds:
+      - GOOS=js GOARCH=wasm go test -c -o /dev/null ./cmd/wasm ./pkg/hooks/builtins ./pkg/embeddedchat ./pkg/fuzzy/... ./pkg/tools/builtin/calculator ./pkg/tools/builtin/datetime ./pkg/tools/builtin/deferred ./pkg/tools/builtin/think ./pkg/tools/builtin/random ./pkg/tools/builtin/todo ./pkg/tools/builtin/memory ./pkg/memory/database/inmemory ./pkg/tools/codemode ./pkg/tools/toon ./pkg/rag ./pkg/rag/strategy ./pkg/tools/builtin/plan ./pkg/httpclient ./pkg/tools/mcp
+      - GOOS=js GOARCH=wasm go test -c -o /dev/null pkg/model/provider/factory_js_openai_vendor_test.go
+      - GOOS=js GOARCH=wasm go test -c -o /dev/null -tags docker_agent_wasm_rag ./cmd/wasm
+      - GOOS=js GOARCH=wasm go test -c -o /dev/null -tags docker_agent_wasm_cloud ./cmd/wasm ./pkg/model/provider/bedrock ./pkg/model/provider/gemini ./pkg/model/provider/anthropic/vertex ./pkg/model/provider/vertexai
+      - GOOS=js GOARCH=wasm go test -c -o /dev/null -mod=readonly -modfile=bin/wasm-small/small.mod -tags {{.WASM_SMALL_TAGS}} ./cmd/wasm
+      - go test -c -o /dev/null -mod=readonly -modfile=bin/wasm-small/small.mod github.com/anthropics/anthropic-sdk-go/internal/apijson github.com/openai/openai-go/v3/internal/apijson github.com/pb33f/ordered-map/v2 github.com/openai/openai-go/v3
+
+  warm-wasm-bridge-cache:
+    desc: Compile WASM bridge targets without executing tests to warm the CI build cache
+    deps: [prepare-wasm-small]
+    cmds:
+      - GOOS=js GOARCH=wasm go build -tags docker_agent_wasm_rag -o /dev/null ./cmd/wasm
+      - GOOS=js GOARCH=wasm go build -mod=readonly -modfile=bin/wasm-small/small.mod -trimpath -gcflags=all=-l -ldflags="-s -w" -tags {{.WASM_SMALL_TAGS}} -o /dev/null ./cmd/wasm
+      - go build -o /dev/null ./scripts/wasmpack
+      - GOOS=js GOARCH=wasm go build -o /dev/null ./cmd/wasm
 
   build-wasm-small:
     desc: Build the size-optimised browser binary (requires Binaryen's wasm-opt)
@@ -273,7 +383,7 @@ tasks:
       - go run ./scripts/wasmpack -o bin/wasm-small/packed.wasm bin/wasm-small/unpacked.wasm
       - >-
         wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext
-        --strip-debug --strip-producers bin/wasm-small/packed.wasm -o cmd/wasm/web/docker-agent.wasm
+        --strip-debug --strip-producers bin/wasm-small/packed.wasm -o {{.WASM_OUT | default "cmd/wasm/web/docker-agent.wasm" | shellQuote}}
 
   test-wasm-browser:
     desc: Test real browser fetch, tools and RAG (requires Chrome and openssl)

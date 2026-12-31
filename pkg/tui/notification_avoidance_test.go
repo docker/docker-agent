@@ -135,17 +135,17 @@ func TestNotificationLiftFollowsResizeAndTabAndCloseClick(t *testing.T) {
 
 func TestNotificationStackLeavesComposerGripGap(t *testing.T) {
 	m, _, _ := frozenClockRoot(t, 80, 30)
-	row := m.contentHeight
-	m.composerGrip.Set(true, false, true) // Paint the grip without a toast hover event.
+	row := m.layout.contentHeight
+	m.layout.composerGrip.Set(true, false, true) // Paint the grip without a toast hover event.
 	// Put a narrow item over the composer divider, leaving its middle exposed.
 	// The additional height of the older, wider item puts it over the chat.
-	m.notification.SetSize(m.width, row+4)
+	m.notification.SetSize(m.layout.width, row+4)
 	show := func(text string) { m.Update(notification.ShowMsg{Text: text}) }
 	show(strings.Repeat("wide ", 12))
 	show("tiny")
 
-	gapX := m.width / 2
-	coveredX := m.width - 4
+	gapX := m.layout.width / 2
+	coveredX := m.layout.width - 4
 	frame := m.View().Content
 	screen := uv.NewScreenBuffer(lipgloss.Width(frame), lipgloss.Height(frame))
 	uv.NewStyledString(frame).Draw(&screen, screen.Bounds())
@@ -155,11 +155,11 @@ func TestNotificationStackLeavesComposerGripGap(t *testing.T) {
 	// No motion before this click: the toast may only copy after hover, but
 	// even a cold click must not grab the covered part of the divider.
 	m.Update(tea.MouseClickMsg{X: coveredX, Y: row, Button: tea.MouseLeft})
-	require.False(t, m.isDragging)
+	require.False(t, m.layout.isDragging)
 	m.Update(tea.MouseClickMsg{X: gapX, Y: row, Button: tea.MouseLeft})
-	require.True(t, m.isDragging, "clicks through the gap reach the visible divider")
+	require.True(t, m.layout.isDragging, "clicks through the gap reach the visible divider")
 	m.Update(tea.MouseReleaseMsg{X: coveredX, Y: row, Button: tea.MouseLeft})
-	require.False(t, m.isDragging, "a captured drag releases even over the toast")
+	require.False(t, m.layout.isDragging, "a captured drag releases even over the toast")
 }
 
 func TestNotificationGapPreservesTranscriptTextAndClick(t *testing.T) {
@@ -172,7 +172,7 @@ func TestNotificationGapPreservesTranscriptTextAndClick(t *testing.T) {
 			continue
 		}
 		// Put the short toast's body on the same row as the transcript text.
-		m.notification.SetSize(m.width, y+4)
+		m.notification.SetSize(m.layout.width, y+4)
 		m.Update(notification.ShowMsg{Text: strings.Repeat("wide ", 12)})
 		m.Update(notification.ShowMsg{Text: "tiny"})
 		line = strings.Split(ansi.Strip(m.View().Content), "\n")[y]
@@ -188,7 +188,7 @@ func TestNotificationGapPreservesTranscriptTextAndClick(t *testing.T) {
 func TestLeanViewDoesNotShowNotifications(t *testing.T) {
 	m, _, _ := frozenClockRoot(t, 80, 30)
 	m.leanMode = true
-	m.Update(tea.WindowSizeMsg{Width: m.width, Height: m.height})
+	m.Update(tea.WindowSizeMsg{Width: m.layout.width, Height: m.layout.height})
 	base := m.View().Content
 	m.Update(notification.ShowMsg{Text: "No overlay in lean mode"})
 	require.Equal(t, base, m.View().Content)
@@ -214,7 +214,7 @@ func TestNotificationsClipKittyPlacements(t *testing.T) {
 	m.Update(agentruntime.StreamStopped("profile", "root", "normal"))
 
 	writeFrame := func() string {
-		m.viewCacheValid = false
+		m.view.valid = false
 		out.Reset()
 		_, err := m.imageWriter.Write([]byte(m.View().Content))
 		require.NoError(t, err)

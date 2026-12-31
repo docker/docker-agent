@@ -38,6 +38,7 @@ func newTask(id a2a.TaskID, contextID string, state a2a.TaskState) *a2a.Task {
 }
 
 func TestTaskCreateGetRoundTrip(t *testing.T) {
+	t.Parallel()
 	s := newTestTasks(t)
 	ctx := asUser(t.Context(), "alice")
 
@@ -57,6 +58,7 @@ func TestTaskCreateGetRoundTrip(t *testing.T) {
 }
 
 func TestTaskOwnershipIsMasked(t *testing.T) {
+	t.Parallel()
 	s := newTestTasks(t)
 	alice := asUser(t.Context(), "alice")
 	bob := asUser(t.Context(), "bob")
@@ -71,6 +73,7 @@ func TestTaskOwnershipIsMasked(t *testing.T) {
 }
 
 func TestTaskUpdateVersioning(t *testing.T) {
+	t.Parallel()
 	s := newTestTasks(t)
 	ctx := asUser(t.Context(), "alice")
 
@@ -98,6 +101,7 @@ func TestTaskUpdateVersioning(t *testing.T) {
 }
 
 func TestTaskListFiltersAndPaginates(t *testing.T) {
+	t.Parallel()
 	s := newTestTasks(t)
 	clock := time.Unix(1_700_000_000, 0)
 	s.now = func() time.Time {
@@ -148,10 +152,9 @@ func TestTaskListFiltersAndPaginates(t *testing.T) {
 }
 
 func TestFailInterrupted(t *testing.T) {
+	t.Parallel()
 	ctx := asUser(t.Context(), "alice")
-	s, err := New(ctx, t.TempDir())
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	s := newTestStore(t)
 	tasks := s.Tasks(testAuth)
 
 	states := map[a2a.TaskID]a2a.TaskState{
@@ -192,6 +195,7 @@ func TestFailInterrupted(t *testing.T) {
 }
 
 func TestTaskPersistenceAcrossReopen(t *testing.T) {
+	t.Parallel()
 	ctx := asUser(t.Context(), "alice")
 	path := t.TempDir()
 
