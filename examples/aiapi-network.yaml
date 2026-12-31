@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=../agent-schema.json
+
+models:
+  aiapi_network_model:
+    provider: aiapi-network
+    model: deepseek-v4.1-flash
+    context_window: 1048576
+    max_tokens: 8192
+    capabilities:
+      image: true
+
+agents:
+  root:
+    model: aiapi_network_model
+    description: Assistant using AI API (aiapi.network)
+    instruction: |
+      You are a helpful assistant.
+    toolsets:
+      # File access is limited to the directory the agent runs in.
+      - type: filesystem
+        allow_list:
+          - "."
+      - type: think

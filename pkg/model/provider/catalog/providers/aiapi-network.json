@@ -1,0 +1,11 @@
+{
+  "name": "aiapi-network",
+  "display_name": "AI API (aiapi.network)",
+  "api_type": "openai",
+  "api_flavor": "gateway",
+  "base_url": "https://api.aiapi.network/v1",
+  "token_env_vars": [
+    "AI_API_KEY"
+  ],
+  "models_dev_absent": true
+}
