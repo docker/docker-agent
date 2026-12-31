@@ -26,6 +26,8 @@ const (
 
 	catalogBodyV1 = `{"registry":{"fetch":{"type":"server"}}}`
 	catalogBodyV2 = `{"registry":{"fetch":{"type":"server"},"github-official":{"type":"server"}}}`
+
+	catalogBodyWithVolumes = `{"registry":{"markitdown":{"type":"server","volumes":["{{markitdown.paths|volume|into}}"]}}}`
 )
 
 var (
@@ -33,6 +35,9 @@ var (
 	catalogV2 = Catalog{
 		"fetch":           {Type: "server"},
 		"github-official": {Type: "server"},
+	}
+	catalogWithVolumes = Catalog{
+		"markitdown": {Type: "server", Volumes: []string{"{{markitdown.paths|volume|into}}"}},
 	}
 )
 
@@ -145,6 +150,25 @@ var catalogFetchScenarios = map[string]catalogFetchScenario{
 			cached := loadFromDisk(cacheFile)
 			assert.Equal(t, catalogV2, cached.Catalog)
 			assert.Equal(t, etagV2, cached.ETag)
+		},
+	},
+	// A cache written before Server gained fields (no schema) must not be
+	// revalidated by ETag, or a 304 would keep serving it without them.
+	"pre-schema cache is refetched unconditionally": {
+		respond: respondWith(http.StatusOK, etagV2, catalogBodyWithVolumes),
+		run: func(t *testing.T, cacheFile string, rt *fakeCatalogTransport) {
+			t.Helper()
+			legacy := `{"catalog":{"markitdown":{"type":"server"}},"etag":` + strconv.Quote(etagV1) + `}`
+			require.NoError(t, os.WriteFile(cacheFile, []byte(legacy), 0o600))
+
+			catalog, err := fetchAndCache(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, catalogWithVolumes, catalog)
+			assert.Equal(t, []string{""}, rt.sentIfNoneMatch())
+
+			cached := loadFromDisk(cacheFile)
+			assert.Equal(t, catalogWithVolumes, cached.Catalog)
+			assert.Equal(t, catalogCacheSchema, cached.Schema)
 		},
 	},
 	"network error falls back to stale cache": {
@@ -283,6 +307,11 @@ func TestFetchAndCache_notModifiedReusesCache(t *testing.T) {
 func TestFetchAndCache_refreshedFetchUpdatesCacheAndETag(t *testing.T) {
 	t.Parallel()
 	runCatalogFetchScenario(t, "refreshed fetch updates cache and etag")
+}
+
+func TestFetchAndCache_preSchemaCacheIsRefetchedUnconditionally(t *testing.T) {
+	t.Parallel()
+	runCatalogFetchScenario(t, "pre-schema cache is refetched unconditionally")
 }
 
 func TestFetchAndCache_fallsBackToStaleCacheOnFailure(t *testing.T) {

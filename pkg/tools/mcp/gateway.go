@@ -43,13 +43,14 @@ var _ tools.ToolSet = (*GatewayToolset)(nil)
 
 // NewGatewayToolset creates an inert MCP gateway toolset. Secret and config
 // files are materialized only when Start or Restart acquires the subprocess.
-func NewGatewayToolset(_ context.Context, name, mcpServerName string, secrets []gateway.Secret, config any, envProvider environment.Provider, cwd string, policy ...lifecycle.Policy) (*GatewayToolset, error) {
+// A nil env lets the gateway inherit this process's environment.
+func NewGatewayToolset(_ context.Context, name, mcpServerName string, secrets []gateway.Secret, config any, envProvider environment.Provider, env []string, cwd string, policy ...lifecycle.Policy) (*GatewayToolset, error) {
 	configData, err := yaml.Marshal(map[string]any{mcpServerName: config})
 	if err != nil {
 		return nil, fmt.Errorf("marshaling config: %w", err)
 	}
 
-	inner := NewToolsetCommand(name, "docker", nil, nil, cwd, policy...)
+	inner := NewToolsetCommand(name, "docker", nil, env, cwd, policy...)
 	inner.description = "mcp(ref=" + mcpServerName + ")"
 	return &GatewayToolset{
 		Toolset:       inner,

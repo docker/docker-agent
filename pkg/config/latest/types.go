@@ -1820,6 +1820,13 @@ type Toolset struct {
 	// Relative paths are resolved relative to the agent's working directory.
 	WorkingDir string `json:"working_dir,omitempty"`
 
+	// For Docker MCP (`ref: docker:<name>`) toolsets - host paths the server's
+	// container may bind-mount. Each entry is passed to that server's gateway
+	// process only, as a read-only root (default) or an exact writable path.
+	// nil inherits the list of the referenced `mcps` definition; an empty list
+	// drops it, so omitzero must keep the two apart when marshaling.
+	AllowedPaths []MCPAllowedPath `json:"allowed_paths,omitzero"`
+
 	// For `mcp` and `lsp` tools — lifecycle policy controlling startup,
 	// restart, and backoff behaviour. nil means "use the resilient defaults"
 	// (auto-restart on failure, 5 attempts, 1s..32s exponential backoff).
@@ -1839,6 +1846,21 @@ func (t *Toolset) UnmarshalYAML(unmarshal func(any) error) error {
 // AllowPrivateIPsEnabled reports the effective boolean value for allow_private_ips.
 func (t *Toolset) AllowPrivateIPsEnabled() bool {
 	return t != nil && t.AllowPrivateIPs != nil && *t.AllowPrivateIPs
+}
+
+// MCPAllowedPath grants a Docker MCP server's container access to a host path.
+type MCPAllowedPath struct {
+	// Path supports ${env.VAR} and ~; relative paths are resolved against
+	// the toolset's working directory.
+	Path string `json:"path"`
+	// ReadOnly defaults to true. A writable entry allows exactly this path,
+	// not its subdirectories.
+	ReadOnly *bool `json:"read_only,omitempty" yaml:"read_only,omitempty"`
+}
+
+// IsReadOnly reports the effective read_only value.
+func (p MCPAllowedPath) IsReadOnly() bool {
+	return p.ReadOnly == nil || *p.ReadOnly
 }
 
 type Remote struct {

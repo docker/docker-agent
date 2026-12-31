@@ -23,6 +23,10 @@ const (
 	catalogCacheFileName = "mcp_catalog.json"
 	fetchTimeout         = 15 * time.Second
 
+	// catalogCacheSchema is bumped whenever Server gains fields, so an older
+	// cache is refetched instead of revalidated by ETag.
+	catalogCacheSchema = 2
+
 	// catalogJSON is the URL we actually fetch (JSON is ~3x faster to parse than YAML).
 	catalogJSON = "https://desktop.docker.com/mcp/catalog/v3/catalog.json"
 )
@@ -74,6 +78,7 @@ func Prefetch(ctx context.Context) {
 type cachedCatalog struct {
 	Catalog Catalog `json:"catalog"`
 	ETag    string  `json:"etag,omitempty"`
+	Schema  int     `json:"schema,omitempty"`
 }
 
 // Loader fetches and memoizes the MCP catalog. A single Loader fetches the
@@ -167,7 +172,11 @@ func fetchAndCache(ctx context.Context) (Catalog, error) {
 	cacheFile := cacheFilePath()
 	cached := loadFromDisk(cacheFile)
 
-	catalog, newETag, err := fetchFromNetwork(ctx, cached.ETag)
+	etag := cached.ETag
+	if cached.Schema != catalogCacheSchema {
+		etag = ""
+	}
+	catalog, newETag, err := fetchFromNetwork(ctx, etag)
 	if err != nil {
 		slog.DebugContext(ctx, "Failed to fetch MCP catalog from network, using cache", "error", err)
 		if cached.Catalog != nil {
@@ -207,7 +216,7 @@ func loadFromDisk(path string) cachedCatalog {
 }
 
 func saveToDisk(path string, catalog Catalog, etag string) {
-	data, err := json.Marshal(cachedCatalog{Catalog: catalog, ETag: etag})
+	data, err := json.Marshal(cachedCatalog{Catalog: catalog, ETag: etag, Schema: catalogCacheSchema})
 	if err != nil {
 		slog.Warn("Failed to marshal MCP catalog cache", "error", err)
 		return

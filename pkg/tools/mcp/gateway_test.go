@@ -254,7 +254,7 @@ func TestNewGatewayToolset_ErrorLeavesNoFiles(t *testing.T) {
 
 	ts, err := NewGatewayToolset(t.Context(), "toolset", "github",
 		[]gateway.Secret{{Name: "github.token", Env: "MISSING_VAR"}},
-		nil, mapEnvProvider{}, "")
+		nil, mapEnvProvider{}, nil, "")
 	require.NoError(t, err)
 
 	entries, err := os.ReadDir(dir)
@@ -274,7 +274,7 @@ func TestNewGatewayToolset_ConfigErrorLeavesNoFiles(t *testing.T) {
 	_, err := NewGatewayToolset(t.Context(), "toolset", "github",
 		[]gateway.Secret{{Name: "github.token", Env: "GITHUB_TOKEN"}},
 		make(chan int), // goccy/go-yaml cannot marshal channels
-		mapEnvProvider{"GITHUB_TOKEN": "abc"}, "")
+		mapEnvProvider{"GITHUB_TOKEN": "abc"}, nil, "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "marshaling config")
 
@@ -289,7 +289,7 @@ func TestNewGatewayToolset_DoesNotCreateFilesUntilStart(t *testing.T) {
 	ts, err := NewGatewayToolset(t.Context(), "toolset", "github",
 		[]gateway.Secret{{Name: "github.token", Env: "GITHUB_TOKEN"}},
 		map[string]any{"key": "value"},
-		mapEnvProvider{"GITHUB_TOKEN": "abc"}, "")
+		mapEnvProvider{"GITHUB_TOKEN": "abc"}, nil, "")
 	require.NoError(t, err)
 
 	entries, err := os.ReadDir(dir)

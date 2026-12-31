@@ -1,11 +1,14 @@
 package config
 
 import (
+	"encoding/json"
 	"testing"
 
+	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/config/legacy"
 )
 
@@ -168,4 +171,65 @@ func TestMCPDefinitions_WorkingDir(t *testing.T) {
 	require.Len(t, override.Toolsets, 1)
 	tsOverride := override.Toolsets[0]
 	assert.Equal(t, "./override/path", tsOverride.WorkingDir)
+}
+
+func TestMCPDefinitions_AllowedPaths(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := Load(t.Context(), NewFileSource("testdata/mcp_definitions_allowed_paths.yaml"))
+	require.NoError(t, err)
+
+	root, ok := cfg.Agents.Lookup("root")
+	require.True(t, ok)
+	require.Len(t, root.Toolsets, 1)
+	assert.Equal(t, "docker:markitdown", root.Toolsets[0].Ref)
+	assert.Equal(t, []latest.MCPAllowedPath{{Path: "./docs"}, {Path: "./shared", ReadOnly: new(false)}}, root.Toolsets[0].AllowedPaths, "an omitted list inherits the definition's grants")
+
+	// A toolset-level list replaces the definition's list.
+	override, ok := cfg.Agents.Lookup("override")
+	require.True(t, ok)
+	require.Len(t, override.Toolsets, 1)
+	assert.Equal(t, []latest.MCPAllowedPath{{Path: "./out", ReadOnly: new(false)}}, override.Toolsets[0].AllowedPaths)
+
+	optOut, ok := cfg.Agents.Lookup("opt_out")
+	require.True(t, ok)
+	require.Len(t, optOut.Toolsets, 1)
+	assert.Empty(t, optOut.Toolsets[0].AllowedPaths, "an explicit empty list drops the definition's grants")
+}
+
+func TestMCPAllowedPaths_EmptyListSurvivesMarshaling(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name  string
+		paths []latest.MCPAllowedPath
+	}{
+		{name: "omitted", paths: nil},
+		{name: "empty", paths: []latest.MCPAllowedPath{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			toolset := latest.Toolset{Type: "mcp", Ref: "markitdown", AllowedPaths: tt.paths}
+
+			data, err := yaml.Marshal(toolset)
+			require.NoError(t, err)
+			var fromYAML latest.Toolset
+			require.NoError(t, yaml.Unmarshal(data, &fromYAML))
+			assert.Equal(t, tt.paths, fromYAML.AllowedPaths)
+
+			data, err = json.Marshal(toolset)
+			require.NoError(t, err)
+			var fromJSON latest.Toolset
+			require.NoError(t, json.Unmarshal(data, &fromJSON))
+			assert.Equal(t, tt.paths, fromJSON.AllowedPaths)
+		})
+	}
+}
+
+func TestMCPDefinitions_AllowedPathsRequireDockerRef(t *testing.T) {
+	t.Parallel()
+
+	_, err := Load(t.Context(), NewFileSource("testdata/mcp_definitions_allowed_paths_local.yaml"))
+	require.ErrorContains(t, err, "allowed_paths is only valid for Docker MCP toolsets, but MCP definition 'local' has no docker ref")
 }
