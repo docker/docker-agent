@@ -167,6 +167,7 @@ func (r *LocalRuntime) streamStartAgentName(sess *session.Session) string {
 // runStream starts the run loop for sess. resume is the checkpoint the run is
 // taken up from; it is nil for a new run.
 func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idleRetryPolicy idleStreamRetryPolicy, resume *checkpoint) <-chan Event {
+	ctx = withRecallGeneration(ctx, r.recallGeneration.Load())
 	slog.DebugContext(ctx, "Starting runtime stream", "agent", r.streamStartAgentName(sess), "session_id", sess.ID)
 	events := make(chan Event, defaultEventChannelCapacity)
 	rootStream := !sess.IsSubSession()

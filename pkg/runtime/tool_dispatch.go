@@ -27,6 +27,17 @@ import (
 	"github.com/docker/docker-agent/pkg/tools/builtin/transfertask"
 )
 
+type recallGenerationKey struct{}
+
+func withRecallGeneration(ctx context.Context, gen uint64) context.Context {
+	return context.WithValue(ctx, recallGenerationKey{}, gen)
+}
+
+func recallGenerationFrom(ctx context.Context) (uint64, bool) {
+	gen, ok := ctx.Value(recallGenerationKey{}).(uint64)
+	return gen, ok
+}
+
 // processToolCalls builds a per-batch [toolexec.Dispatcher] and delegates
 // the per-call orchestration to it. The dispatcher owns the approval flow,
 // hook dispatch, tracing, telemetry, and event emission; this file only
@@ -99,8 +110,12 @@ func (r *LocalRuntime) processToolCalls(ctx context.Context, sess *session.Sessi
 	d.TodoLists = r.todoLists(ctx, sess, caller)
 	d.Handlers = handlers
 	d.Journal = journal
+	recallGen, ok := recallGenerationFrom(ctx)
+	if !ok {
+		recallGen = r.recallGeneration.Load()
+	}
 	d.Recall = func(ctx context.Context, _ *session.Session, _ *agent.Agent, message string) error {
-		return r.recall(ctx, QueuedMessage{Content: message})
+		return r.recallForGeneration(ctx, QueuedMessage{Content: message}, recallGen)
 	}
 	stopRun, stopMessage = d.Process(ctx, sess, calls, agentTools, &sinkEmitter{r: r, events: events, session: sess, caller: caller, detached: detached})
 	if accounting.used {

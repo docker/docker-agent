@@ -171,3 +171,40 @@ func TestDelegationRunner_ZeroValueAndEventHandlers(t *testing.T) {
 	assert.Equal(t, 1, plain)
 	assert.Equal(t, 1, contextual)
 }
+
+func TestBackgroundTaskRecallsDroppedWhenParentRetiresBeforeHandOver(t *testing.T) {
+	t.Parallel()
+
+	parent, err := NewLocalRuntime(t.Context(), newTestTeam(t), WithModelStore(mockModelStore{}))
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, parent.Close()) }()
+
+	var (
+		mu       sync.Mutex
+		recalled []string
+	)
+	parent.SetRecallHandler(func(_ context.Context, msg QueuedMessage) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		recalled = append(recalled, msg.Content)
+		return true
+	})
+
+	child, err := parent.delegation.deriveBackground(t.Context(), parent.team, "root")
+	require.NoError(t, err)
+
+	require.NoError(t, child.recall(t.Context(), QueuedMessage{Content: "queued-before-retire"}))
+
+	// /new retires the parent's conversation while the background task is still running.
+	parent.RetireRecalls()
+
+	// Closing the background task hands over its recalls to parent, which must drop them.
+	closeBackgroundRuntime(t.Context(), child, false)
+	require.NoError(t, child.recall(t.Context(), QueuedMessage{Content: "late-after-handover"}))
+
+	mu.Lock()
+	got := slices.Clone(recalled)
+	mu.Unlock()
+	assert.Empty(t, got, "recalls from a background task started before RetireRecalls must not reach the replacement conversation")
+	assert.Zero(t, parent.QueueStatus().SteerDepth)
+}

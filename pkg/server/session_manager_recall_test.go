@@ -127,3 +127,44 @@ func TestRecallSession_KeepsRecallProvenance(t *testing.T) {
 		require.ErrorIs(t, sm.recallSession(t.Context(), sess.ID, recall), wantErr)
 	})
 }
+
+type failOnceUpdateStore struct {
+	session.Store
+
+	failErr error
+	failed  bool
+}
+
+func (s *failOnceUpdateStore) UpdateSession(ctx context.Context, sess *session.Session) error {
+	if !s.failed {
+		s.failed = true
+		return s.failErr
+	}
+	return s.Store.UpdateSession(ctx, sess)
+}
+
+func TestRecallSession_MetadataWriteFailureAndRecoveryHasSingleCopy(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		sess := session.New()
+		sm := newTestSessionManager(t, sess, &scriptedStreamRuntime{})
+		writeErr := errors.New("metadata write failed")
+		sm.sessionStore = &failOnceUpdateStore{Store: sm.sessionStore, failErr: writeErr}
+
+		recall := runtime.QueuedMessage{Content: "job finished", Recall: true}
+		require.ErrorIs(t, sm.recallSession(t.Context(), sess.ID, recall), writeErr)
+		require.NoError(t, sm.recallSession(t.Context(), sess.ID, recall))
+		waitSessionIdle(t, sm, sess.ID)
+
+		stored, err := sm.sessionStore.GetSession(t.Context(), sess.ID)
+		require.NoError(t, err)
+		var recallCount int
+		for _, m := range stored.GetAllMessages() {
+			if m.Message.Content == "job finished" {
+				recallCount++
+			}
+		}
+		assert.Equal(t, 1, recallCount, "retried recall after metadata write failure must appear once in transcript")
+	})
+}

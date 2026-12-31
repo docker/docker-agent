@@ -625,6 +625,17 @@ func (s *Session) AddMessage(msg *Message) int {
 	return s.addMessageLocked(msg)
 }
 
+// TruncateMessages trims the transcript to at most n items, rolling back
+// uncommitted appends when a persistence write fails.
+func (s *Session) TruncateMessages(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n >= 0 && n < len(s.Messages) {
+		clear(s.Messages[n:])
+		s.Messages = s.Messages[:n]
+	}
+}
+
 // withPromptID gives a new explicit prompt a stable identity while preserving
 // the row identity of messages loaded from older transcripts.
 func (m *Message) withPromptID() *Message {

@@ -89,6 +89,9 @@ func (a *App) RetireEvents() {
 	if canceler, ok := a.runtime.(interface{ CancelElicitations() }); ok {
 		canceler.CancelElicitations()
 	}
+	if retire, ok := a.runtime.(interface{ RetireRecalls() }); ok {
+		retire.RetireRecalls()
+	}
 	if retire, ok := a.runtime.(interface{ RetireBackgroundEvents() }); ok {
 		retire.RetireBackgroundEvents()
 		ctx := a.events.eventContext(a.ctx())

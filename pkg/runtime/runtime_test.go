@@ -941,6 +941,80 @@ func TestRecallHandlerReceivesRecallProvenance(t *testing.T) {
 	assert.False(t, IsRecall(WithRecall(ctx, false)))
 }
 
+func TestRetireRecalls_DropsRejectedRetryAfterReplacementTurnStarts(t *testing.T) {
+	t.Parallel()
+
+	var capturedRT tools.Runtime
+	agentTools := []tools.Tool{{
+		Name:       "bg_tool",
+		Parameters: map[string]any{},
+		Handler: func(_ context.Context, _ tools.ToolCall, rt tools.Runtime) (*tools.ToolCallResult, error) {
+			capturedRT = rt
+			return tools.ResultSuccess("started"), nil
+		},
+	}}
+
+	prov := &mockProvider{id: "test/mock-model", stream: &mockStream{}}
+	root := agent.New("root", "You are a test agent",
+		agent.WithModel(prov),
+		agent.WithToolSets(newStubToolSet(nil, agentTools, nil)),
+	)
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+	require.NoError(t, err)
+
+	var handlerCalls int
+	rt.SetRecallHandler(func(_ context.Context, _ QueuedMessage) bool {
+		handlerCalls++
+		return false // simulate full recall backlog
+	})
+
+	sess := session.New(session.WithUserMessage("start job"), session.WithToolsApproved(true))
+	calls := []tools.ToolCall{{ID: "call-1", Type: "function", Function: tools.FunctionCall{Name: "bg_tool", Arguments: "{}"}}}
+	rt.processToolCalls(t.Context(), sess, root, calls, agentTools, NewChannelSink(make(chan Event, 8)), nil)
+	require.NotNil(t, capturedRT)
+
+	// Rejected while idle (backlog full).
+	require.Error(t, capturedRT.Recall(t.Context(), "old job finished"))
+	require.Equal(t, 1, handlerCalls)
+
+	// Conversation reset (/new) retires earlier recall handles.
+	rt.RetireRecalls()
+
+	// Replacement conversation starts a turn: retrying the old recall must not
+	// steer into the active replacement turn.
+	rt.activeRootStreams.Store(1)
+	require.NoError(t, capturedRT.Recall(t.Context(), "old job finished"))
+	assert.Zero(t, rt.QueueStatus().SteerDepth, "retired recall must not enter the replacement turn's steer queue")
+
+	// Even when the replacement conversation is idle, the retired recall must
+	// not reach the recall handler.
+	rt.activeRootStreams.Store(0)
+	require.NoError(t, capturedRT.Recall(t.Context(), "old job finished"))
+	assert.Equal(t, 1, handlerCalls, "retired recall must not invoke the recall handler")
+}
+
+func TestRetireRecalls_PurgesQueuedRecallsFromSteerQueue(t *testing.T) {
+	t.Parallel()
+
+	prov := &mockProvider{id: "test/mock-model", stream: &mockStream{}}
+	root := agent.New("root", "You are a test agent", agent.WithModel(prov))
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+	require.NoError(t, err)
+
+	rt.activeRootStreams.Store(1)
+	gen := rt.recallGeneration.Load()
+	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{ID: "user-1", Content: "user steer"}))
+	require.NoError(t, rt.recallForGeneration(t.Context(), QueuedMessage{Content: "stale recall"}, gen))
+	require.Equal(t, 2, rt.QueueStatus().SteerDepth)
+
+	rt.RetireRecalls()
+
+	drained := rt.control.drainSteer(t.Context())
+	require.Len(t, drained, 1, "RetireRecalls must purge queued recalls while keeping non-recall steer messages")
+	assert.Equal(t, "user-1", drained[0].ID)
+	assert.False(t, drained[0].Recall)
+}
+
 func TestProcessToolCallsRecallEnqueuesSteeringMessage(t *testing.T) {
 	t.Parallel()
 

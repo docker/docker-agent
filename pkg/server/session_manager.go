@@ -1484,8 +1484,9 @@ func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, m
 		}
 		recalled := session.UserMessage(msg.Content, msg.MultiContent...)
 		recalled.Message.Recall = msg.Recall
-		sess.AddMessage(recalled)
+		idx := sess.AddMessage(recalled)
 		if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
+			sess.TruncateMessages(idx)
 			recallErr = err
 			return nil
 		}
