@@ -1494,6 +1494,7 @@ func (sm *SessionManager) SteerSession(ctx context.Context, sessionID string, me
 
 	for _, msg := range messages {
 		if err := rt.runtime.Steer(ctx, runtime.QueuedMessage{
+			ID:           msg.ID,
 			Content:      msg.Content,
 			MultiContent: msg.MultiContent,
 		}); err != nil {
@@ -1502,6 +1503,17 @@ func (sm *SessionManager) SteerSession(ctx context.Context, sessionID string, me
 	}
 
 	return nil
+}
+
+// CancelSteer withdraws a steered message the agent loop hasn't read yet. It
+// reports whether the message was withdrawn.
+func (sm *SessionManager) CancelSteer(ctx context.Context, sessionID, messageID string) (bool, error) {
+	rt, exists := sm.runtimeSessions.Load(sessionID)
+	if !exists || rt.state.isClosing() {
+		return false, ErrSessionNotRunning
+	}
+	canceler, ok := rt.runtime.(runtime.PendingMessageCanceler)
+	return ok && canceler.CancelSteer(ctx, messageID), nil
 }
 
 // FollowUpSession enqueues user messages for end-of-turn processing in a
@@ -2412,7 +2424,7 @@ var ErrModelSwitchingNotSupported = errors.New("model switching not supported by
 // ErrSessionNotRunning is returned by methods that require an active
 // runtime for the session (i.e. RunSession must have been called or
 // AttachRuntime invoked) when none is found. GET /sessions/:id/models maps
-// this to 404; steer and followup surface it as 409.
+// this to 404; steer, cancelling a steer and followup surface it as 409.
 var ErrSessionNotRunning = errors.New("session not found or not running")
 
 // AvailableSessionModels returns the list of models available for the

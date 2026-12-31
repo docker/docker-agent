@@ -65,6 +65,9 @@
     "APIMessage": {
       "type": "object",
       "properties": {
+        "id": {
+          "type": "string"
+        },
         "role": {
           "$ref": "#/$defs/MessageRole"
         },
@@ -1483,6 +1486,18 @@
       "$comment": "pkg/config/latest/types.go Toolset",
       "required": [
         "type"
+      ]
+    },
+    "CancelSteerResponse": {
+      "type": "object",
+      "properties": {
+        "cancelled": {
+          "type": "boolean"
+        }
+      },
+      "$comment": "pkg/api/types.go CancelSteerResponse",
+      "required": [
+        "cancelled"
       ]
     },
     "CapabilitiesConfig": {

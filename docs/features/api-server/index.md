@@ -72,7 +72,8 @@ For an agent loaded from a remote HTTP(S) configuration source, endpoints that n
 | `POST`   | `/api/sessions/:id/resume`          | Resume a paused session (after tool confirmation)       |
 | `POST`   | `/api/sessions/:id/tools/toggle`    | Toggle auto-approve (YOLO) mode                         |
 | `POST`   | `/api/sessions/:id/elicitation`     | Respond to an MCP tool elicitation request. Pass the `elicitation_id` from the `elicitation_request` event to target a specific concurrent request; omitted, it resolves the sole pending one. |
-| `POST`   | `/api/sessions/:id/steer`           | Inject messages into a running turn (pre-empts current) |
+| `POST`   | `/api/sessions/:id/steer`           | Inject messages into a running turn (pre-empts current). Give a message an `id` to be able to cancel it. |
+| `DELETE` | `/api/sessions/:id/steer/:message_id` | Withdraw a steered message the agent hasn't read yet. Returns `{"cancelled": false}` when it's too late, or no queued message has this ID. |
 | `POST`   | `/api/sessions/:id/followup`        | Enqueue messages to run after the current turn finishes (supports an `Idempotency-Key` — see [Idempotent follow-ups](#idempotent-follow-ups)). |
 | `GET`    | `/api/sessions/:id/models`          | List available models for the session's current agent   |
 

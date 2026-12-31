@@ -6,6 +6,7 @@ import type { PermissionsConfig, SafetyPolicy, SessionMessage } from './session.
 
 /** Go: pkg/api/types.go Message */
 export interface APIMessage {
+  id?: string;
   role: MessageRole;
   content: string;
   multi_content?: MessagePart[];
@@ -59,6 +60,11 @@ export interface BatchExportSessionsResponse {
   data_url?: string;
   file_path?: string;
   session_count: number;
+}
+
+/** Go: pkg/api/types.go CancelSteerResponse */
+export interface CancelSteerResponse {
+  cancelled: boolean;
 }
 
 /** Go: pkg/api/types.go CreateAgentConfigRequest */
