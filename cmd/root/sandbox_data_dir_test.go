@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/paths"
 	"github.com/docker/docker-agent/pkg/sandbox"
+	"github.com/docker/docker-agent/pkg/testutil"
 )
 
 func TestSandboxStateDirs_DataDirEnvironment(t *testing.T) {
@@ -178,4 +180,23 @@ esac
 			assert.Contains(t, string(data), "--data-dir "+tt.env)
 		})
 	}
+}
+
+func TestSandboxConfigMountExcludesDataRoot(t *testing.T) {
+	testutil.SetHome(t, t.TempDir())
+	base := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", base+string(filepath.Separator))
+	t.Setenv("XDG_DATA_HOME", base)
+	paths.SetRoot("")
+	paths.ResetRootsForTesting()
+	t.Cleanup(func() {
+		paths.SetRoot("")
+		paths.ResetRootsForTesting()
+	})
+
+	configDir, dataDir := paths.GetConfigDir(), paths.GetDataDir()
+	require.NotEqual(t, configDir, dataDir)
+	rel, err := filepath.Rel(configDir, dataDir)
+	require.NoError(t, err)
+	assert.False(t, rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))), "data root %q must not be inside config mount %q", dataDir, configDir)
 }

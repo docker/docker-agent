@@ -3,6 +3,7 @@ package testutil
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -53,9 +54,10 @@ func TestRunWithTempHome(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, entries)
 
-		assert.Equal(t, filepath.Join(home, ".config", "cagent"), paths.GetConfigDir())
-		assert.Equal(t, filepath.Join(home, ".cagent"), paths.GetDataDir())
-		requireInsideHome(t, home, paths.GetCacheDir())
+		wantConfig, wantData, wantCache := DefaultDirs(runtime.GOOS, home)
+		assert.Equal(t, wantConfig, paths.GetConfigDir())
+		assert.Equal(t, wantData, paths.GetDataDir())
+		assert.Equal(t, wantCache, paths.GetCacheDir())
 
 		// pkg/path prefers HOME over os.UserHomeDir on every platform.
 		expanded, err := pathx.ExpandHomeDir("~")
@@ -189,4 +191,44 @@ func TestSetenvRestoresUnsetVariable(t *testing.T) {
 	restore()
 	_, set := os.LookupEnv(name)
 	assert.False(t, set)
+}
+
+func TestSetHomeIsolatesState(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	paths.SetRoot("")
+
+	home := t.TempDir()
+	SetHome(t, home)
+
+	assert.Equal(t, home, os.Getenv("HOME"))
+	assert.Equal(t, home, os.Getenv("USERPROFILE"))
+	for _, name := range xdgVariables {
+		assert.Empty(t, os.Getenv(name), name)
+	}
+	requireInsideHome(t, home, paths.GetConfigDir())
+	requireInsideHome(t, home, paths.GetDataDir())
+	requireInsideHome(t, home, paths.GetCacheDir())
+}
+
+func TestRunWithTempHomeClearsXDGConfigAndData(t *testing.T) {
+	useHome(t)
+	config := t.TempDir()
+	data := t.TempDir()
+	cache := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", config)
+	t.Setenv("XDG_DATA_HOME", data)
+	t.Setenv("XDG_CACHE_HOME", cache)
+
+	RunWithTempHome(func() int {
+		assert.Empty(t, os.Getenv("XDG_CONFIG_HOME"))
+		assert.Empty(t, os.Getenv("XDG_DATA_HOME"))
+		assert.NotEqual(t, cache, os.Getenv("XDG_CACHE_HOME"))
+		return 0
+	})
+
+	assert.Equal(t, config, os.Getenv("XDG_CONFIG_HOME"))
+	assert.Equal(t, data, os.Getenv("XDG_DATA_HOME"))
+	assert.Equal(t, cache, os.Getenv("XDG_CACHE_HOME"))
 }
