@@ -84,8 +84,8 @@ func (a *App) SubscribeReliable(ctx context.Context, send func(tea.Msg), opts ..
 // Its pending elicitations are cancelled: once their events are discarded
 // nothing could answer them, and the tools that raised them would hang.
 func (a *App) RetireEvents() {
-	a.events.retire()
-	a.resetRecallSlots()
+	gen := a.events.retire()
+	a.resetRecallSlots(gen)
 	if canceler, ok := a.runtime.(interface{ CancelElicitations() }); ok {
 		canceler.CancelElicitations()
 	}

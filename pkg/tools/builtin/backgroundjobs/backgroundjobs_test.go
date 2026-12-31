@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -390,6 +392,70 @@ func TestBackgroundJobsTool_RunBackgroundJobRecall(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for background job recall")
 	}
+}
+
+func TestBackgroundJobsTool_RunBackgroundJobRecallRetriesWhenFull(t *testing.T) {
+	t.Parallel()
+	tool := newTestTool(t)
+	tool.handler.recall = true
+	tool.handler.recallRetryInterval = 10 * time.Millisecond
+	require.NoError(t, tool.Start(t.Context()))
+	t.Cleanup(func() { _ = tool.Stop(t.Context()) })
+
+	rt := &retryingRecallRuntime{
+		rejectRemaining: 2,
+		rejected:        make(chan struct{}, 2),
+		recalls:         make(chan string, 1),
+	}
+	result, err := tool.handler.RunBackgroundJobWithRecall(t.Context(), RunBackgroundJobRecallArgs{Cmd: "echo retried-output", Recall: true}, rt)
+	require.NoError(t, err)
+	assert.Contains(t, result.Output, "Recall: requested")
+
+	// Wait for the first rejection to confirm capacity was hit.
+	select {
+	case <-rt.rejected:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for initial recall rejection")
+	}
+
+	// Once capacity opens up, the retained job completion must be delivered.
+	select {
+	case msg := <-rt.recalls:
+		assert.Contains(t, msg, "Background job")
+		assert.Contains(t, msg, "finished with status completed")
+		assert.Contains(t, msg, "retried-output")
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for retried background job recall")
+	}
+}
+
+type retryingRecallRuntime struct {
+	tools.NopRuntime
+
+	mu              sync.Mutex
+	rejectRemaining int
+	rejected        chan struct{}
+	recalls         chan string
+}
+
+func (r *retryingRecallRuntime) Recall(_ context.Context, message string) error {
+	r.mu.Lock()
+	if r.rejectRemaining > 0 {
+		r.rejectRemaining--
+		r.mu.Unlock()
+		select {
+		case r.rejected <- struct{}{}:
+		default:
+		}
+		return errors.New("recall queue full")
+	}
+	r.mu.Unlock()
+	r.recalls <- message
+	return nil
+}
+
+func (r *retryingRecallRuntime) Supports(c tools.Capability) bool {
+	return c == tools.CapabilityRecall
 }
 
 func TestBackgroundJobsTool_RunBackgroundJobRecallRequiresConfig(t *testing.T) {

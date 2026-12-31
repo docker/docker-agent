@@ -839,6 +839,44 @@ func TestApp_RetireEvents_ResetsRecallSlots(t *testing.T) {
 	require.ErrorIs(t, a.InjectRecall(recallCtx, "still full"), ErrRecallQueueFull)
 }
 
+func TestApp_InjectRecall_RetiredGenerationDoesNotConsumeCurrentSlots(t *testing.T) {
+	t.Parallel()
+
+	events := make(chan tea.Msg, MaxQueuedRecalls*2+2)
+	a := &App{
+		ctx:     t.Context,
+		runtime: &mockRuntime{},
+		session: session.New(),
+		events:  eventHub{events: events},
+	}
+
+	// Capture an event-generation-stamped context from the old conversation,
+	// mirroring backgroundjobs.go preserving the old generation via context.WithoutCancel.
+	oldCtx := a.events.eventContext(runtime.WithRecall(t.Context(), true))
+
+	// Simulate /new retiring the old conversation's events.
+	a.RetireEvents()
+
+	// Five (MaxQueuedRecalls) late completions from the retired conversation
+	// must not exhaust the new conversation's recall slots.
+	for range MaxQueuedRecalls {
+		require.NoError(t, a.InjectRecall(oldCtx, "stale job finished"))
+	}
+
+	// A recall for the current conversation must still get through.
+	newCtx := a.events.eventContext(runtime.WithRecall(t.Context(), true))
+	require.NoError(t, a.InjectRecall(newCtx, "current job finished"))
+
+	select {
+	case raw := <-events:
+		msg, ok := unwrappedTestEvent(raw).(messages.SendMsg)
+		require.True(t, ok, "expected SendMsg, got %T", raw)
+		assert.Equal(t, "current job finished", msg.Content)
+	default:
+		t.Fatal("expected current conversation recall to be delivered")
+	}
+}
+
 func TestApp_WithRecallFlagsUserMessages(t *testing.T) {
 	t.Parallel()
 
