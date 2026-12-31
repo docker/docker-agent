@@ -130,6 +130,7 @@ func (s *Server) registerRoutes() {
 	}
 	group.POST("/sessions/:id/elicitation", s.elicitation, requireJSON)
 	group.POST("/sessions/:id/steer", s.steerSession, requireJSON)
+	group.DELETE("/sessions/:id/steer/:message_id", s.cancelSteer)
 	group.POST("/sessions/:id/followup", s.followUpSession, requireJSON)
 	group.GET("/sessions/:id/events", s.sessionEvents)
 	group.POST("/sessions/:id/messages", s.addMessage, requireJSON)
@@ -687,6 +688,14 @@ func (s *Server) steerSession(c echo.Context) error {
 	}
 
 	return c.JSON(http.StatusAccepted, map[string]string{"status": "queued"})
+}
+
+func (s *Server) cancelSteer(c echo.Context) error {
+	cancelled, err := s.sm.CancelSteer(c.Request().Context(), c.Param("id"), c.Param("message_id"))
+	if err != nil {
+		return echo.NewHTTPError(http.StatusConflict, fmt.Sprintf("failed to cancel steer: %v", err))
+	}
+	return c.JSON(http.StatusOK, api.CancelSteerResponse{Cancelled: cancelled})
 }
 
 // defaultEventsHeartbeatInterval is the default for [Server.heartbeatInterval].

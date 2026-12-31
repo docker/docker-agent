@@ -47,6 +47,58 @@ func TestAttachedServer_SteerReachesAttachedRuntime(t *testing.T) {
 	assert.Contains(t, string(resp), "queued")
 }
 
+func TestAttachedServer_CancelSteer(t *testing.T) {
+	t.Parallel()
+
+	sess := session.New()
+	fake := &steerQueueRuntime{queue: runtime.NewInMemoryMessageQueue(5)}
+	srv := NewWithManager(newTestSessionManager(t, sess, fake), "")
+
+	steer := `{"messages":[{"id":"keep","content":"Run the tests"},{"id":"drop","content":"Delete the images"}]}`
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/sessions/"+sess.ID+"/steer", strings.NewReader(steer))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.e.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusAccepted, rec.Code)
+
+	cancelSteer := func(sessionID, messageID string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		srv.e.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "/api/sessions/"+sessionID+"/steer/"+messageID, http.NoBody))
+		return rec
+	}
+
+	rec = cancelSteer(sess.ID, "drop")
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.JSONEq(t, `{"cancelled":true}`, rec.Body.String())
+	assert.JSONEq(t, `{"cancelled":false}`, cancelSteer(sess.ID, "drop").Body.String())
+
+	read := fake.queue.Drain(t.Context())
+	require.Len(t, read, 1)
+	assert.Equal(t, "Run the tests", read[0].Content)
+	assert.JSONEq(t, `{"cancelled":false}`, cancelSteer(sess.ID, "keep").Body.String(), "too late: the agent has read it")
+
+	assert.Equal(t, http.StatusConflict, cancelSteer("unknown", "keep").Code)
+}
+
+type steerQueueRuntime struct {
+	fakeRuntime
+
+	queue runtime.MessageQueue
+}
+
+func (r *steerQueueRuntime) Steer(ctx context.Context, msg runtime.QueuedMessage) error {
+	if !r.queue.Enqueue(ctx, msg) {
+		return runtime.ErrSteerQueueFull
+	}
+	return nil
+}
+
+func (r *steerQueueRuntime) CancelSteer(_ context.Context, id string) bool {
+	return r.queue.(interface{ Cancel(id string) bool }).Cancel(id)
+}
+
+func (*steerQueueRuntime) CancelFollowUp(context.Context, string) bool { return false }
+
 func TestAttachedServer_QueueStatus(t *testing.T) {
 	t.Parallel()
 

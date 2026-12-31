@@ -9,6 +9,10 @@ import (
 )
 
 type Message struct {
+	// ID is an optional client-chosen ID that lets a steered message be
+	// withdrawn before the agent reads it. Only POST /api/sessions/:id/steer
+	// uses it.
+	ID           string             `json:"id,omitempty"`
 	Role         chat.MessageRole   `json:"role"`
 	Content      string             `json:"content"`
 	MultiContent []chat.MessagePart `json:"multi_content,omitempty"`
@@ -205,6 +209,14 @@ type ResumeElicitationRequest struct {
 // tool execution and the next LLM call.
 type SteerSessionRequest struct {
 	Messages []Message `json:"messages"`
+}
+
+// CancelSteerResponse is the response to
+// DELETE /api/sessions/:id/steer/:message_id.
+type CancelSteerResponse struct {
+	// Cancelled is false when no queued steer has this ID, usually because the
+	// agent has already read the message.
+	Cancelled bool `json:"cancelled"`
 }
 
 // FollowUpResponse is the response to POST /api/sessions/:id/followup.

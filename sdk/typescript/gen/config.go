@@ -71,6 +71,7 @@ func defaultConfig() *config {
 			reflect.TypeFor[api.BatchDeleteSessionsResponse](),
 			reflect.TypeFor[api.BatchExportSessionsRequest](),
 			reflect.TypeFor[api.BatchExportSessionsResponse](),
+			reflect.TypeFor[api.CancelSteerResponse](),
 			reflect.TypeFor[api.CreateAgentConfigRequest](),
 			reflect.TypeFor[api.CreateAgentConfigResponse](),
 			reflect.TypeFor[api.CreateAgentRequest](),
