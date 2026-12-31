@@ -322,10 +322,13 @@ func withoutToolBlocks(messages []chat.Message) []chat.Message {
 		msg := &out[i]
 		switch {
 		case msg.Role == chat.MessageRoleTool:
-			text := fmt.Sprintf("[Result of tool %s]\n%s", names[msg.ToolCallID], msg.Content)
-			parts := slices.Clone(msg.MultiContent)
+			text := fmt.Sprintf("[Result of tool %s]", names[msg.ToolCallID])
+			parts := msg.MultiContent
+			if !slices.ContainsFunc(parts, func(p chat.MessagePart) bool { return p.Type == chat.MessagePartTypeText }) {
+				text += "\n" + msg.Content
+			}
 			if len(parts) > 0 {
-				parts = append([]chat.MessagePart{{Type: chat.MessagePartTypeText, Text: text}}, slices.DeleteFunc(parts, func(p chat.MessagePart) bool { return p.Type == chat.MessagePartTypeText })...)
+				parts = append([]chat.MessagePart{{Type: chat.MessagePartTypeText, Text: text}}, parts...)
 			}
 			*msg = chat.Message{Role: chat.MessageRoleUser, Content: text, MultiContent: parts}
 		case msg.Role == chat.MessageRoleAssistant && len(msg.ToolCalls) > 0:
