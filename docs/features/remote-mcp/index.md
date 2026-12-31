@@ -266,6 +266,7 @@ A per-toolset `callbackRedirectURL` (in the YAML) overrides the runtime-wide `--
 | Square        | `https://mcp.squareup.com/sse`            | sse        | Payment processing         |
 | Close         | `https://mcp.close.com/mcp`               | streamable | CRM platform               |
 | Dodo Payments | `https://mcp.dodopayments.com/sse`        | sse        | Payment processing         |
+| Equibles      | `https://mcp.equibles.com/mcp`            | streamable | Stock market data: company financials, SEC filings, earnings call transcripts, institutional holdings, and prices (account required; see [official docs](https://equibles.com/mcp)) |
 
 ## Analytics &amp; Data
 

@@ -304,8 +304,7 @@ func TestAttachRuntime_DetachCleansUpAttachedState(t *testing.T) {
 
 	attached, ok := sm.runtimeSessions.Load(sess.ID)
 	require.True(t, ok)
-	_, ok = sm.eventLogs.Load(sess.ID)
-	require.True(t, ok)
+	require.True(t, sm.HasEventSource(sess.ID))
 
 	attachment.Detach()
 
@@ -314,8 +313,7 @@ func TestAttachRuntime_DetachCleansUpAttachedState(t *testing.T) {
 	assert.Nil(t, rt.handler, "detach must unregister the recall handler")
 	_, ok = sm.followUpInjectors.Load(sess.ID)
 	assert.False(t, ok, "detach must drop the follow-up injector")
-	_, ok = sm.eventLogs.Load(sess.ID)
-	assert.False(t, ok, "detach must drop the event log")
+	assert.False(t, sm.HasEventSource(sess.ID), "detach must drop the event log")
 	select {
 	case <-attached.done:
 	default:
@@ -330,8 +328,7 @@ func TestAttachRuntime_DetachCleansUpAttachedState(t *testing.T) {
 	// event log permanently gone.
 	replacement := sm.AttachRuntime(ctx, sess.ID, rt, sess)
 	sm.RegisterEventSource(sess.ID, blockUntilCancelled)
-	_, ok = sm.eventLogs.Load(sess.ID)
-	assert.True(t, ok, "a detached session must be attachable again")
+	assert.True(t, sm.HasEventSource(sess.ID), "a detached session must be attachable again")
 	replacement.Detach()
 
 	// Detaching twice is a no-op.
@@ -864,13 +861,13 @@ func TestRuntimeAttachment_RegistrationsAreScopedToTheAttachment(t *testing.T) {
 	var delivered []string
 	replacement.RegisterEventSource(blockUntilCancelled)
 	replacement.RegisterFollowUpInjector(func(context.Context, string) { delivered = append(delivered, "replacement") })
-	want, ok := sm.eventLogs.Load(sess.ID)
+	want, ok := sm.eventLogReg.logs.Load(sess.ID)
 	require.True(t, ok)
 
 	old.RegisterEventSource(blockUntilCancelled)
 	old.RegisterFollowUpInjector(func(context.Context, string) { delivered = append(delivered, "old") })
 
-	got, ok := sm.eventLogs.Load(sess.ID)
+	got, ok := sm.eventLogReg.logs.Load(sess.ID)
 	require.True(t, ok)
 	assert.Same(t, want, got, "a stale attachment must not replace the event source")
 	inject, ok := sm.followUpInjectors.Load(sess.ID)

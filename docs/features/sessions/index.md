@@ -115,7 +115,7 @@ settings:
   restore_tabs: true
 ```
 
-An explicit `--session` takes precedence over `restore_tabs`: it opens the requested session rather than the saved tab layout without replacing the saved layout at startup.
+An explicit `--session`, `--worktree`, or `--worktree-pr` takes precedence over `restore_tabs`: the TUI opens the requested session or worktree rather than the saved tab layout, without replacing the saved layout at startup.
 
 ### Terminal program resume
 

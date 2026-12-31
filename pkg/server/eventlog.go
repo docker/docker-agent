@@ -247,7 +247,7 @@ func (l *eventLog) replay(ctx context.Context, since *uint64, lastSeq uint64, ba
 // ID. Every event of this log would be filtered out by that cursor, so signal a
 // gap even when the backlog is still empty and tell the client to re-snapshot.
 // The usual same-ID reattachment path preserves the numbering instead (see
-// SessionManager.eventLogLastSeq); this is the defensive reset for a log whose
+// eventLogRegistry.lastSeqs); this is the defensive reset for a log whose
 // continuity could not be preserved.
 //
 // Otherwise the resume point is a gap when the next expected sequence number

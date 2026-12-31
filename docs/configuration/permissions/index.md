@@ -213,6 +213,21 @@ permissions:
     - "shell:cmd=rm*:cmd=*-rf*"
 ```
 
+### Numeric Arguments
+
+A pattern written as a plain number, such as `7`, `0.5`, or `1e6`, matches a numeric argument by value. For example, `amount=7` matches `7`, `7.0`, and `7e0`. Large integers, such as 64-bit IDs, are compared exactly. String arguments are still matched as text, so `amount=7` does not match the string `"7.0"`.
+
+```yaml
+permissions:
+  deny:
+    - "transfer_funds:account_id=1234567890123456789"
+```
+
+> [!WARNING]
+> **Wildcards don't compare values**
+>
+> A wildcard pattern matches the printed form of a number. Numbers with a magnitude of a million or more, or non-zero and below 0.0001, print in exponent notation: `1000000` prints as `1e+06`. A rule such as `amount=1000*` therefore does not match `1000000`.
+
 ## Glob Pattern Rules
 
 Patterns follow filepath.Match semantics with some extensions:

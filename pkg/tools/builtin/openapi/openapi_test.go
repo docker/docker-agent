@@ -2025,6 +2025,76 @@ func TestOpenAPIHandler_ForwardsArgumentsAsWritten(t *testing.T) {
 	}
 }
 
+func TestOpenAPIHandler_PreservesNullInPatchBody(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPatch, r.Method)
+		assert.Empty(t, r.URL.RawQuery)
+		assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		assert.JSONEq(t, `{"nickname":null}`, string(body))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+
+	h := &openAPIHandler{baseURL: server.URL, path: "/users/1", method: http.MethodPatch, allowPrivateIPs: true}
+	var args openAPICallArgs
+	require.NoError(t, json.Unmarshal([]byte(`{"limit":null,"body_nickname":null}`), &args))
+	_, err := h.callTool(t.Context(), args)
+	require.NoError(t, err)
+}
+
+func TestOpenAPITool_NullArguments(t *testing.T) {
+	t.Parallel()
+
+	var receivedQuery url.Values
+	var receivedBody string
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		receivedQuery, receivedBody = r.URL.Query(), string(body)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(apiServer.Close)
+
+	spec := `{
+		"openapi": "3.0.0",
+		"info": { "title": "Test", "version": "1.0.0" },
+		"servers": [{"url": "` + apiServer.URL + `"}],
+		"paths": {
+			"/users/{id}": {
+				"patch": {
+					"operationId": "updateUser",
+					"parameters": [
+						{"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}},
+						{"name": "limit", "in": "query", "schema": {"type": "integer"}},
+						{"name": "offset", "in": "query", "schema": {"type": "integer"}},
+						{"name": "all", "in": "query", "schema": {"type": "boolean"}},
+						{"name": "q", "in": "query", "schema": {"type": "string"}}
+					],
+					"requestBody": {"content": {"application/json": {"schema": {
+						"type": "object",
+						"properties": {"nickname": {"type": "string", "nullable": true}}
+					}}}},
+					"responses": { "200": {"description": "ok"} }
+				}
+			}
+		}
+	}`
+
+	specServer := serveSpec(t, spec)
+	toolsList, err := newOpenAPIToolForTest(specServer.URL+"/openapi.json", nil).Tools(t.Context())
+	require.NoError(t, err)
+	require.Len(t, toolsList, 1)
+
+	result := callTool(t, toolsList[0], `{"id": 1, "limit": null, "offset": 0, "all": false, "q": "", "body_nickname": null}`)
+
+	assert.False(t, result.IsError)
+	assert.Equal(t, url.Values{"offset": {"0"}, "all": {"false"}, "q": {""}}, receivedQuery, "a null query argument is left out")
+	assert.JSONEq(t, `{"nickname":null}`, receivedBody, "a null in the body is sent")
+}
+
 // The fetched spec picks the API server: a header read from the caller's
 // request reaches another origin than the spec's only when the operator lists
 // it, and never the origin a redirect leads to.
