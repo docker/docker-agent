@@ -1,0 +1,12 @@
+{
+  "name": "gutsverse",
+  "display_name": "Guts Verse",
+  "api_type": "openai",
+  "api_flavor": "gateway",
+  "base_url": "https://api.gutsverse.com/v1",
+  "default_model": "deepseek-v4.1-flash",
+  "token_env_vars": [
+    "GUTS_API_KEY"
+  ],
+  "models_dev_absent": true
+}

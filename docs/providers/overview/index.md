@@ -66,6 +66,7 @@ Use this table to find a built-in provider's config key and authentication metho
 | [GitHub Copilot](../github-copilot/index.md) | `github-copilot` | `GITHUB_TOKEN` or `GH_TOKEN` (PAT with `copilot` scope) |
 | [GMI Cloud](../gmicloud/index.md) | `gmicloud` | `GMICLOUD_API_KEY` or `GMI_API_KEY` |
 | [Groq](../groq/index.md) | `groq` | `GROQ_API_KEY` |
+| [Guts Verse](../gutsverse/index.md) | `gutsverse` | `GUTS_API_KEY` |
 | [HopBase](../hopbase/index.md) | `hopbase` | `HOPBASE_API_KEY` |
 | [Hopscotch](../hopscotch/index.md) | `hopscotch` | `HOPSCOTCH_API_KEY` |
 | [Hugging Face](../huggingface/index.md) | `huggingface` | `HF_TOKEN` |
