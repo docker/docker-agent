@@ -3,6 +3,7 @@ package root
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -37,8 +38,9 @@ type backend interface {
 	// working directory along with found=true. The returned directory may be
 	// empty or no longer exist on disk; callers check whether it still exists
 	// before reattaching, while found=true alone lets them reject conflicting
-	// flags such as --worktree even when the saved path is gone.
-	ResumeWorkingDir(ctx context.Context) (dir string, found bool)
+	// flags such as --worktree even when the saved path is gone. An error means
+	// that the lookup failed, so the session may exist.
+	ResumeWorkingDir(ctx context.Context) (dir string, found bool, err error)
 
 	Spawner(rt runtime.Runtime) tui.SessionSpawner
 
@@ -137,27 +139,30 @@ func (b *localBackend) Spawner(rt runtime.Runtime) tui.SessionSpawner {
 // honoured. It intentionally does not stat the stored directory: callers need
 // to know a session is being resumed (for example, to reject --worktree) even
 // if its worktree has since been removed.
-func (b *localBackend) ResumeWorkingDir(ctx context.Context) (string, bool) {
+func (b *localBackend) ResumeWorkingDir(ctx context.Context) (string, bool, error) {
 	if b.flags.sessionID == "" {
-		return "", false
+		return "", false, nil
 	}
 
 	store, err := b.sessionStore(ctx, b.flags.createSessionRequest(""))
 	if err != nil {
-		return "", false
+		return "", false, err
 	}
 
 	// Relative refs (-1, -2, ...) resolve against the shared store here, which
 	// is already open at this point, so they reattach to their worktree too.
 	resolvedID, err := session.ResolveSessionID(ctx, store, b.flags.sessionID)
 	if err != nil {
-		return "", false
+		return "", false, fmt.Errorf("resolving session %q: %w", b.flags.sessionID, err)
 	}
 	sess, err := store.GetSession(ctx, resolvedID)
-	if err != nil {
-		return "", false
+	if errors.Is(err, session.ErrNotFound) {
+		return "", false, nil
 	}
-	return sess.WorkingDir, true
+	if err != nil {
+		return "", false, fmt.Errorf("loading session %q: %w", resolvedID, err)
+	}
+	return sess.WorkingDir, true, nil
 }
 
 func (b *localBackend) Close() error {
@@ -234,8 +239,8 @@ func (b *remoteBackend) Spawner(runtime.Runtime) tui.SessionSpawner {
 
 // ResumeWorkingDir never resolves remotely: --remote is mutually exclusive
 // with --session (and with --worktree), so there is no local session to peek.
-func (b *remoteBackend) ResumeWorkingDir(context.Context) (string, bool) {
-	return "", false
+func (b *remoteBackend) ResumeWorkingDir(context.Context) (string, bool, error) {
+	return "", false, nil
 }
 
 func (b *remoteBackend) Close() error {

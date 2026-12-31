@@ -573,7 +573,10 @@ func (f *runExecFlags) runOrExec(ctx context.Context, out *cli.Printer, args []s
 	// worktree: its history refers to files in its own directory, so reject
 	// --worktree/--worktree-pr before any worktree creation even if the saved
 	// directory is gone or empty.
-	resumeDir, resuming := b.ResumeWorkingDir(ctx)
+	resumeDir, resuming, err := b.ResumeWorkingDir(ctx)
+	if err != nil {
+		return err
+	}
 	if f.worktree || f.worktreePR != "" {
 		if resuming || session.IsRelativeSessionRef(f.sessionID) {
 			return resumeWorktreeError(resumeDir)
