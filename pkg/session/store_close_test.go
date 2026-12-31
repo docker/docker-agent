@@ -34,8 +34,8 @@ func TestSQLiteSessionStore_CloseWaitsForInFlightConnection(t *testing.T) {
 	go func() { closed <- store.Close() }()
 
 	select {
-	case <-closed:
-		t.Fatal("Close returned while a connection was still checked out")
+	case err := <-closed:
+		t.Fatalf("Close returned while a connection was still checked out: %v", err)
 	case <-time.After(100 * time.Millisecond):
 	}
 

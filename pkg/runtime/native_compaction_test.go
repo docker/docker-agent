@@ -21,7 +21,6 @@ import (
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	sessionprompt "github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -471,8 +470,7 @@ func TestNativeCompactionSurvivesSQLiteReload(t *testing.T) {
 	t.Parallel()
 
 	dbPath := filepath.Join(t.TempDir(), "sessions.db")
-	store, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
+	store := openFileSQLiteStore(t, dbPath)
 
 	comp := &mockCompactor{id: "anthropic/claude-test", opts: nativeOpts, result: nativeResult()}
 	root := agent.New("root", "test", agent.WithModel(comp))
@@ -484,9 +482,7 @@ func TestNativeCompactionSurvivesSQLiteReload(t *testing.T) {
 	require.Equal(t, CompactionOutcomeApplied, got.outcome)
 	require.NoError(t, store.Close())
 
-	reopened, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, reopened.Close()) })
+	reopened := openFileSQLiteStore(t, dbPath)
 	reloaded, err := reopened.GetSession(t.Context(), sess.ID)
 	require.NoError(t, err)
 
@@ -565,8 +561,7 @@ func TestNativeCompactionCostKnownnessSurvivesSQLiteReload(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			dbPath := filepath.Join(t.TempDir(), "sessions.db")
-			store, err := sqlitestore.New(t.Context(), dbPath)
-			require.NoError(t, err)
+			store := openFileSQLiteStore(t, dbPath)
 			result := nativeResult()
 			result.Usage = chat.Usage{}
 			comp := &mockCompactor{id: "anthropic/claude-test", opts: nativeOpts, result: result}
@@ -577,9 +572,7 @@ func TestNativeCompactionCostKnownnessSurvivesSQLiteReload(t *testing.T) {
 			require.Equal(t, CompactionOutcomeApplied, runCompaction(t, rt, sess, "").outcome)
 			require.NoError(t, store.Close())
 
-			reopened, err := sqlitestore.New(t.Context(), dbPath)
-			require.NoError(t, err)
-			t.Cleanup(func() { assert.NoError(t, reopened.Close()) })
+			reopened := openFileSQLiteStore(t, dbPath)
 			loaded, err := reopened.GetSession(t.Context(), sess.ID)
 			require.NoError(t, err)
 			require.Len(t, loaded.Messages, 4)

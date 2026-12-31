@@ -21,9 +21,9 @@ import (
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	"github.com/docker/docker-agent/pkg/promptattach"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 )
 
 var allMedia = &latest.CapabilitiesConfig{Image: true, PDF: true, Audio: true, Video: true}
@@ -412,15 +412,12 @@ func TestAttachments_SurviveRestart(t *testing.T) {
 	prov := multimodal(text("A gray square"), text("Still gray"))
 	asked := userWith(textPart("What is this?"), dataPart("image", "image/png", pngImage(t)))
 
-	store, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
+	store := sqlitestoretest.OpenFile(t, dbPath)
 	before := startServer(t, singleAgentTeam(prov), store, RunOptions{})
 	before.run(t, partsInput("run-1", asked))
 	require.NoError(t, store.Close())
 
-	reopened, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = reopened.Close() })
+	reopened := sqlitestoretest.OpenFile(t, dbPath)
 	after := startServer(t, singleAgentTeam(prov), reopened, RunOptions{})
 
 	// The client sends the known message with an unusable part: it is not

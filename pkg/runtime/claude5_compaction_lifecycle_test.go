@@ -20,7 +20,6 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/providers"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 )
 
@@ -36,15 +35,22 @@ func claude5Runtime(t *testing.T, server *anthropictest.Server, providerOpts map
 // provider registry, against server, priced and sized by models.
 func anthropicRuntime(t *testing.T, server *anthropictest.Server, modelName string, providerOpts map[string]any, store session.Store, models ModelStore, agentOpts ...agent.Opt) *LocalRuntime {
 	t.Helper()
-	target, err := url.Parse(server.URL())
-	require.NoError(t, err)
-	reroute := options.WithHTTPTransportWrapper(func(next http.RoundTripper) http.RoundTripper {
-		return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-			req = req.Clone(req.Context())
-			req.URL.Scheme, req.URL.Host, req.Host = target.Scheme, target.Host, target.Host
-			return next.RoundTrip(req)
+	var reroute options.Opt
+	if server.URL() == "" {
+		reroute = options.WithHTTPTransportWrapper(func(http.RoundTripper) http.RoundTripper {
+			return server
 		})
-	})
+	} else {
+		target, err := url.Parse(server.URL())
+		require.NoError(t, err)
+		reroute = options.WithHTTPTransportWrapper(func(next http.RoundTripper) http.RoundTripper {
+			return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				req = req.Clone(req.Context())
+				req.URL.Scheme, req.URL.Host, req.Host = target.Scheme, target.Host, target.Host
+				return next.RoundTrip(req)
+			})
+		})
+	}
 	cfg := latest.ModelConfig{Provider: "anthropic", Model: modelName, ProviderOpts: providerOpts}
 	env := environment.NewMapEnvProvider(map[string]string{"ANTHROPIC_API_KEY": "test-key"})
 	model, err := providers.NewDefaultRegistry().New(t.Context(), &cfg, env, reroute)
@@ -61,10 +67,7 @@ func anthropicRuntime(t *testing.T, server *anthropictest.Server, modelName stri
 
 func openSessionStore(t *testing.T, path string) session.Store {
 	t.Helper()
-	store, err := sqlitestore.New(t.Context(), path)
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, store.Close()) })
-	return store
+	return openFileSQLiteStore(t, path)
 }
 
 func requireNoErrorEvents(t *testing.T, events []Event) {

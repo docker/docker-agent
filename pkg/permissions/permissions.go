@@ -3,7 +3,9 @@
 package permissions
 
 import (
+	"encoding/json"
 	"fmt"
+	"math/big"
 	"regexp"
 	"strings"
 	"sync"
@@ -204,9 +206,7 @@ func matchToolPattern(pattern, toolName string, args map[string]any) bool {
 			return false
 		}
 
-		// Convert argument value to string for matching
-		argStr := argToString(argValue)
-		if !matchGlob(argPattern, argStr) {
+		if !matchArgValue(argPattern, argValue) {
 			return false
 		}
 	}
@@ -214,14 +214,188 @@ func matchToolPattern(pattern, toolName string, args map[string]any) bool {
 	return true
 }
 
+func matchArgValue(pattern string, value any) bool {
+	if n, ok := value.(json.Number); ok {
+		if patNum, ok := parseDecimal(pattern); ok {
+			if valNum, ok := parseDecimal(string(n)); ok {
+				return patNum.equal(valNum)
+			}
+		}
+	}
+	return matchGlob(pattern, argToString(value))
+}
+
 // argToString converts an argument value to a string for pattern matching.
 func argToString(v any) string {
 	switch val := v.(type) {
 	case string:
 		return val
+	case json.Number:
+		return formatJSONNumber(val)
+	case []any, map[string]any:
+		return fmt.Sprintf("%v", normalizeNumbers(val))
 	default:
 		return fmt.Sprintf("%v", v)
 	}
+}
+
+func formatJSONNumber(n json.Number) string {
+	if d, ok := parseDecimal(string(n)); ok {
+		return d.String()
+	}
+	return string(n)
+}
+
+func normalizeNumbers(v any) any {
+	switch val := v.(type) {
+	case json.Number:
+		return formatJSONNumber(val)
+	case []any:
+		out := make([]any, len(val))
+		for i, elem := range val {
+			out[i] = normalizeNumbers(elem)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, elem := range val {
+			out[k] = normalizeNumbers(elem)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+type canonicalDecimal struct {
+	zero   bool
+	neg    bool
+	digits string
+	exp    *big.Int
+}
+
+func (d canonicalDecimal) equal(other canonicalDecimal) bool {
+	if d.zero || other.zero {
+		return d.zero && other.zero
+	}
+	return d.neg == other.neg && d.digits == other.digits && d.exp.Cmp(other.exp) == 0
+}
+
+func (d canonicalDecimal) String() string {
+	if d.zero {
+		if d.neg {
+			return "-0"
+		}
+		return "0"
+	}
+	sign := ""
+	if d.neg {
+		sign = "-"
+	}
+	if d.exp.IsInt64() {
+		exp := d.exp.Int64()
+		// Match Go's %g (%v for float64) notation boundaries without rounding digits.
+		if exp >= 0 && exp < 6 {
+			intDigits := int(exp) + 1
+			if intDigits >= len(d.digits) {
+				return sign + d.digits + strings.Repeat("0", intDigits-len(d.digits))
+			}
+			return sign + d.digits[:intDigits] + "." + d.digits[intDigits:]
+		}
+		if exp >= -4 && exp < 0 {
+			return sign + "0." + strings.Repeat("0", int(-exp-1)) + d.digits
+		}
+		if exp >= -9 && exp <= 9 {
+			mantissa := d.digits
+			if len(d.digits) > 1 {
+				mantissa = d.digits[:1] + "." + d.digits[1:]
+			}
+			if exp >= 0 {
+				return fmt.Sprintf("%s%se+0%d", sign, mantissa, exp)
+			}
+			return fmt.Sprintf("%s%se-0%d", sign, mantissa, -exp)
+		}
+	}
+	mantissa := d.digits
+	if len(d.digits) > 1 {
+		mantissa = d.digits[:1] + "." + d.digits[1:]
+	}
+	if d.exp.Sign() >= 0 {
+		return sign + mantissa + "e+" + d.exp.String()
+	}
+	return sign + mantissa + "e" + d.exp.String()
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// parseDecimal canonicalizes a JSON-style decimal literal into sign, trimmed
+// significand digits, and arbitrary-precision base-10 exponent so numerically
+// equal spellings compare equal and format consistently without float64
+// rounding or computing 10^exp.
+func parseDecimal(s string) (canonicalDecimal, bool) {
+	if s == "" {
+		return canonicalDecimal{}, false
+	}
+	neg := false
+	if s[0] == '-' {
+		neg = true
+		s = s[1:]
+		if s == "" {
+			return canonicalDecimal{}, false
+		}
+	}
+	var expPart string
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		expPart = s[i+1:]
+		s = s[:i]
+		expDigits := expPart
+		if expDigits != "" && (expDigits[0] == '+' || expDigits[0] == '-') {
+			expDigits = expDigits[1:]
+		}
+		if !isASCIIDigits(expDigits) {
+			return canonicalDecimal{}, false
+		}
+	}
+	intPart, fracPart, hasDot := strings.Cut(s, ".")
+	if !isASCIIDigits(intPart) || (hasDot && !isASCIIDigits(fracPart)) {
+		return canonicalDecimal{}, false
+	}
+	combined := intPart + fracPart
+	first := -1
+	last := -1
+	for i := range len(combined) {
+		if combined[i] != '0' {
+			if first < 0 {
+				first = i
+			}
+			last = i
+		}
+	}
+	if first < 0 {
+		return canonicalDecimal{zero: true, neg: neg}, true
+	}
+	exp := new(big.Int)
+	if expPart != "" {
+		if _, ok := exp.SetString(expPart, 10); !ok {
+			return canonicalDecimal{}, false
+		}
+	}
+	exp.Add(exp, big.NewInt(int64(len(intPart)-1-first)))
+	return canonicalDecimal{
+		neg:    neg,
+		digits: combined[first : last+1],
+		exp:    exp,
+	}, true
 }
 
 // matchGlob checks if a value matches a glob pattern.

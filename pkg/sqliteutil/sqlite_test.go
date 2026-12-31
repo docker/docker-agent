@@ -127,8 +127,8 @@ func TestCloseDB_WaitsForInFlightConnection(t *testing.T) {
 	go func() { closed <- CloseDB(db) }()
 
 	select {
-	case <-closed:
-		t.Fatal("CloseDB returned while a connection was still checked out")
+	case err := <-closed:
+		t.Fatalf("CloseDB returned while a connection was still checked out: %v", err)
 	case <-time.After(100 * time.Millisecond):
 	}
 

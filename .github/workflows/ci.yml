@@ -130,7 +130,7 @@ jobs:
       - name: golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
-          version: v2.14.0
+          version: v2.16.0
           skip-save-cache: ${{ github.ref != 'refs/heads/main' }}
 
       - name: Shell scripts
@@ -436,7 +436,7 @@ jobs:
         if: matrix.name == 'lint'
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
-          version: v2.14.0
+          version: v2.16.0
           skip-save-cache: ${{ github.ref != 'refs/heads/main' }}
 
   # Race detector on main only: it is several times slower than `task test`

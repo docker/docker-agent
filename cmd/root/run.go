@@ -167,7 +167,9 @@ func (f *runExecFlags) discoveryRegistry() *runregistry.Registry {
 	return runregistry.Default()
 }
 
-func newRunCmd() *cobra.Command {
+type runCmdOption func(*runExecFlags)
+
+func newRunCmd(opts ...runCmdOption) *cobra.Command {
 	var flags runExecFlags
 
 	cmd := &cobra.Command{
@@ -191,6 +193,10 @@ func newRunCmd() *cobra.Command {
 
 	addRunOrExecFlags(cmd, &flags)
 	addRuntimeConfigFlags(cmd, &flags.runConfig)
+
+	for _, opt := range opts {
+		opt(&flags)
+	}
 
 	return cmd
 }
@@ -561,16 +567,20 @@ func (f *runExecFlags) runOrExec(ctx context.Context, out *cli.Printer, args []s
 	// --working-dir selects the repository the worktree is branched from.
 	baseDir, _ := os.Getwd()
 
-	// Resuming a session that ran in a worktree: reattach to that worktree's
-	// directory so the shell and every other tool operate inside it again,
-	// without the caller re-passing --worktree (which would fail because the
-	// worktree already exists). An explicit --worktree/--worktree-pr on this
-	// run takes precedence and creates a new one as usual.
-	if !f.worktree && f.worktreePR == "" {
-		if resumeDir, ok := b.ResumeWorkingDir(ctx); ok {
-			baseDir = resumeDir
-			f.runConfig.WorkingDir = resumeDir
+	// Resuming an existing session: reattach to its saved directory when it
+	// still exists so the shell and every other tool operate inside it again,
+	// without the caller re-passing --worktree. A session cannot move to a new
+	// worktree: its history refers to files in its own directory, so reject
+	// --worktree/--worktree-pr before any worktree creation even if the saved
+	// directory is gone or empty.
+	resumeDir, resuming := b.ResumeWorkingDir(ctx)
+	if f.worktree || f.worktreePR != "" {
+		if resuming || session.IsRelativeSessionRef(f.sessionID) {
+			return resumeWorktreeError(resumeDir)
 		}
+	} else if resuming && isExistingDir(resumeDir) {
+		baseDir = resumeDir
+		f.runConfig.WorkingDir = resumeDir
 	}
 
 	loadResult, createdWorktree, wd, err := f.loadTeamInWorktree(ctx, b, baseDir, args)
@@ -639,9 +649,6 @@ func (f *runExecFlags) runOrExec(ctx context.Context, out *cli.Printer, args []s
 	}
 
 	tuiOptions := f.tuiOpts(args)
-	if f.sessionID != "" {
-		tuiOptions = append(tuiOptions, tui.WithExplicitSession())
-	}
 	if cassettePath != "" || f.fakeResponses != "" {
 		tuiOptions = append(tuiOptions, tui.WithCassetteMode())
 	}
@@ -822,6 +829,24 @@ func (f *runExecFlags) loadTeamInWorktree(ctx context.Context, b backend, wd str
 		return nil, nil, wd, err
 	}
 	return loadResult, createdWorktree, wd, nil
+}
+
+func isExistingDir(path string) bool {
+	if path == "" {
+		return false
+	}
+	fi, err := os.Stat(path)
+	return err == nil && fi.IsDir()
+}
+
+func resumeWorktreeError(resumeDir string) error {
+	if resumeDir == "" {
+		return errors.New("cannot resume a session in a new worktree: run it again without --worktree or --worktree-pr")
+	}
+	if isExistingDir(resumeDir) {
+		return fmt.Errorf("cannot resume a session in a new worktree: it continues in %s, run it again without --worktree or --worktree-pr", resumeDir)
+	}
+	return fmt.Errorf("cannot resume a session in a new worktree: its directory %s is no longer available, start a new session without --session", resumeDir)
 }
 
 // setupWorktree creates the git worktree requested by --worktree or
@@ -1205,6 +1230,10 @@ func readInitialMessage(args []string) (*string, error) {
 // the run command's positional arguments, used to detect an initial message.
 func (f *runExecFlags) tuiOpts(args []string) []tui.Option {
 	var opts []tui.Option
+	// Keep saved tabs from replacing an explicit --session or a new worktree checkout.
+	if f.sessionID != "" || f.worktree || f.worktreePR != "" {
+		opts = append(opts, tui.WithExplicitSession())
+	}
 	if f.lean {
 		opts = append(opts, tui.WithLeanMode())
 	}

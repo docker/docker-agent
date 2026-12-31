@@ -114,6 +114,8 @@ func (r *LocalRuntime) runSkillFork(ctx context.Context, sess *session.Session, 
 				"model", prepared.Model,
 				"error", err,
 			)
+		} else {
+			ctx = withoutConfiguredModelAgent(ctx, ca)
 		}
 	}
 

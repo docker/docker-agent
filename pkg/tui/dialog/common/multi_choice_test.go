@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/tui/core/layout"
-	"github.com/docker/docker-agent/pkg/tui/dialog/internal/testutil"
+	"github.com/docker/docker-agent/pkg/tui/internal/testutil"
 )
 
 func TestNewMultiChoiceDialog(t *testing.T) {

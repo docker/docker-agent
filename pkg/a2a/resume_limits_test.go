@@ -2,7 +2,6 @@ package a2a
 
 import (
 	"context"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -22,7 +21,7 @@ func newA2AResumeStore(t *testing.T, backend string) *recordingStore {
 	store := &recordingStore{}
 	if backend == "sqlite" {
 		var err error
-		store.Store, err = sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
+		store.Store, err = sqlitestore.New(t.Context(), newTestSessionDB(t))
 		require.NoError(t, err)
 	} else {
 		store.Store = session.NewInMemorySessionStore()

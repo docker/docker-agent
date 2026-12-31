@@ -1,5 +1,9 @@
 #!/bin/sh
 dir=${0%/*}
+for last in "$@"; do :; done
+if [ -d "$last" ] && { [ -f "$last/events.jsonl" ] || [ -f "$last/wait" ]; }; then
+  dir=$last
+fi
 if [ -f "$dir/wait" ]; then
   printf '%s\n' '{"type":"thread.started","thread_id":"canceled-thread"}'
   exec sleep 30

@@ -40,6 +40,7 @@ func findCanonicalLine(t *testing.T, m *model, needle string, start, end int) in
 }
 
 func TestActiveVirtualSuffixWordAndLineSelection(t *testing.T) {
+	t.Parallel()
 	m := activeSuffixSelectionFixture(t)
 	line := findCanonicalLine(t, m, `fmt.Println("tail")`, m.activeSegments.start, m.totalHeight)
 	plain := ansi.Strip(m.renderedLine(line))
@@ -54,6 +55,7 @@ func TestActiveVirtualSuffixWordAndLineSelection(t *testing.T) {
 }
 
 func TestActiveVirtualSuffixDragCopyAndFlattenedBoundaryRange(t *testing.T) {
+	t.Parallel()
 	m := activeSuffixSelectionFixture(t)
 	activeLine := findCanonicalLine(t, m, "paragraph", m.activeSegments.start, m.totalHeight)
 	m.selectRange(activeLine, 0, min(activeLine+2, m.totalHeight-1), m.width)

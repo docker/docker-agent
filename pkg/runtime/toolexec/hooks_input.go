@@ -2,6 +2,9 @@ package toolexec
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
+	"strings"
 
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/session"
@@ -43,7 +46,12 @@ func NewPostToolHooksInput(sess *session.Session, toolCall tools.ToolCall, res *
 // "no arguments" from "invalid arguments" must inspect the input themselves.
 func ParseToolInput(arguments string) map[string]any {
 	var result map[string]any
-	if err := json.Unmarshal([]byte(arguments), &result); err != nil {
+	dec := json.NewDecoder(strings.NewReader(arguments))
+	dec.UseNumber()
+	if err := dec.Decode(&result); err != nil {
+		return nil
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return nil
 	}
 	return result

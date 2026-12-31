@@ -138,9 +138,10 @@ func (f *runExecFlags) prepareResumeInstance(ctx context.Context) (*preparedResu
 	// config, env providers, hooks, permissions, or model gateway defaults.
 	paths.SetConfigDir(state.ConfigDir)
 	f.runConfig = config.RuntimeConfig{
-		ModelsDevFallback:   f.runConfig.ModelsDevFallback,
-		EnvProviderOverride: f.runConfig.EnvProviderOverride,
-		EnvProviderForTests: f.runConfig.EnvProviderForTests,
+		ModelsDevFallback:      f.runConfig.ModelsDevFallback,
+		ModelsDevStoreOverride: f.runConfig.ModelsDevStoreOverride,
+		EnvProviderOverride:    f.runConfig.EnvProviderOverride,
+		EnvProviderForTests:    f.runConfig.EnvProviderForTests,
 	}
 	if resumeEnvironmentChangesTarget(ctx, f) {
 		return nil, errors.New("--resume-instance cannot run with model or models gateway environment overrides")

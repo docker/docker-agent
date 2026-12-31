@@ -106,6 +106,11 @@ func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, 
 
 	rec := r.newRunRecord(sess, resume)
 	ctx = withRunRecord(ctx, rec)
+	if resume != nil {
+		ctx = withConfiguredModelAgents(ctx, resume.configuredModelAgents)
+	} else if !sess.IsSubSession() || r.delegation.isolatedWorktree || r.team != r.root().team {
+		ctx = withConfiguredModelAgents(ctx, nil)
+	}
 
 	return ctx, &streamRun{
 		r:                 r,
@@ -492,7 +497,7 @@ func (sr *streamRun) checkTurnGates(ctx context.Context, entering bool) bool {
 }
 
 func (sr *streamRun) resolveTurnModel(ctx context.Context) (provider.Provider, modelsdev.ID, *modelsdev.Model, int64) {
-	model := sr.agent.Model(ctx)
+	model := sr.r.turnModel(ctx, sr.sess, sr.agent)
 
 	// Per-tool model routing: use a cheaper model for this turn if the previous
 	// tool calls specified one.
@@ -580,7 +585,7 @@ const (
 // drives the appropriate exit/resume flow:
 //
 //   - non-interactive sessions auto-stop with an assistant message,
-//   - interactive sessions block on r.resumeChan until the user approves
+//   - interactive sessions block on r.control.resumeChan until the user approves
 //     (raising the limit by 10 more iterations) or rejects (auto-stop).
 //
 // The newMax return is what the run loop should use as its iteration cap
@@ -608,7 +613,7 @@ func (r *LocalRuntime) enforceMaxIterations(
 	)
 
 	if !sess.NonInteractive && ctx.Err() == nil {
-		r.armResume()
+		r.control.armResume()
 	}
 	events.Emit(MaxIterationsReached(runtimeMaxIterations))
 
@@ -653,7 +658,7 @@ func (r *LocalRuntime) enforceMaxIterations(
 
 	// Wait for user decision (resume / reject)
 	select {
-	case req := <-r.resumeChan:
+	case req := <-r.control.resumeChan:
 		if req.Type == ResumeTypeApprove {
 			slog.DebugContext(ctx, "User chose to continue after max iterations", "agent", a.Name())
 			newMax := iteration + 10

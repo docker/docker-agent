@@ -42,6 +42,7 @@ func deferredTailFixture(t *testing.T) (*model, string) {
 }
 
 func TestDeferredTailMaterializesWhenDownwardRangeIntersects(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		move func(*model)
@@ -52,6 +53,7 @@ func TestDeferredTailMaterializesWhenDownwardRangeIntersects(t *testing.T) {
 		{"end", func(m *model) { m.scrollToBottom() }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			m, chunk := deferredTailFixture(t)
 			if tc.name != "end" {
 				// Put the requested viewport/overscan immediately before the
@@ -72,6 +74,7 @@ func TestDeferredTailMaterializesWhenDownwardRangeIntersects(t *testing.T) {
 }
 
 func TestDeferredTailMaterializesBeforeScrollbarGeometryAndDrag(t *testing.T) {
+	t.Parallel()
 	m, chunk := deferredTailFixture(t)
 	x := m.scrollview.ScrollbarX()
 	_, _ = m.handleMouseClick(tea.MouseClickMsg{X: x, Y: m.yPos, Button: tea.MouseLeft})
@@ -85,6 +88,7 @@ func TestDeferredTailMaterializesBeforeScrollbarGeometryAndDrag(t *testing.T) {
 }
 
 func TestFinalizeStreamMaterializesDeferredTailWithoutJumping(t *testing.T) {
+	t.Parallel()
 	m, chunk := deferredTailFixture(t)
 	offset := m.scrollOffset
 	m.FinalizeStream()
@@ -94,6 +98,7 @@ func TestFinalizeStreamMaterializesDeferredTailWithoutJumping(t *testing.T) {
 }
 
 func TestFinalizeStreamReturnsDeferredTailImageLoadCommand(t *testing.T) {
+	t.Parallel()
 	m, _ := deferredTailFixture(t)
 	uri := testDeferredTailImageURI(t)
 	m.AppendToLastMessage("root", "![deferred image]("+uri+")")

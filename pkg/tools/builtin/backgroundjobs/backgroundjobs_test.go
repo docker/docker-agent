@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -200,56 +201,47 @@ func TestBackgroundJobsTool_WaitBackgroundJob_UnknownID(t *testing.T) {
 
 func TestBackgroundJobsTool_WaitBackgroundJob_Timeout(t *testing.T) {
 	t.Parallel()
-	if runtime.GOOS == "windows" {
-		t.Skip("sleep not available on Windows cmd")
-	}
 	tool := newTestTool(t)
-	require.NoError(t, tool.Start(t.Context()))
-	t.Cleanup(func() { _ = tool.Stop(t.Context()) })
 
-	_, err := tool.handler.RunBackgroundJob(t.Context(), RunBackgroundJobArgs{Cmd: "sleep 30"}, tools.NopRuntime{})
-	require.NoError(t, err)
+	synctest.Test(t, func(t *testing.T) {
+		job := &backgroundJob{
+			id:        "job_timeout",
+			cmd:       "sleep 30",
+			output:    &bytes.Buffer{},
+			startTime: time.Now(),
+			done:      make(chan struct{}),
+		}
+		job.status.Store(statusRunning)
+		tool.handler.jobs.Store(job.id, job)
 
-	var jobID string
-	tool.handler.jobs.Range(func(id string, _ *backgroundJob) bool {
-		jobID = id
-		return false
+		start := time.Now()
+		result, err := tool.handler.WaitBackgroundJob(t.Context(), WaitBackgroundJobArgs{JobID: job.id, Timeout: 1})
+		elapsed := time.Since(start)
+
+		require.NoError(t, err)
+		assert.Contains(t, result.Output, "Timed out")
+		assert.Contains(t, result.Output, "still running")
+		assert.Equal(t, time.Second, elapsed)
 	})
-	require.NotEmpty(t, jobID)
-
-	start := time.Now()
-	result, err := tool.handler.WaitBackgroundJob(t.Context(), WaitBackgroundJobArgs{JobID: jobID, Timeout: 1})
-	elapsed := time.Since(start)
-
-	require.NoError(t, err)
-	assert.Contains(t, result.Output, "Timed out")
-	assert.Contains(t, result.Output, "still running")
-	assert.Less(t, elapsed, 5*time.Second)
 }
 
 func TestBackgroundJobsTool_WaitBackgroundJob_ContextCancelled(t *testing.T) {
 	t.Parallel()
-	if runtime.GOOS == "windows" {
-		t.Skip("sleep not available on Windows cmd")
-	}
 	tool := newTestTool(t)
-	require.NoError(t, tool.Start(t.Context()))
-	t.Cleanup(func() { _ = tool.Stop(t.Context()) })
-
-	_, err := tool.handler.RunBackgroundJob(t.Context(), RunBackgroundJobArgs{Cmd: "sleep 30"}, tools.NopRuntime{})
-	require.NoError(t, err)
-
-	var jobID string
-	tool.handler.jobs.Range(func(id string, _ *backgroundJob) bool {
-		jobID = id
-		return false
-	})
-	require.NotEmpty(t, jobID)
+	job := &backgroundJob{
+		id:        "job_cancelled",
+		cmd:       "sleep 30",
+		output:    &bytes.Buffer{},
+		startTime: time.Now(),
+		done:      make(chan struct{}),
+	}
+	job.status.Store(statusRunning)
+	tool.handler.jobs.Store(job.id, job)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	result, err := tool.handler.WaitBackgroundJob(ctx, WaitBackgroundJobArgs{JobID: jobID, Timeout: 60})
+	result, err := tool.handler.WaitBackgroundJob(ctx, WaitBackgroundJobArgs{JobID: job.id, Timeout: 60})
 	require.NoError(t, err)
 	assert.Contains(t, result.Output, "cancelled")
 }
@@ -285,11 +277,13 @@ func TestBackgroundJobsTool_WaitBackgroundJob_Stopped(t *testing.T) {
 }
 
 func TestBackgroundJobsTool_StopEscalatesWhenSIGTERMIgnored(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX signals; skipped on Windows")
 	}
 
 	tool := newTestTool(t)
+	tool.handler.gracefulStopTimeout = 50 * time.Millisecond
 	t.Cleanup(func() { _ = tool.Stop(t.Context()) })
 	_, err := tool.handler.RunBackgroundJob(t.Context(), RunBackgroundJobArgs{
 		Cmd: `trap '' TERM; echo ready; while :; do sleep 1; done`,
@@ -306,7 +300,7 @@ func TestBackgroundJobsTool_StopEscalatesWhenSIGTERMIgnored(t *testing.T) {
 		job.outputMu.RLock()
 		defer job.outputMu.RUnlock()
 		return strings.Contains(job.output.String(), "ready")
-	}, time.Second, 10*time.Millisecond)
+	}, 5*time.Second, 10*time.Millisecond)
 
 	started := time.Now()
 	result, err := tool.handler.StopBackgroundJob(t.Context(), StopBackgroundJobArgs{JobID: job.id})
@@ -327,6 +321,7 @@ func TestBackgroundJobsTool_StopEscalatesWhenSIGTERMIgnored(t *testing.T) {
 }
 
 func TestBackgroundJobsTool_StopWaitsForRealExit(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX signals; skipped on Windows")
 	}
@@ -348,7 +343,7 @@ func TestBackgroundJobsTool_StopWaitsForRealExit(t *testing.T) {
 		job.outputMu.RLock()
 		defer job.outputMu.RUnlock()
 		return strings.Contains(job.output.String(), "ready")
-	}, time.Second, 10*time.Millisecond)
+	}, 5*time.Second, 10*time.Millisecond)
 
 	result, err := tool.handler.StopBackgroundJob(t.Context(), StopBackgroundJobArgs{JobID: job.id})
 	require.NoError(t, err)
@@ -598,6 +593,18 @@ func TestResolveWorkDir(t *testing.T) {
 	}
 }
 
+func TestBackgroundJobsHandler_DefaultWaitDelay(t *testing.T) {
+	t.Parallel()
+
+	tool := newTestTool(t)
+	cmd := tool.handler.buildCommand("echo hi", "")
+	assert.Equal(t, waitDelayAfterJobExit, cmd.WaitDelay)
+
+	tool.handler.waitDelay = 50 * time.Millisecond
+	cmd = tool.handler.buildCommand("echo hi", "")
+	assert.Equal(t, 50*time.Millisecond, cmd.WaitDelay)
+}
+
 // Regression test for a backgroundjobs hang caused by backgrounded grandchildren.
 //
 // A command like `sleep 10 &` makes the shell exit immediately, but the
@@ -608,31 +615,40 @@ func TestResolveWorkDir(t *testing.T) {
 // fraction of the sleep timeout, and correctly interpret ErrWaitDelay as a
 // success if the direct child exited 0.
 func TestBackgroundJobsTool_BackgroundedChildDoesNotBlockReturn(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell backgrounding semantics; skipped on Windows")
 	}
 
-	tool := New(nil, &config.RuntimeConfig{Config: config.Config{WorkingDir: t.TempDir()}})
+	tool := newTestTool(t)
+	tool.handler.waitDelay = 50 * time.Millisecond
+	t.Cleanup(func() { _ = tool.Stop(t.Context()) })
 
 	start := time.Now()
 	result, err := tool.handler.RunBackgroundJob(t.Context(), RunBackgroundJobArgs{
 		// sleep inherits stdout/stderr from the shell and holds the pipe
-		// open for 30s. The monitor must return as soon as the shell exits + waitDelay.
-		Cmd: "sleep 30 &",
+		// open for 5s. The monitor must return as soon as the shell exits + waitDelay.
+		Cmd: "sleep 5 &",
 	}, nil)
 
 	require.NoError(t, err)
 	require.NotNil(t, result)
 
-	// Wait for the monitor goroutine to mark the job as finished.
-	require.Eventually(t, func() bool {
-		listResult, err := tool.handler.ListBackgroundJobs(t.Context(), nil)
-		require.NoError(t, err)
-		return !strings.Contains(listResult.Output, "Status: running")
-	}, 10*time.Second, 100*time.Millisecond)
+	var job *backgroundJob
+	tool.handler.jobs.Range(func(_ string, candidate *backgroundJob) bool {
+		job = candidate
+		return false
+	})
+	require.NotNil(t, job)
+
+	select {
+	case <-job.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for background job monitor to finish")
+	}
 
 	elapsed := time.Since(start)
-	assert.Less(t, elapsed, 5*time.Second,
+	assert.Less(t, elapsed, 2*time.Second,
 		"background job monitor must complete promptly when the command daemonizes a child; elapsed=%s", elapsed)
 
 	// Since the direct child (shell) exited 0, the job should be marked completed

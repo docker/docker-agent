@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"context"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -14,7 +13,6 @@ import (
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -142,9 +140,7 @@ func TestForceHandoff_RoutesToTargetOnNaturalStop(t *testing.T) {
 func TestForceHandoff_NoteIsStored(t *testing.T) {
 	t.Parallel()
 
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
+	store := openMemorySQLiteStore(t)
 	rt, _ := forceHandoffTeam(t,
 		newStreamBuilder().AddContent("extracted facts").AddStopWithUsage(10, 5).Build(),
 		newStreamBuilder().AddContent("final summary").AddStopWithUsage(10, 5).Build(),

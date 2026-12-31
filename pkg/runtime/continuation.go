@@ -64,7 +64,7 @@ func (r *LocalRuntime) drainAndEmitSteered(ctx context.Context, sess *session.Se
 
 // drainSteeredQueue unconditionally moves queued steering messages into the session.
 func (r *LocalRuntime) drainSteeredQueue(ctx context.Context, sess *session.Session, a *agent.Agent, events EventSink) steerResult {
-	steered := r.steerQueue.Drain(ctx)
+	steered := r.control.drainSteer(ctx)
 	if len(steered) == 0 {
 		return steerResult{}
 	}

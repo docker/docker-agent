@@ -272,7 +272,8 @@ func TestRunCommandCancellationWithInheritedPipes(t *testing.T) {
 				cancel()
 				if !joined {
 					select {
-					case <-done:
+					case err := <-done:
+						assert.ErrorIs(t, err, context.Canceled)
 					case <-time.After(3 * time.Second):
 						t.Error("command did not stop during cleanup")
 					}

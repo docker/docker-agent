@@ -948,7 +948,7 @@ func TestTaskHandoffConcurrentAndCancellation(t *testing.T) {
 		sc.setSessionWithTasks(nil, replacement)
 		close(releaseResp)
 		<-callDone
-		<-closeDone
+		require.NoError(t, <-closeDone)
 
 		require.Error(t, gotErr)
 		assert.True(t, isTaskExecutionError(gotErr), "expected taskExecutionError, got: %v", gotErr)

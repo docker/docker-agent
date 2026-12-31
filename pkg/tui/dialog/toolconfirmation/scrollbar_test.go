@@ -46,6 +46,7 @@ func overflowingConfirmation(ar *animation.Runtime, width, height int) *toolConf
 }
 
 func TestConfirmationScrollbarHitTestFollowsWrappedTitle(t *testing.T) {
+	t.Parallel()
 	wrapped := 0
 	for width := 4; width <= 40; width++ {
 		d := overflowingConfirmation(animation.NewRuntime(), width, 60)
@@ -82,6 +83,7 @@ func TestConfirmationScrollbarHitTestFollowsWrappedTitle(t *testing.T) {
 
 // The reusable dialog drives its own scrollbar without the app dialog manager.
 func TestConfirmationOwnsScrollbarTicksHoverAndTeardown(t *testing.T) {
+	t.Parallel()
 	clock := animation.NewRuntimeWithScheduler(&scrollbarClock{now: time.Unix(1, 0)})
 	d := overflowingConfirmation(clock, 80, 40)
 	sv := d.scrollbar()

@@ -11,8 +11,10 @@ import (
 )
 
 func TestStoreLockSentinelCannotBeRenamedOrRemoved(t *testing.T) {
+	t.Parallel()
 	for _, reopened := range []bool{false, true} {
 		t.Run(map[bool]string{false: "first init", true: "reopened"}[reopened], func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			store, err := New(t.Context(), dir)
 			require.NoError(t, err)

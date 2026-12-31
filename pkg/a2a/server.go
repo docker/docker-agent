@@ -271,7 +271,7 @@ func newServer(ctx context.Context, t *team.Team, agentFilename, agentName strin
 	baseURL := &url.URL{Scheme: "http", Host: routableAddr(listenAddr)}
 	name := strings.TrimSuffix(filepath.Base(agentFilename), filepath.Ext(agentFilename))
 
-	agentPath := "/invoke"
+	const agentPath = "/invoke"
 	invokeURL := baseURL.JoinPath(agentPath).String()
 	agentCard := &a2a.AgentCard{
 		Name:        name,

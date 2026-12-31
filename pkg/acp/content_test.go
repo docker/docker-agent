@@ -23,11 +23,11 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/internal/portcullistest"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/promptattach"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -237,10 +237,8 @@ func TestPromptDocumentsReachProviderRedactedAndPersist(t *testing.T) {
 	root := agent.New("root", "test", agent.WithModel(prov), agent.WithHooks(&latest.HooksConfig{
 		BeforeLLMCall: []latest.HookDefinition{{Type: "builtin", Command: "redact_secrets"}},
 	}))
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, store.Close()) }()
-	rt, err := runtime.New(t.Context(), team.New(team.WithAgents(root)), runtime.WithSessionCompaction(false), runtime.WithSessionStore(store))
+	store := sqlitestoretest.OpenMemory(t)
+	rt, err := runtime.New(t.Context(), team.New(team.WithAgents(root)), runtime.WithSessionCompaction(false), runtime.WithSessionStore(store), runtime.WithModelStore(testEmptyModelsStore))
 	require.NoError(t, err)
 	defer func() { require.NoError(t, rt.Close()) }()
 	a, s, _ := newPromptTestAgent(t, &fakeRuntime{})
@@ -283,7 +281,7 @@ func TestPromptDocumentsBypassTextResponseCache(t *testing.T) {
 	c.Store("summarize", "cached text-only answer")
 	prov := &contentTestProvider{mockProvider: mockProvider{id: modelsdev.NewID("test", "attachments")}}
 	root := agent.New("root", "test", agent.WithModel(prov), agent.WithCache(c))
-	rt, err := runtime.New(t.Context(), team.New(team.WithAgents(root)), runtime.WithSessionCompaction(false))
+	rt, err := runtime.New(t.Context(), team.New(team.WithAgents(root)), runtime.WithSessionCompaction(false), runtime.WithModelStore(testEmptyModelsStore))
 	require.NoError(t, err)
 	defer func() { require.NoError(t, rt.Close()) }()
 	a, s, _ := newPromptTestAgent(t, &fakeRuntime{})
@@ -308,7 +306,7 @@ func TestPromptMediaMIMETextSurvivesRuntimeFiltering(t *testing.T) {
 	t.Parallel()
 	prov := &contentTestProvider{mockProvider: mockProvider{id: modelsdev.NewID("test", "text-only")}}
 	root := agent.New("root", "test", agent.WithModel(prov))
-	rt, err := runtime.New(t.Context(), team.New(team.WithAgents(root)), runtime.WithSessionCompaction(false))
+	rt, err := runtime.New(t.Context(), team.New(team.WithAgents(root)), runtime.WithSessionCompaction(false), runtime.WithModelStore(testEmptyModelsStore))
 	require.NoError(t, err)
 	defer func() { require.NoError(t, rt.Close()) }()
 	a, s, _ := newPromptTestAgent(t, &fakeRuntime{})

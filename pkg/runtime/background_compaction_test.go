@@ -152,7 +152,7 @@ func TestBackgroundCompactionLLMAndPersistence(t *testing.T) {
 	summaryStream := newStreamBuilder().AddContent("LLM summary").AddStopWithUsage(100, 20).Build()
 	prov := &queueProvider{id: "test/model", streams: []chat.MessageStream{summaryStream}}
 	root := agent.New("root", "help", agent.WithModel(prov))
-	store := openSessionStore(t, t.TempDir()+"/sessions.db")
+	store := openMemorySQLiteStore(t)
 	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionStore(store), WithModelStore(mockModelStoreWithLimit{limit: 100_000}))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, rt.Close()) })

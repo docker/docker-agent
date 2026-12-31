@@ -4,7 +4,10 @@ package image
 
 import (
 	"bytes"
+	"context"
+	"io"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,10 +19,68 @@ import (
 
 const da1Reply = "\x1b[?62;4c"
 
+type chunkedProbeReader struct {
+	done     <-chan struct{}
+	mu       sync.Mutex
+	chunks   [][]byte
+	canceled chan struct{}
+	once     sync.Once
+}
+
+func newChunkedProbeReader(ctx context.Context, chunks ...string) *chunkedProbeReader {
+	raw := make([][]byte, len(chunks))
+	for i, c := range chunks {
+		raw[i] = []byte(c)
+	}
+	return &chunkedProbeReader{
+		done:     ctx.Done(),
+		chunks:   raw,
+		canceled: make(chan struct{}),
+	}
+}
+
+func (r *chunkedProbeReader) nextChunk(p []byte) (int, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.chunks) == 0 {
+		return 0, false
+	}
+	chunk := r.chunks[0]
+	n := copy(p, chunk)
+	if n < len(chunk) {
+		r.chunks[0] = chunk[n:]
+	} else {
+		r.chunks = r.chunks[1:]
+	}
+	return n, true
+}
+
+func (r *chunkedProbeReader) Read(p []byte) (int, error) {
+	if n, ok := r.nextChunk(p); ok {
+		return n, nil
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-r.canceled:
+		return 0, io.EOF
+	case <-r.done:
+		return 0, context.Canceled
+	case <-timer.C:
+		return 0, context.DeadlineExceeded
+	}
+}
+
+func (r *chunkedProbeReader) Cancel() bool {
+	r.once.Do(func() { close(r.canceled) })
+	return true
+}
+
 func TestSupportsKittyGraphics(t *testing.T) {
 	t.Parallel()
 
 	t.Run("non-terminal", func(t *testing.T) {
+		t.Parallel()
 		file, err := os.Open(os.DevNull)
 		require.NoError(t, err)
 		defer file.Close()
@@ -30,6 +91,7 @@ func TestSupportsKittyGraphics(t *testing.T) {
 	})
 
 	t.Run("supported", func(t *testing.T) {
+		t.Parallel()
 		ptmx, tty, err := pty.Open()
 		require.NoError(t, err)
 		defer ptmx.Close()
@@ -40,6 +102,7 @@ func TestSupportsKittyGraphics(t *testing.T) {
 	})
 
 	t.Run("unsupported", func(t *testing.T) {
+		t.Parallel()
 		ptmx, tty, err := pty.Open()
 		require.NoError(t, err)
 		defer ptmx.Close()
@@ -53,6 +116,7 @@ func TestSupportsKittyGraphics(t *testing.T) {
 
 	// tmux and most terminals ignore the graphics query but answer DA1.
 	t.Run("graphics query ignored", func(t *testing.T) {
+		t.Parallel()
 		ptmx, tty, err := pty.Open()
 		require.NoError(t, err)
 		defer ptmx.Close()
@@ -65,6 +129,7 @@ func TestSupportsKittyGraphics(t *testing.T) {
 	})
 
 	t.Run("supported without DA1 reply", func(t *testing.T) {
+		t.Parallel()
 		ptmx, tty, err := pty.Open()
 		require.NoError(t, err)
 		defer ptmx.Close()
@@ -75,6 +140,7 @@ func TestSupportsKittyGraphics(t *testing.T) {
 	})
 
 	t.Run("silent terminal", func(t *testing.T) {
+		t.Parallel()
 		ptmx, tty, err := pty.Open()
 		require.NoError(t, err)
 		defer ptmx.Close()
@@ -87,41 +153,70 @@ func TestSupportsKittyGraphics(t *testing.T) {
 // A reply left unread would reach the TUI as keystrokes.
 func TestSupportsKittyGraphicsConsumesReplies(t *testing.T) {
 	t.Parallel()
-	for name, replies := range map[string][]string{
-		"supported":              {kittyProbeOK, da1Reply},
-		"graphics query ignored": {da1Reply},
+	for _, tc := range []struct {
+		name      string
+		chunks    []string
+		supported bool
+	}{
+		{name: "supported", chunks: []string{kittyProbeOK, da1Reply, "x"}, supported: true},
+		{name: "graphics query ignored", chunks: []string{da1Reply, "x"}, supported: false},
 	} {
-		t.Run(name, func(t *testing.T) {
-			ptmx, tty, err := pty.Open()
-			require.NoError(t, err)
-			defer ptmx.Close()
-			defer tty.Close()
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reader := newChunkedProbeReader(t.Context(), tc.chunks...)
+			var out bytes.Buffer
+			assert.Equal(t, tc.supported, probeKittyGraphics(reader, &out, kittyProbeTimeout))
+			assert.Equal(t, kittyProbeQuery+da1Query, out.String())
 
-			// Raw mode, so the read below is not line-buffered.
-			state, err := term.MakeRaw(int(tty.Fd()))
-			require.NoError(t, err)
-			defer func() { _ = term.Restore(int(tty.Fd()), state) }()
-
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				answerKittyProbe(ptmx, replies[0])
-				for _, reply := range replies[1:] {
-					time.Sleep(10 * time.Millisecond) //nolint:forbidigo // Deliver each reply in its own terminal read.
-					_, _ = ptmx.WriteString(reply)
-				}
-			}()
-			SupportsKittyGraphics(tty, tty)
-			<-done
-
-			_, err = ptmx.WriteString("x")
-			require.NoError(t, err)
 			buf := make([]byte, 64)
-			n, err := tty.Read(buf)
-			require.NoError(t, err)
+			n, ok := reader.nextChunk(buf)
+			require.True(t, ok, "trailing input should remain unread")
 			assert.Equal(t, "x", string(buf[:n]))
 		})
 	}
+
+	t.Run("pty raw mode", func(t *testing.T) {
+		t.Parallel()
+		ptmx, tty, err := pty.Open()
+		require.NoError(t, err)
+		defer ptmx.Close()
+		defer tty.Close()
+
+		// Raw mode, so the read below is not line-buffered.
+		state, err := term.MakeRaw(int(tty.Fd()))
+		require.NoError(t, err)
+		defer func() { _ = term.Restore(int(tty.Fd()), state) }()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			answerKittyProbe(ptmx, kittyProbeOK+da1Reply)
+		}()
+		t.Cleanup(func() {
+			_ = ptmx.Close()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("kitty probe responder did not exit")
+			}
+		})
+
+		assert.True(t, SupportsKittyGraphics(tty, tty))
+		select {
+		case <-done:
+		case <-t.Context().Done():
+			t.Fatal("test canceled waiting for kitty probe responder")
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for kitty probe responder")
+		}
+
+		_, err = ptmx.WriteString("x")
+		require.NoError(t, err)
+		buf := make([]byte, 64)
+		n, err := tty.Read(buf)
+		require.NoError(t, err)
+		assert.Equal(t, "x", string(buf[:n]))
+	})
 }
 
 func TestDA1Answered(t *testing.T) {
@@ -207,16 +302,11 @@ func TestSupportsKittyGraphicsFragmentedReply(t *testing.T) {
 	t.Parallel()
 	for _, payload := range []string{"OK", "ENOTSUP"} {
 		t.Run(payload, func(t *testing.T) {
-			ptmx, tty, err := pty.Open()
-			require.NoError(t, err)
-			defer ptmx.Close()
-			defer tty.Close()
-			go func() {
-				answerKittyProbe(ptmx, "\x1b_Gi=4242;"+payload+"\x1b")
-				time.Sleep(10 * time.Millisecond) //nolint:forbidigo // Force the ST terminator across actual terminal reads.
-				_, _ = ptmx.WriteString("\\" + da1Reply)
-			}()
-			assert.Equal(t, payload == "OK", SupportsKittyGraphics(tty, tty))
+			t.Parallel()
+			reader := newChunkedProbeReader(t.Context(), "\x1b_Gi=4242;"+payload+"\x1b", "\\"+da1Reply)
+			var out bytes.Buffer
+			assert.Equal(t, payload == "OK", probeKittyGraphics(reader, &out, kittyProbeTimeout))
+			assert.Equal(t, kittyProbeQuery+da1Query, out.String())
 		})
 	}
 }

@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -18,8 +17,6 @@ import (
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/config/types"
 	"github.com/docker/docker-agent/pkg/harness"
-	"github.com/docker/docker-agent/pkg/hooks"
-	"github.com/docker/docker-agent/pkg/hooks/builtins"
 	"github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/model/provider/dmr/dmrmodels"
 	"github.com/docker/docker-agent/pkg/modelsdev"
@@ -152,7 +149,6 @@ type LocalRuntime struct {
 	// AgentSwitching/AgentInfo emissions (lock order: transferEmitMu -> agents.mu;
 	// never held across hooks).
 	transferEmitMu     sync.Mutex
-	resumeChan         chan ResumeRequest // Queues a decision delivered before the prompt emitter parks.
 	tracer             trace.Tracer
 	modelsDevFallback  func() *modelsdev.Database
 	modelsStore        ModelStore
@@ -163,6 +159,32 @@ type LocalRuntime struct {
 	// runs is where a durable runtime records its runs. It is nil on a
 	// runtime that keeps no record of them. See [DurableRuntime].
 	runs session.RunStore
+	// switchedFor records, by agent, who last installed the live model
+	// override and the snapshot it stored, so rollback only undoes an
+	// override still in force for that session. Background runtimes use
+	// root()'s map. Guarded by modelSwitchMu.
+	switchedFor map[string]liveModelSwitch
+	// activeModelScopes tracks in-flight WithAgentModel scopes by agent so
+	// rollback can invalidate a hidden predecessor without clobbering the
+	// active scope. Guarded by modelSwitchMu.
+	activeModelScopes map[string][]*scopedModelOverride
+	// modelSwitchMu serializes live model changes and durable model snapshots.
+	modelSwitchMu sync.Mutex
+	// modelPersistMu serializes model-switch session writes against durable
+	// recovery and discard so a pre-rollback write cannot publish afterward.
+	modelPersistMu sync.Mutex
+	// modelRecoveryEpoch is bumped per session on recovery or discard, under
+	// modelSwitchMu on root().
+	modelRecoveryEpoch map[string]uint64
+	// modelSwitchSeq and modelSwitchRev track the latest mutation revision per
+	// (session, agent) under modelSwitchMu on root(), so out-of-order writes
+	// cannot overwrite a newer selection.
+	modelSwitchSeq uint64
+	modelSwitchRev map[string]map[string]uint64
+	// Background calls can outlive a run. Their switches are tracked by root
+	// session ID and agent, under modelSwitchMu on root().
+	pendingModelSwitches map[string]map[string]*agentModelSwitches
+	settledDefaultSeq    uint64
 	// generatedFiles caches per-owner-session workspace roots and manifest
 	// records for [LocalRuntime.ResolveGeneratedFile]. Seeded by
 	// materialization, filled lazily for restored sessions.
@@ -207,13 +229,10 @@ type LocalRuntime struct {
 	// stays out of LocalRuntime. See [fallbackExecutor].
 	fallback *fallbackExecutor
 
-	// steerQueue stores urgent mid-turn messages. The agent loop drains
-	// ALL pending messages after tool execution, before the stop check.
-	steerQueue MessageQueue
-
-	// followUpQueue stores end-of-turn messages. The agent loop pops
-	// exactly ONE message after the model stops and stop-hooks have run.
-	followUpQueue MessageQueue
+	// control owns interactive stream control: confirmation resume
+	// signaling, steer/follow-up queues, idle recall wake-ups, and the
+	// pause gate.
+	control streamControl
 
 	// budgetCfg is the run-wide budget (nil when unset), budgetsCfg the
 	// named budget definitions, and agentBudgets the names each agent
@@ -244,12 +263,6 @@ type LocalRuntime struct {
 	// compaction owns session-compaction configuration, in-flight guards,
 	// orchestration, and context-window resolution.
 	compaction compactionCoordinator
-
-	// recallHandler wakes embedders (TUI/App) when a tool recall arrives after
-	// the active RunStream has gone idle. Protected by recallMu because tool
-	// callbacks can fire from background goroutines.
-	recallMu      sync.RWMutex
-	recallHandler RecallHandler
 
 	// toolsets owns toolset lifecycle configuration, tool-list change
 	// subscriptions, extra skill toolset runs, MCP prompt discovery/execution,
@@ -290,296 +303,6 @@ type LocalRuntime struct {
 	// falls back to the default (see streamStoppedTimeout), so runtimes built
 	// directly via a struct literal in tests still get bounded delivery.
 	streamStoppedDeliveryTimeout time.Duration
-
-	// pauseMu guards pauseCh.
-	pauseMu sync.Mutex
-	// pauseCh is non-nil and open while /pause has paused the run loop;
-	// nil otherwise. See TogglePause and waitIfPaused.
-	pauseCh chan struct{}
-}
-
-type Opt func(*LocalRuntime)
-
-func WithCurrentAgent(agentName string) Opt {
-	return func(r *LocalRuntime) {
-		r.agents.Set(agentName)
-	}
-}
-
-func WithManagedOAuth(managed bool) Opt {
-	return func(r *LocalRuntime) {
-		r.toolsets.managedOAuth = managed
-	}
-}
-
-// WithUnmanagedOAuthRedirectURI configures the redirect_uri the runtime
-// advertises when running MCP server OAuth flows in unmanaged mode (i.e.
-// when WithManagedOAuth(false) is set). When set, docker-agent generates
-// state + PKCE + DCR in-process and emits an elicitation carrying the
-// `authorize_url` + `state`; the client returns `{code, state}` via
-// ResumeElicitation and docker-agent does the token exchange itself.
-// When empty, the runtime falls back to the legacy unmanaged contract
-// where the client performs the OAuth flow and returns an access token.
-func WithUnmanagedOAuthRedirectURI(uri string) Opt {
-	return func(r *LocalRuntime) {
-		r.toolsets.unmanagedOAuthRedirectURI = uri
-	}
-}
-
-// WithElicitationHandler handles requests synchronously instead of emitting elicitation events.
-// Non-interactive runtimes still decline; the handler must honor the request context.
-func WithElicitationHandler(handler tools.ElicitationHandler) Opt {
-	return func(r *LocalRuntime) { r.elicitation.setDirectHandler(handler) }
-}
-
-// WithResponseCacheBypass keeps the sessions bypass reports out of the
-// agents' response cache, lookup and storage alike: the cache keys on the
-// question alone, which does not determine their answers.
-func WithResponseCacheBypass(bypass func(sessionID string) bool) Opt {
-	return func(r *LocalRuntime) { r.responseCacheBypass = bypass }
-}
-
-// WithForegroundElicitationOnly keeps background agents' requests away from
-// the elicitation sink: they are declined, with a note for the model, as when
-// no sink is registered.
-func WithForegroundElicitationOnly() Opt {
-	return func(r *LocalRuntime) { r.elicitation.setForegroundOnly(true) }
-}
-
-// WithNonInteractive marks the runtime as headless (e.g., MCP serve mode).
-// When set, blocking operations like elicitation requests are automatically
-// declined instead of waiting for user interaction that will never come.
-//
-// Note: this complements session.WithNonInteractive, which controls per-session
-// loop behavior (e.g., auto-stop on max iterations). Both should be set for
-// fully headless operation - the runtime flag prevents elicitation hangs, while
-// the session flag adjusts iteration behavior. In MCP serve mode, both are set
-// by the server code in pkg/mcp/server.go.
-func WithNonInteractive(nonInteractive bool) Opt {
-	return func(r *LocalRuntime) {
-		r.nonInteractive = nonInteractive
-	}
-}
-
-// WithTracer sets a custom OpenTelemetry tracer; if not provided, tracing is disabled (no-op).
-func WithTracer(t trace.Tracer) Opt {
-	return func(r *LocalRuntime) {
-		r.tracer = t
-	}
-}
-
-// WithSteerQueue sets a custom MessageQueue for mid-turn message injection.
-// If not provided, an in-memory buffered queue is used.
-func WithSteerQueue(q MessageQueue) Opt {
-	return func(r *LocalRuntime) {
-		r.steerQueue = q
-	}
-}
-
-// WithFollowUpQueue sets a custom MessageQueue for end-of-turn follow-up
-// messages. If not provided, an in-memory buffered queue is used.
-func WithFollowUpQueue(q MessageQueue) Opt {
-	return func(r *LocalRuntime) {
-		r.followUpQueue = q
-	}
-}
-
-func WithSessionCompaction(sessionCompaction bool) Opt {
-	return func(r *LocalRuntime) {
-		r.compaction.setEnabled(sessionCompaction)
-	}
-}
-
-func WithProviderRegistry(registry *provider.Registry) Opt {
-	return func(r *LocalRuntime) {
-		if registry != nil {
-			r.providerRegistry = registry
-		}
-	}
-}
-
-// WithModelsDevFallback supplies data for the default lazy catalog only.
-// Explicit stores, including the model-switcher store, retain precedence.
-func WithModelsDevFallback(load func() *modelsdev.Database) Opt {
-	return func(r *LocalRuntime) { r.modelsDevFallback = load }
-}
-
-func WithModelStore(store ModelStore) Opt {
-	return func(r *LocalRuntime) {
-		r.modelsStore = store
-	}
-}
-
-func WithSessionStore(store session.Store) Opt {
-	return func(r *LocalRuntime) {
-		r.sessionStore = store
-	}
-}
-
-// WithWorkingDir sets the working directory for hooks execution
-func WithWorkingDir(dir string) Opt {
-	return func(r *LocalRuntime) {
-		r.workingDir = dir
-	}
-}
-
-// WithEnv sets the environment variables for hooks execution
-func WithEnv(env []string) Opt {
-	return func(r *LocalRuntime) {
-		r.hooks.env = env
-	}
-}
-
-// WithClock replaces the runtime's clock. Defaults to time.Now. Tests that
-// need deterministic timestamps (assistant message CreatedAt, fallback
-// cooldown windows, budget turn timing) can pass a fake clock so assertions
-// don't depend on wall-clock advancement.
-func WithClock(now func() time.Time) Opt {
-	return func(r *LocalRuntime) {
-		if now != nil {
-			r.now = now
-		}
-	}
-}
-
-// WithTelemetry replaces the runtime's Telemetry sink. Defaults to a
-// pass-through to the package-level pkg/telemetry helpers. Tests pass a
-// recorder to assert that the runtime emitted the expected lifecycle
-// events without setting up an OTel client.
-func WithTelemetry(t Telemetry) Opt {
-	return func(r *LocalRuntime) {
-		if t != nil {
-			r.telemetry = t
-		}
-	}
-}
-
-// WithMaxOverflowCompactions overrides how many consecutive context-overflow
-// auto-compactions the run loop is allowed to attempt before surfacing the
-// error. Defaults to defaultMaxOverflowCompactions (1).
-//
-// Tests use this to exercise both branches of the overflow-recovery code
-// path: pass 0 to verify the failure surface immediately; pass a higher
-// number to verify the loop bounds compaction attempts. Negative values
-// are clamped to 0.
-func WithMaxOverflowCompactions(n int) Opt {
-	return func(r *LocalRuntime) {
-		if n < 0 {
-			n = 0
-		}
-		r.maxOverflowCompactions = n
-	}
-}
-
-// WithBudget sets the run-wide budget: the cost, token and wall-clock
-// ceilings that stop a run once crossed, regardless of which agent spends.
-// A nil or all-zero config leaves runs unbudgeted, which is the default.
-func WithBudget(cfg *latest.BudgetConfig) Opt {
-	return func(r *LocalRuntime) {
-		if cfg.IsZero() {
-			return
-		}
-		r.budgetCfg = cfg
-	}
-}
-
-// WithNamedBudgets registers the manifest's named budget definitions and
-// the budget names each agent declared. A named budget referenced by
-// several agents is one shared pot, not a copy per agent.
-func WithNamedBudgets(defs map[string]latest.BudgetConfig, agentBudgets map[string][]string) Opt {
-	return func(r *LocalRuntime) {
-		if len(defs) == 0 || len(agentBudgets) == 0 {
-			return
-		}
-		r.budgetsCfg = defs
-		r.agentBudgets = agentBudgets
-	}
-}
-
-// WithToolListTimeout overrides how long EmitStartupInfo waits for a single
-// toolset to enumerate its tools before skipping it. Defaults to
-// defaultToolListTimeout. A non-positive value is ignored so the default
-// stands. Tests pass a short timeout to exercise the skip path (a toolset
-// whose Tools() blocks) without a real-time wait.
-func WithToolListTimeout(d time.Duration) Opt {
-	return func(r *LocalRuntime) {
-		if d > 0 {
-			r.toolsets.toolListTimeout = d
-		}
-	}
-}
-
-// WithToolStartTimeout overrides how long EmitStartupInfo waits for a single
-// toolset to start before skipping it. Defaults to defaultToolStartTimeout.
-// A non-positive value is ignored so the default stands. Tests pass a short
-// timeout to exercise the skip path (a toolset whose Start() blocks) without
-// a real-time wait.
-func WithToolStartTimeout(d time.Duration) Opt {
-	return func(r *LocalRuntime) {
-		if d > 0 {
-			r.toolsets.toolStartTimeout = d
-		}
-	}
-}
-
-// WithRetryOnRateLimit enables automatic retry with backoff for HTTP 429 (rate limit)
-// errors when no fallback models are available. When enabled, the runtime will honor
-// the Retry-After header from the provider's response to determine wait time before
-// retrying, falling back to exponential backoff if the header is absent.
-//
-// This is off by default. It is intended for library consumers that run agents
-// programmatically and prefer to wait for rate limits to clear rather than fail
-// immediately.
-//
-// When fallback models are configured, 429 errors always skip to the next model
-// regardless of this setting.
-func WithRetryOnRateLimit() Opt {
-	return func(r *LocalRuntime) {
-		r.fallback.retryOnRateLimit = true
-	}
-}
-
-// WithAutoInjector adds an [builtins.AutoInjector] that augments every
-// per-agent hook configuration during executor build. The canonical
-// use case is the snapshot controller returned by
-// [builtins.RegisterSnapshot]: pass the same controller to the App via
-// app.WithSnapshotController so /undo and friends drive the same
-// instance that captures the checkpoints.
-//
-// Multiple calls accumulate; injectors run in registration order.
-func WithAutoInjector(inj builtins.AutoInjector) Opt {
-	return func(r *LocalRuntime) {
-		if inj != nil {
-			r.hooks.autoInjectors = append(r.hooks.autoInjectors, inj)
-		}
-	}
-}
-
-// WithHooksRegistry plugs a pre-populated [hooks.Registry] into the
-// runtime instead of letting it allocate a fresh one. Embedders use
-// this to pre-register builtins they own (today snapshot, tomorrow
-// any custom builtin) so the auto-injection chain set up by
-// [WithAutoInjector] resolves against the same registry.
-//
-// The runtime continues to register its own stateless and
-// closure-bound builtins (add_date, max_iterations, cache_response,
-// unload, ...) on top of the supplied registry, so the embedder only
-// needs to install entries that the runtime can't construct itself.
-func WithHooksRegistry(reg *hooks.Registry) Opt {
-	return func(r *LocalRuntime) {
-		if reg != nil {
-			r.hooks.registry = reg
-		}
-	}
-}
-
-// WithToolApproval adds an embedder's rules to how tool calls are
-// approved, such as for tools that its client application runs: see
-// [toolexec.Approval].
-func WithToolApproval(approval toolexec.Approval) Opt {
-	return func(r *LocalRuntime) {
-		r.toolApproval = approval
-	}
 }
 
 // New creates a runtime ready to drive an agent loop. It is a thin
@@ -597,14 +320,17 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 	}
 
 	r := &LocalRuntime{
-		ctx:           func() context.Context { return context.WithoutCancel(ctx) },
-		toolMap:       make(map[string]ToolHandlerFunc),
-		team:          agents,
-		agents:        newAgentRouter(agents, defaultAgent.Name()),
-		resumeChan:    make(chan ResumeRequest, 1),
-		steerQueue:    NewInMemoryMessageQueue(defaultSteerQueueCapacity),
-		followUpQueue: NewInMemoryMessageQueue(defaultFollowUpQueueCapacity),
-		compaction:    compactionCoordinator{enabled: true},
+		switchedFor: make(map[string]liveModelSwitch),
+		ctx:         func() context.Context { return context.WithoutCancel(ctx) },
+		toolMap:     make(map[string]ToolHandlerFunc),
+		team:        agents,
+		agents:      newAgentRouter(agents, defaultAgent.Name()),
+		control: streamControl{
+			resumeChan:    make(chan ResumeRequest, 1),
+			steerQueue:    NewInMemoryMessageQueue(defaultSteerQueueCapacity),
+			followUpQueue: NewInMemoryMessageQueue(defaultFollowUpQueueCapacity),
+		},
+		compaction: compactionCoordinator{enabled: true},
 		toolsets: toolsetCoordinator{
 			managedOAuth:     true,
 			toolListTimeout:  defaultToolListTimeout,
@@ -964,12 +690,19 @@ func getAgentModelID(ctx context.Context, a *agent.Agent) modelsdev.ID {
 // for any active fallback cooldown. During a cooldown period, this returns the fallback
 // model ID instead of the configured primary model, so the UI reflects the actual model in use.
 func (r *LocalRuntime) getEffectiveModelID(ctx context.Context, a *agent.Agent) modelsdev.ID {
+	return r.effectiveModelIDFor(ctx, a, nil)
+}
+
+func (r *LocalRuntime) effectiveModelIDFor(ctx context.Context, a *agent.Agent, convModel provider.Provider) modelsdev.ID {
 	cooldownState := r.fallback.cooldowns.Get(a.Name())
 	if cooldownState != nil {
 		fallbacks := a.FallbackModels()
 		if cooldownState.fallbackIndex >= 0 && cooldownState.fallbackIndex < len(fallbacks) {
 			return fallbacks[cooldownState.fallbackIndex].ID()
 		}
+	}
+	if convModel != nil {
+		return convModel.ID()
 	}
 	return getAgentModelID(ctx, a)
 }
@@ -1158,131 +891,6 @@ func (r *LocalRuntime) OnBackgroundEvent(handler func(Event)) {
 // OnBackgroundEventWithContext preserves detached producer ownership.
 func (r *LocalRuntime) OnBackgroundEventWithContext(handler func(context.Context, Event)) {
 	r.delegation.setContextualEventHandler(handler)
-}
-
-// armResume discards an earlier decision before publishing a new prompt.
-func (r *LocalRuntime) armResume() {
-	select {
-	case <-r.resumeChan:
-	default:
-	}
-}
-
-func (r *LocalRuntime) Resume(_ context.Context, req ResumeRequest) {
-	slog.Debug("Resuming runtime", "agent", r.currentAgentName(), "type", req.Type, "reason", req.Reason)
-
-	// Defensive validation:
-	//
-	// The runtime may be resumed by multiple entry points (API, CLI, TUI, tests).
-	// Even if upstream layers perform validation, the runtime must never assume
-	// the ResumeType is valid. Accepting invalid values here leads to confusing
-	// downstream behavior where tool execution fails without a clear cause.
-	if !IsValidResumeType(req.Type) {
-		slog.Warn(
-			"Invalid resume type received; ignoring resume request",
-			"agent", r.currentAgentName(),
-			"confirmation_type", req.Type,
-			"valid_types", ValidResumeTypes(),
-		)
-		return
-	}
-	// Normalize legacy verbs (approve-session, approve-safe,
-	// approve-safer) so every downstream consumer sees the current set.
-	req.Type = NormalizeResumeType(req.Type)
-
-	// Attempt to deliver the resume signal to the execution loop.
-	//
-	// The channel is non-blocking by design to avoid deadlocks if the runtime
-	// is not currently waiting for a confirmation (e.g. already resumed,
-	// canceled, or shutting down).
-	select {
-	case r.resumeChan <- req:
-		slog.Debug("Resume signal sent", "agent", r.currentAgentName())
-	default:
-		slog.Debug(
-			"Resume channel not ready; resume signal dropped",
-			"agent", r.currentAgentName(),
-			"confirmation_type", req.Type,
-		)
-	}
-}
-
-var (
-	// ErrSteerQueueFull indicates that no more steering messages can be queued.
-	ErrSteerQueueFull = errors.New("steer queue full")
-	// ErrFollowUpQueueFull indicates that no more follow-up messages can be queued.
-	ErrFollowUpQueueFull = errors.New("follow-up queue full")
-)
-
-// Steer enqueues a user message for urgent mid-turn injection into the
-// running agent loop. The message will be picked up after the current batch
-// of tool calls finishes but before the loop checks whether to stop.
-func (r *LocalRuntime) Steer(ctx context.Context, msg QueuedMessage) error {
-	if !r.steerQueue.Enqueue(ctx, msg) {
-		return ErrSteerQueueFull
-	}
-	return nil
-}
-
-// FollowUp enqueues a message to be processed after the current agent turn
-// finishes. Unlike Steer, follow-ups are popped one at a time and each gets
-// a full undivided agent turn.
-func (r *LocalRuntime) FollowUp(ctx context.Context, msg QueuedMessage) error {
-	if !r.followUpQueue.Enqueue(ctx, msg) {
-		return ErrFollowUpQueueFull
-	}
-	return nil
-}
-
-func (r *LocalRuntime) CancelSteer(_ context.Context, id string) bool {
-	q, ok := r.steerQueue.(cancelableMessageQueue)
-	return ok && q.Cancel(id)
-}
-
-func (r *LocalRuntime) CancelFollowUp(_ context.Context, id string) bool {
-	q, ok := r.followUpQueue.(cancelableMessageQueue)
-	return ok && q.Cancel(id)
-}
-
-// SetRecallHandler registers an embedder-owned wake-up path for tool recalls.
-// When unset, recalls fall back to the steer queue and are consumed by the next
-// active RunStream.
-func (r *LocalRuntime) SetRecallHandler(handler RecallHandler) {
-	r.recallMu.Lock()
-	defer r.recallMu.Unlock()
-	r.recallHandler = handler
-}
-
-func (r *LocalRuntime) recall(ctx context.Context, msg QueuedMessage) error {
-	msg.Recall = true
-	if r.activeRootStreams.Load() > 0 {
-		return r.Steer(ctx, msg)
-	}
-
-	r.recallMu.RLock()
-	handler := r.recallHandler
-	if handler == nil {
-		// Steer under the lock so a background task's handOverRecalls
-		// cannot miss the message.
-		defer r.recallMu.RUnlock()
-		return r.Steer(ctx, msg)
-	}
-	r.recallMu.RUnlock()
-	if !handler(ctx, msg) {
-		return errors.New("recall handler rejected message")
-	}
-	return nil
-}
-
-func (r *LocalRuntime) QueueStatus() QueueStatus {
-	status := QueueStatus{}
-	if steerQ, ok := r.steerQueue.(*inMemoryMessageQueue); ok {
-		status.SteerDepth, status.SteerCapacity = steerQ.status()
-	}
-	if followupQ, ok := r.followUpQueue.(*inMemoryMessageQueue); ok {
-		status.FollowupDepth, status.FollowupCapacity = followupQ.status()
-	}
-	return status
 }
 
 func (r *LocalRuntime) startSpan(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {

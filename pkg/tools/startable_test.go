@@ -895,6 +895,7 @@ func TestStartableToolSet_TryStartRunsStartLogic(t *testing.T) {
 // the background under the single-flight lock so a later call picks up its
 // outcome.
 func TestStartableToolSet_TryStartWithTimeoutAbandonsWedgedStart(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		inner := &blockingToolSet{entered: make(chan struct{}), release: make(chan struct{})}
 		s := tools.NewStartable(inner)

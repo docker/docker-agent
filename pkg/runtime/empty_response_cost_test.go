@@ -15,7 +15,6 @@ import (
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 	agenttool "github.com/docker/docker-agent/pkg/tools/builtin/agent"
@@ -58,9 +57,7 @@ func TestEmptyResponseRetainsUsage(t *testing.T) {
 				agent.WithHooks(&latest.HooksConfig{AfterLLMCall: []latest.HookDefinition{{Type: "builtin", Command: "capture-empty-cost"}}}),
 			)
 			dbPath := filepath.Join(t.TempDir(), "sessions.db")
-			store, err := sqlitestore.New(t.Context(), dbPath)
-			require.NoError(t, err)
-			t.Cleanup(func() { assert.NoError(t, store.Close()) })
+			store := openFileSQLiteStore(t, dbPath)
 			var modelStore ModelStore = mockModelStoreWithCost{cost: modelsdev.Cost{Input: 2, Output: 4, CacheRead: 1, CacheWrite: 5}}
 			wantCost := 0.00047
 			if tt.free {
@@ -122,9 +119,7 @@ func TestEmptyResponseRetainsUsage(t *testing.T) {
 				assert.InDelta(t, wantCost, *hookInput.Cost, 1e-9)
 			}
 
-			reopened, err := sqlitestore.New(t.Context(), dbPath)
-			require.NoError(t, err)
-			t.Cleanup(func() { assert.NoError(t, reopened.Close()) })
+			reopened := openFileSQLiteStore(t, dbPath)
 			loaded, err := reopened.GetSession(t.Context(), sess.ID)
 			require.NoError(t, err)
 			for _, s := range []*session.Session{sess, loaded} {

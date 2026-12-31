@@ -149,6 +149,9 @@ data: {"id":"test","object":"chat.completion.chunk","model":"gpt-4o","choices":[
 
 func loadCLIRuntimeConfig(t *testing.T, f *runExecFlags, yaml string) *teamloader.LoadResult {
 	t.Helper()
+	if f.runConfig.ModelsDevStoreOverride == nil {
+		f.runConfig.ModelsDevStoreOverride = modelsdev.NewDatabaseStore(&modelsdev.Database{})
+	}
 	source := cliRuntimeEncryptedSource{Source: config.NewBytesSource("agent.yaml", []byte(yaml))}
 	loaded, err := f.loadAgentFrom(t.Context(), runtime.LoadTeamRequest{Source: source, RunConfig: &f.runConfig})
 	require.NoError(t, err)
@@ -405,6 +408,7 @@ agents:
 			source := config.NewBytesSource("chatgpt.yaml", []byte(manifest))
 			f := runExecFlags{disabledCommands: []string{" /LoGiN "}}
 			f.runConfig.EnvProviderOverride = environment.NewNoEnvProvider()
+			f.runConfig.ModelsDevStoreOverride = modelsdev.NewDatabaseStore(&modelsdev.Database{})
 			req := runtime.LoadTeamRequest{Source: source, RunConfig: &f.runConfig}
 			f.interactiveLogin = f.canDeferChatGPTAuth(true, nil)
 			_, err := f.loadAgentFrom(t.Context(), req)
@@ -456,6 +460,7 @@ func TestStartupLogoutWithoutLogin(t *testing.T) {
 }
 
 func TestStartupSetupChecksResolvedRoutes(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, provider, model string
 		wantSetup             bool
@@ -464,6 +469,7 @@ func TestStartupSetupChecksResolvedRoutes(t *testing.T) {
 		{"all routes need login", "chatgpt", "gpt-5.2", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			f := runExecFlags{interactiveLogin: true}
 			f.runConfig.EnvProviderOverride = environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"})
 			result := loadCLIRuntimeConfig(t, &f, `
@@ -493,8 +499,10 @@ agents:
 }
 
 func TestStartupSetupSkipsUsableModels(t *testing.T) {
+	t.Parallel()
 	for _, model := range []string{"chatgpt/gpt-5.2", "openai/gpt-5"} {
 		t.Run(model, func(t *testing.T) {
+			t.Parallel()
 			f := runExecFlags{interactiveLogin: true}
 			f.runConfig.EnvProviderOverride = environment.NewMapEnvProvider(map[string]string{
 				"OPENAI_API_KEY": "test-key", "CHATGPT_OAUTH_TOKEN": "test-token",
@@ -506,6 +514,7 @@ func TestStartupSetupSkipsUsableModels(t *testing.T) {
 }
 
 func TestInteractiveRuntimeRestoresSavedChatGPTOverrideBeforeLogin(t *testing.T) {
+	t.Parallel()
 	f := runExecFlags{interactiveLogin: true}
 	f.runConfig.EnvProviderOverride = environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"})
 	loaded := loadCLIRuntimeConfig(t, &f, `

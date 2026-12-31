@@ -18,12 +18,12 @@ import (
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/evaluator"
 	"github.com/docker/docker-agent/pkg/hooks"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -199,11 +199,8 @@ func replayRoundTrips(t *testing.T, sess *session.Session) map[string]*session.S
 	require.NoError(t, json.Unmarshal(data, &exported))
 	require.Len(t, exported.Sessions, 1)
 
-	path, err = SaveRunSessions(t.Context(), run, t.TempDir())
-	require.NoError(t, err)
-	store, err := sqlitestore.New(t.Context(), path)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
+	store := sqlitestoretest.OpenMemory(t)
+	require.NoError(t, saveRunSessionsToStore(t.Context(), run, store))
 	loaded, err := store.GetSession(t.Context(), sess.ID)
 	require.NoError(t, err)
 	return map[string]*session.Session{"original": sess, "JSON": exported.Sessions[0], "SQLite": loaded}

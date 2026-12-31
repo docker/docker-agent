@@ -32,13 +32,13 @@ type backend interface {
 
 	CreateSession(ctx context.Context, loaded *teamloader.LoadResult, req runtime.CreateSessionRequest) (runtime.Runtime, *session.Session, func(), error)
 
-	// ResumeWorkingDir returns the working directory stored on the session
-	// this run would resume (--session naming an existing session), so a
-	// resumed run can reattach to the worktree it was created in without the
-	// caller re-passing --worktree (which would fail since the worktree
-	// already exists). Returns ok=false when there is no resumable session,
-	// it has no stored working directory, or that directory no longer exists.
-	ResumeWorkingDir(ctx context.Context) (dir string, ok bool)
+	// ResumeWorkingDir looks up the existing session this run would resume
+	// (--session naming a session already in the store) and returns its stored
+	// working directory along with found=true. The returned directory may be
+	// empty or no longer exist on disk; callers check whether it still exists
+	// before reattaching, while found=true alone lets them reject conflicting
+	// flags such as --worktree even when the saved path is gone.
+	ResumeWorkingDir(ctx context.Context) (dir string, found bool)
 
 	Spawner(rt runtime.Runtime) tui.SessionSpawner
 
@@ -130,13 +130,13 @@ func (b *localBackend) Spawner(rt runtime.Runtime) tui.SessionSpawner {
 }
 
 // ResumeWorkingDir looks up the session named by --session and returns the
-// working directory it was created with. It opens (and shares) the same
-// session store CreateSession uses, so this peek does not pay for a second
-// connection. Both explicit IDs and relative refs (e.g. "-1" for the last
-// session) are honoured, so resuming the previous run reattaches to the
-// worktree it ran in. Any lookup miss — no --session, an unknown ID, an empty
-// stored dir, or a dir that no longer exists — returns ok=false and leaves the
-// run to its normal working-directory resolution.
+// working directory it was created with along with found=true when the session
+// exists in the store. It opens (and shares) the same session store
+// CreateSession uses, so this peek does not pay for a second connection. Both
+// explicit IDs and relative refs (e.g. "-1" for the last session) are
+// honoured. It intentionally does not stat the stored directory: callers need
+// to know a session is being resumed (for example, to reject --worktree) even
+// if its worktree has since been removed.
 func (b *localBackend) ResumeWorkingDir(ctx context.Context) (string, bool) {
 	if b.flags.sessionID == "" {
 		return "", false
@@ -154,10 +154,7 @@ func (b *localBackend) ResumeWorkingDir(ctx context.Context) (string, bool) {
 		return "", false
 	}
 	sess, err := store.GetSession(ctx, resolvedID)
-	if err != nil || sess.WorkingDir == "" {
-		return "", false
-	}
-	if fi, err := os.Stat(sess.WorkingDir); err != nil || !fi.IsDir() {
+	if err != nil {
 		return "", false
 	}
 	return sess.WorkingDir, true

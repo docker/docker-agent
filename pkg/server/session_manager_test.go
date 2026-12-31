@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,6 +29,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/config/types"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	modelprovider "github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
@@ -38,7 +38,6 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/remote"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/sessiontitle"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
@@ -143,8 +142,7 @@ func newTestSessionManager(t *testing.T, sess *session.Session, fake runtime.Run
 	sm := &SessionManager{
 		runtimeSessions:       concurrent.NewMap[string, *activeRuntimes](),
 		deletedSessions:       concurrent.NewMap[string, *activeRuntimes](),
-		eventLogs:             concurrent.NewMap[string, *pumpedEventLog](),
-		deletedEventLogs:      make(map[string]struct{}),
+		eventLogReg:           newEventLogRegistry(),
 		followUpInjectors:     concurrent.NewMap[string, FollowUpInjector](),
 		recallInjectors:       concurrent.NewMap[string, RecallInjector](),
 		followUpKeys:          concurrent.NewMap[string, *idempotencyCache](),
@@ -932,9 +930,7 @@ func (store *forkTitleStore) GetSessions(ctx context.Context) ([]*session.Sessio
 func TestForkSession_SiblingTitles(t *testing.T) {
 	t.Parallel()
 
-	db, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
+	db := sqlitestoretest.OpenMemory(t)
 
 	for _, tc := range []struct {
 		name          string
@@ -1269,10 +1265,7 @@ func TestUpdateSessionPermissionsUsesActiveSession(t *testing.T) {
 			name: "sqlite",
 			new: func(t *testing.T) session.Store {
 				t.Helper()
-				store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-				require.NoError(t, err)
-				t.Cleanup(func() { _ = store.Close() })
-				return store
+				return sqlitestoretest.OpenMemory(t)
 			},
 		},
 	}
@@ -1367,9 +1360,7 @@ func TestAddMessage_AttachedSessionPreservesIDLessAppendWithoutDuplication(t *te
 	t.Parallel()
 
 	ctx := t.Context()
-	store, err := sqlitestore.New(ctx, filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
+	store := sqlitestoretest.OpenMemory(t)
 
 	sess := session.New(session.WithUserMessage("first"))
 	require.NoError(t, store.AddSession(ctx, sess))
@@ -1414,9 +1405,7 @@ func TestAddMessage_AttachedSessionPreservesRepeatedMessageID(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
-	store, err := sqlitestore.New(ctx, filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
+	store := sqlitestoretest.OpenMemory(t)
 
 	sess := session.New(session.WithUserMessage("first"))
 	require.NoError(t, store.AddSession(ctx, sess))
@@ -1448,9 +1437,7 @@ func TestAddMessage_SQLitePersistedToolResultCappedOnReload(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
-	store, err := sqlitestore.New(ctx, filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
+	store := sqlitestoretest.OpenMemory(t)
 
 	sess := session.New(session.WithUserMessage("run big-tool"))
 	sess.AddMessage(session.NewAgentMessage("root", &chat.Message{
@@ -1654,19 +1641,19 @@ func TestSessionElicitationSink_ReusesAttachedEventLog(t *testing.T) {
 		})
 		// The pump ctx is detached from t.Context(); stop it explicitly.
 		t.Cleanup(func() {
-			if pe, ok := sm.eventLogs.Load("sess-3"); ok {
+			if pe, ok := sm.eventLogReg.logs.Load("sess-3"); ok {
 				pe.cancel()
 			}
 		})
 		<-pumped
 
-		attached, ok := sm.eventLogs.Load("sess-3")
+		attached, ok := sm.eventLogReg.logs.Load("sess-3")
 		require.True(t, ok)
 
 		ev := runtime.ElicitationRequest("need input", "form", nil, "", "eid-1", "", "bg-child", nil, "agent")
 		sm.sessionElicitationSink("sess-3")(ev)
 
-		current, ok := sm.eventLogs.Load("sess-3")
+		current, ok := sm.eventLogReg.logs.Load("sess-3")
 		require.True(t, ok)
 		assert.Same(t, attached, current, "the sink must reuse the attached event log, not overwrite it")
 
@@ -2279,7 +2266,7 @@ func TestRegisterEventSource_AdoptsLazyEventLog(t *testing.T) {
 		ev := runtime.ElicitationRequest("need input", "form", nil, "", "eid-1", "", "bg-child", nil, "agent")
 		sm.sessionElicitationSink("sess-adopt")(ev)
 
-		lazyPE, ok := sm.eventLogs.Load("sess-adopt")
+		lazyPE, ok := sm.eventLogReg.logs.Load("sess-adopt")
 		require.True(t, ok)
 
 		// Connect a listener before the source attaches; it must survive the
@@ -2308,7 +2295,7 @@ func TestRegisterEventSource_AdoptsLazyEventLog(t *testing.T) {
 		})
 		<-pumped
 
-		current, ok := sm.eventLogs.Load("sess-adopt")
+		current, ok := sm.eventLogReg.logs.Load("sess-adopt")
 		require.True(t, ok)
 		assert.Same(t, lazyPE.log, current.log,
 			"RegisterEventSource must adopt the lazily-created log, not replace it")

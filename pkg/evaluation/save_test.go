@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/tools"
@@ -419,18 +420,16 @@ func TestSaveRunSessionsWithCost(t *testing.T) {
 		},
 	}
 
+	// Pre-seed schema so SaveRunSessions skips cold migrations; cold
+	// migration coverage lives in TestSaveRunSessions.
+	sqlitestoretest.SeedFile(t, filepath.Join(outputDir, run.Name+".db"))
+
 	// Save sessions to database
 	dbPath, err := SaveRunSessions(ctx, run, outputDir)
 	require.NoError(t, err)
 
 	// Verify we can read sessions back with cost preserved
-	store, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
-	defer func() {
-		if closer, ok := store.(interface{ Close() error }); ok {
-			_ = closer.Close()
-		}
-	}()
+	store := sqlitestoretest.OpenFile(t, dbPath)
 
 	sessions, err := store.GetSessions(ctx)
 	require.NoError(t, err)
@@ -1136,16 +1135,12 @@ func TestSaveRunSessionsBudgetTerminationRoundTrip(t *testing.T) {
 		},
 	}
 
+	sqlitestoretest.SeedFile(t, filepath.Join(outputDir, run.Name+".db"))
+
 	dbPath, err := SaveRunSessions(ctx, run, outputDir)
 	require.NoError(t, err)
 
-	store, err := sqlitestore.New(ctx, dbPath)
-	require.NoError(t, err)
-	defer func() {
-		if closer, ok := store.(interface{ Close() error }); ok {
-			_ = closer.Close()
-		}
-	}()
+	store := sqlitestoretest.OpenFile(t, dbPath)
 
 	sessions, err := store.GetSessions(ctx)
 	require.NoError(t, err)

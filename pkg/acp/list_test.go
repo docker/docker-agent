@@ -19,8 +19,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 )
 
 type summariesOnlyStore struct {
@@ -215,11 +215,10 @@ func TestListSessionsStoreSummariesExcludeChildren(t *testing.T) {
 			t.Parallel()
 			store := session.NewInMemorySessionStore()
 			if kind == "sqlite" {
-				var err error
-				store, err = sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
-				require.NoError(t, err)
+				store = sqlitestoretest.OpenMemory(t)
+			} else {
+				t.Cleanup(func() { require.NoError(t, store.Close()) })
 			}
-			t.Cleanup(func() { require.NoError(t, store.Close()) })
 			wd := t.TempDir()
 			root := session.New(session.WithWorkingDir(wd))
 			root.SetTitle("root title")
@@ -279,9 +278,7 @@ func TestListCursorRoundTripsZeroTimestamp(t *testing.T) {
 func TestListSessionsDoesNotLoadCorruptMessageHistory(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "sessions.db")
-	store, err := sqlitestore.New(t.Context(), path)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	store := sqlitestoretest.OpenFile(t, path)
 	sess := session.New(session.WithWorkingDir(t.TempDir()))
 	require.NoError(t, store.AddSession(t.Context(), sess))
 	id, err := store.AddMessage(t.Context(), sess.ID, session.UserMessage("hello"))

@@ -581,6 +581,12 @@ func getAllMigrations() []Migration {
 			Description: "Persist opaque compaction IDs for committed summary items",
 			UpSQL:       `ALTER TABLE session_items ADD COLUMN compaction_id TEXT NOT NULL DEFAULT ''`,
 		},
+		{
+			ID:          37,
+			Name:        "037_add_agent_model_override_revs_column",
+			Description: "Persist per-agent model override mutation revisions alongside model overrides",
+			UpSQL:       `ALTER TABLE sessions ADD COLUMN agent_model_override_revs TEXT NOT NULL DEFAULT '{}'`,
+		},
 	}
 }
 

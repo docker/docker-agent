@@ -485,13 +485,14 @@ func (d *toolConfirmationDialog) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 
 // handleMouseClick handles mouse clicks on the action buttons (Y/N/T/B/A).
 func (d *toolConfirmationDialog) handleMouseClick(msg tea.MouseClickMsg) (layout.Model, tea.Cmd) {
-	dialogRow, dialogCol := d.Position()
+	dialogWidth, contentWidth := d.dialogDimensions()
 	renderedDialog := d.View()
-	dialogHeight := lipgloss.Height(renderedDialog)
+	rawLines := strings.Split(renderedDialog, "\n")
+	dialogHeight := len(rawLines)
+	dialogRow, dialogCol := common.CenterPosition(d.Width(), d.Height(), dialogWidth, dialogHeight)
 
 	// The option rows are the last content lines inside the dialog: View
 	// appends renderOptions last, one physical line per laid-out row.
-	_, contentWidth := d.dialogDimensions()
 	rows := d.optionRows(contentWidth)
 	rowIdx := msg.Y - common.ContentEndRow(dialogRow, dialogHeight) + len(rows) - 1
 	if rowIdx < 0 || rowIdx >= len(rows) {
@@ -506,12 +507,11 @@ func (d *toolConfirmationDialog) handleMouseClick(msg tea.MouseClickMsg) (layout
 	// help line shifts every click. The matched byte position is turned
 	// into a cell offset (the border rune is multi-byte, and labels can
 	// be too), because mouse coordinates are terminal cells.
-	renderedLines := strings.Split(ansi.Strip(renderedDialog), "\n")
 	lineIdx := msg.Y - dialogRow
-	if lineIdx < 0 || lineIdx >= len(renderedLines) {
+	if lineIdx < 0 || lineIdx >= len(rawLines) {
 		return d, nil
 	}
-	line := renderedLines[lineIdx]
+	line := ansi.Strip(rawLines[lineIdx])
 	byteStart := strings.Index(line, optionRowText(row))
 	if byteStart < 0 {
 		return d, nil

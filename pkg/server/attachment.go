@@ -32,7 +32,7 @@ import (
 //  3. Across a same-ID replacement chain: replacement.modelSwitch -> prev.modelSwitch.
 //  4. deleteInFlight, deleteDone, awaitingDelete, replacedBy are owned by mu.
 //     handoffDone is allocated under mu before attach returns and never reassigned.
-//  5. SessionManager.eventLogsMu is a leaf lock (mu -> eventLogsMu, never the reverse).
+//  5. eventLogRegistry.mu is a leaf lock (mu -> eventLogRegistry.mu, never the reverse).
 
 type attachmentPhase uint32
 

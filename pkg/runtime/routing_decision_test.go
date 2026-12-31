@@ -3,7 +3,6 @@ package runtime
 import (
 	"context"
 	"encoding/json"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -14,7 +13,6 @@ import (
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 )
 
 func routingDecisions(sess *session.Session) []*session.RoutingDecision {
@@ -141,9 +139,7 @@ func TestRoutingDecision_ForcedHandoffIsRecorded(t *testing.T) {
 
 func TestRoutingDecision_PersistsAndReloadsWithoutTaskText(t *testing.T) {
 	t.Parallel()
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
+	store := openMemorySQLiteStore(t)
 
 	f := newEvaluatorRoutingFixture(t, scriptedAnswer{result: choiceResult("complex", defaultProbabilities("complex", 0.9))})
 	sess := session.New(session.WithUserMessage("SECRET-TASK-TEXT"), session.WithNonInteractive(true))

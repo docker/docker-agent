@@ -11,6 +11,7 @@ import (
 )
 
 func TestNewRejectsStoreInUse(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s1, err := New(t.Context(), dir)
 	require.NoError(t, err)
@@ -25,6 +26,7 @@ func TestNewRejectsStoreInUse(t *testing.T) {
 	require.NoError(t, s2.Close())
 }
 
+// Sequential: mutates package-level firstInitAfterCandidateLock hook.
 func TestFirstInitNeverPublishesUnlockedSentinel(t *testing.T) {
 	dir := t.TempDir()
 	lockPath := filepath.Join(dir, lockFile)
@@ -142,6 +144,7 @@ func TestFirstInitNeverPublishesUnlockedSentinel(t *testing.T) {
 }
 
 func TestFirstInitExistingLockedSentinelFallsBackToAcquire(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	lockPath := filepath.Join(dir, lockFile)
 	require.NoError(t, os.WriteFile(lockPath, nil, 0o600))
@@ -171,6 +174,7 @@ func assertNoLockCandidates(t *testing.T, dir string) {
 }
 
 func TestDiscardLockSentinelWhileHeld(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	held, created, err := createLockSentinel(dir)
 	require.NoError(t, err)

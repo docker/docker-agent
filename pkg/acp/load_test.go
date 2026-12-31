@@ -22,9 +22,9 @@ import (
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/internal/portcullistest"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/teamloader"
 	"github.com/docker/docker-agent/pkg/tools"
@@ -253,14 +253,12 @@ func TestLoadInlineAttachmentsAndFrameLimits(t *testing.T) {
 
 func TestLoadSQLiteColdAndPromptContinuation(t *testing.T) {
 	t.Parallel()
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, store.Close()) }()
+	store := sqlitestoretest.OpenMemory(t)
 	wd := t.TempDir()
 	saved := session.New(session.WithWorkingDir(wd), session.WithUserMessage("saved user"))
 	saved.AddMessage(&session.Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "saved answer"}})
 	require.NoError(t, store.AddSession(t.Context(), saved))
-	a := NewAgent(nil, &config.RuntimeConfig{}, store)
+	a := NewAgent(nil, testRuntimeConfig(), store)
 	a.team = team.New()
 	a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 		loaded, _ := loadedLifecycleTeam(t)
@@ -269,7 +267,7 @@ func TestLoadSQLiteColdAndPromptContinuation(t *testing.T) {
 	defer func() { require.NoError(t, a.Stop(t.Context())) }()
 	out := &captureWriter{}
 	captureReplay(t, a, out)
-	_, err = a.LoadSession(t.Context(), acpsdk.LoadSessionRequest{SessionId: acpsdk.SessionId(saved.ID), Cwd: wd})
+	_, err := a.LoadSession(t.Context(), acpsdk.LoadSessionRequest{SessionId: acpsdk.SessionId(saved.ID), Cwd: wd})
 	require.NoError(t, err)
 	updates := replayUpdates(t, out, saved.ID)
 	require.Len(t, updates, 3)
@@ -429,14 +427,14 @@ func TestLoadCancellationAndCloseJoinReplay(t *testing.T) {
 				}
 				synctest.Wait()
 				select {
-				case <-loaded:
-					t.Fatal("load returned before blocked write joined")
+				case err := <-loaded:
+					t.Fatalf("load returned before blocked write joined: %v", err)
 				default:
 				}
 				if mode != "request" {
 					select {
-					case <-closed:
-						t.Fatal("close returned before replay joined")
+					case err := <-closed:
+						t.Fatalf("close returned before replay joined: %v", err)
 					default:
 					}
 				}
@@ -566,7 +564,7 @@ func TestLoadReplacesClientMCPWithoutInvokingTools(t *testing.T) {
 
 func TestInitializeAdvertisesLoadSession(t *testing.T) {
 	t.Parallel()
-	a := NewAgent(config.NewBytesSource("test.yaml", []byte("")), &config.RuntimeConfig{}, session.NewInMemorySessionStore())
+	a := NewAgent(config.NewBytesSource("test.yaml", []byte("")), testRuntimeConfig(), session.NewInMemorySessionStore())
 	a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 		loaded, _ := loadedLifecycleTeam(t)
 		return loaded, nil
@@ -633,10 +631,8 @@ func (*partialReplayStream) Close() {}
 
 func TestLoadSQLiteActiveIncludesPersistedPartialAndError(t *testing.T) {
 	t.Parallel()
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, store.Close()) }()
-	a := NewAgent(nil, &config.RuntimeConfig{}, store)
+	store := sqlitestoretest.OpenMemory(t)
+	a := NewAgent(nil, testRuntimeConfig(), store)
 	a.team = team.New()
 	a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 		root := agent.New("root", "test", agent.WithModel(&mockProvider{id: modelsdev.NewID("test", "partial"), stream: &partialReplayStream{}}))
@@ -667,10 +663,8 @@ func TestLoadSQLiteActiveIncludesPersistedPartialAndError(t *testing.T) {
 func TestLoadNeverExposesPreTransformToolInput(t *testing.T) {
 	t.Parallel()
 	secret := portcullistest.FakeGitHubPAT("cxLeRrvbJfmYdUtr70xnNE3Q7Gvli4")
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, store.Close()) }()
-	a := NewAgent(nil, &config.RuntimeConfig{}, store)
+	store := sqlitestoretest.OpenMemory(t)
+	a := NewAgent(nil, testRuntimeConfig(), store)
 	a.team = team.New()
 	calls := 0
 	a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {

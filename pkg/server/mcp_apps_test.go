@@ -68,3 +68,36 @@ func TestMCPAppsAPI(t *testing.T) {
 	assert.Contains(t, stream, `"type":"mcp_app_result"`)
 	assert.Contains(t, stream, `"result":{"app":"board","args":{"id":7},"name":"refresh"}`)
 }
+
+func TestCallMCPAppToolPreservesLargeIntegers(t *testing.T) {
+	t.Parallel()
+	sess := session.New()
+	sm := newTestSessionManager(t, sess, &appRuntime{})
+	WithMCPApps(true)(sm)
+	rs, ok := sm.runtimeSessions.Load(sess.ID)
+	require.True(t, ok)
+	rs.mcpApps = true
+	srv := NewWithManager(sm, "")
+
+	call := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/sessions/"+sess.ID+"/mcp-apps/board/tools/call", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.e.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := call(`{"name":"refresh","arguments":{"id":9007199254740993,"nested":{"snowflake":1234567890123456789,"ids":[9007199254740995]},"optional":null}}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), `"id":9007199254740993`)
+	assert.Contains(t, rec.Body.String(), `"snowflake":1234567890123456789`)
+	assert.Contains(t, rec.Body.String(), `"ids":[9007199254740995]`)
+	assert.Contains(t, rec.Body.String(), `"optional":null`)
+
+	omitted := call(`{"name":"refresh"}`)
+	require.Equal(t, http.StatusOK, omitted.Code, omitted.Body.String())
+	assert.Contains(t, omitted.Body.String(), `"args":null`)
+
+	invalid := call(`{"name":"refresh","arguments":"not-an-object"}`)
+	assert.Equal(t, http.StatusBadRequest, invalid.Code)
+}

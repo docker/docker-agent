@@ -234,6 +234,7 @@ func TestDurableKillWorker(t *testing.T) {
 // kills it there.
 func killAt(t *testing.T, dir string, point killPoint) {
 	t.Helper()
+	seedSQLiteFile(t, filepath.Join(dir, "session.db"))
 	executable, err := os.Executable()
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), killDeadline)

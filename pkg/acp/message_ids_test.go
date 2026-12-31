@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -16,10 +15,10 @@ import (
 	"github.com/docker/docker-agent/pkg/cache"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/teamloader"
 	"github.com/docker/docker-agent/pkg/tools"
@@ -27,21 +26,19 @@ import (
 
 func TestMessageIDsLivePersistenceAndReplay(t *testing.T) {
 	t.Parallel()
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, store.Close()) }()
+	store := sqlitestoretest.OpenMemory(t)
 	prov := &mockProvider{id: modelsdev.NewID("test", "ids"), stream: &mockStream{responses: []chat.MessageStreamResponse{
 		{Choices: []chat.MessageStreamChoice{{Delta: chat.MessageDelta{ReasoningContent: "think "}}}},
 		{Choices: []chat.MessageStreamChoice{{Delta: chat.MessageDelta{ReasoningContent: "more", Content: "hello "}}}},
 		{Choices: []chat.MessageStreamChoice{{Delta: chat.MessageDelta{Content: "world"}}}},
 		{Choices: []chat.MessageStreamChoice{{FinishReason: chat.FinishReasonStop}}},
 	}}}
-	a := NewAgent(config.NewBytesSource("test", nil), &config.RuntimeConfig{}, store)
+	a := NewAgent(config.NewBytesSource("test", nil), testRuntimeConfig(), store)
 	defer func() { require.NoError(t, a.Stop(t.Context())) }()
 	a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 		return &teamloader.LoadResult{Team: team.New(team.WithAgents(agent.New("root", "test", agent.WithModel(prov))))}, nil
 	}
-	_, err = a.Initialize(t.Context(), acpsdk.InitializeRequest{})
+	_, err := a.Initialize(t.Context(), acpsdk.InitializeRequest{})
 	require.NoError(t, err)
 	out := &captureWriter{}
 	captureReplay(t, a, out)
@@ -185,7 +182,7 @@ func TestMessageIDsCacheHitsAreVisibleAndDistinct(t *testing.T) {
 func TestToolNamesLiveReplayAndPermissionWire(t *testing.T) {
 	t.Parallel()
 	out := &captureWriter{}
-	a := NewAgent(nil, nil, session.NewInMemorySessionStore())
+	a := NewAgent(nil, testRuntimeConfig(), session.NewInMemorySessionStore())
 	input, send := io.Pipe()
 	conn := a.NewConnection(out, input)
 	t.Cleanup(func() { _ = send.Close(); <-conn.Done() })

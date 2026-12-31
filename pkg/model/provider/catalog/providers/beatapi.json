@@ -1,0 +1,12 @@
+{
+  "name": "beatapi",
+  "display_name": "BeatAPI",
+  "api_type": "openai",
+  "api_flavor": "gateway",
+  "base_url": "https://direct.beatapi.io/v1",
+  "default_model": "deepseek-v4.1-flash",
+  "token_env_vars": [
+    "BEATAPI_API_KEY"
+  ],
+  "models_dev_absent": true
+}

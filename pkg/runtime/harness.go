@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -198,10 +199,11 @@ func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Sessio
 		}
 	}
 	r.recordPromptAcceptance(ctx, sess, pendingPrompt)
+	runCtx := harness.WithWorkingDir(ctx, cmp.Or(sess.WorkingDir, r.workingDir))
 	if harnessSessionID == "" {
-		err = provider.Run(ctx, prompt, handleEvent)
+		err = provider.Run(runCtx, prompt, handleEvent)
 	} else {
-		err = provider.Resume(ctx, harnessSessionID, prompt, handleEvent)
+		err = provider.Resume(runCtx, harnessSessionID, prompt, handleEvent)
 	}
 	// Keep a new thread resumable even when its first turn fails or is canceled.
 	if reportedHarnessSessionID != "" && reportedHarnessSessionID != harnessSessionID && (err == nil || harnessSessionID == "") {

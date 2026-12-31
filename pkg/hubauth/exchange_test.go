@@ -82,7 +82,7 @@ func TestExchangeRetriesTransientFailures(t *testing.T) {
 
 	t.Run("gives up after maxAttempts", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			hub := installInMemoryHub(t, longLived(t))
+			hub := installFakeHub(t, longLived(t))
 			installSecret(t, testToken)
 			hub.fail(http.StatusInternalServerError, nil)
 
@@ -94,7 +94,7 @@ func TestExchangeRetriesTransientFailures(t *testing.T) {
 
 	t.Run("does not retry a refusal", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			hub := installInMemoryHub(t, longLived(t))
+			hub := installFakeHub(t, longLived(t))
 			installSecret(t, testToken)
 			hub.fail(http.StatusForbidden, nil)
 
@@ -106,7 +106,7 @@ func TestExchangeRetriesTransientFailures(t *testing.T) {
 
 	t.Run("honours a short Retry-After", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			hub := installInMemoryHub(t, longLived(t))
+			hub := installFakeHub(t, longLived(t))
 			installSecret(t, testToken)
 			hub.fail(http.StatusTooManyRequests, http.Header{"Retry-After": []string{"0"}})
 
@@ -118,7 +118,7 @@ func TestExchangeRetriesTransientFailures(t *testing.T) {
 
 	t.Run("gives up on a long Retry-After", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			hub := installInMemoryHub(t, longLived(t))
+			hub := installFakeHub(t, longLived(t))
 			installSecret(t, testToken)
 			hub.fail(http.StatusTooManyRequests, http.Header{"Retry-After": []string{"600"}})
 
@@ -130,6 +130,7 @@ func TestExchangeRetriesTransientFailures(t *testing.T) {
 }
 
 func TestRetryAfterFrom(t *testing.T) {
+	t.Parallel()
 	assert.Zero(t, retryAfterFrom(http.Header{}))
 	assert.Equal(t, 2*time.Second, retryAfterFrom(http.Header{"Retry-After": []string{"2"}}))
 	assert.Zero(t, retryAfterFrom(http.Header{"Retry-After": []string{"-2"}}))
@@ -155,17 +156,19 @@ func TestExchangeDoesNotFollowRedirects(t *testing.T) {
 	resetState(t)
 
 	var leaked bool
-	target := newServer(t, func(w http.ResponseWriter, _ *http.Request) {
-		leaked = true
-		_ = json.NewEncoder(w).Encode(map[string]string{"token": longLived(t)})
+	baseURL := newInMemoryServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/target" {
+			leaked = true
+			_ = json.NewEncoder(w).Encode(map[string]string{"token": longLived(t)})
+			return
+		}
+		http.Redirect(w, r, "http://redirect-target.example.test/target", http.StatusTemporaryRedirect)
 	})
-	loginEndpoint = newServer(t, func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, target(), http.StatusTemporaryRedirect)
-	})
+	loginEndpoint = func() string { return baseURL() + "/login" }
 	installSecret(t, testToken)
 
 	_, err := Token(t.Context())
-	require.Error(t, err)
+	require.ErrorContains(t, err, "HTTP 307")
 	assert.False(t, leaked, "the access token must not reach the redirect target")
 }
 
@@ -191,6 +194,7 @@ func TestLoginEndpointOverride(t *testing.T) {
 }
 
 func TestIsStagingEndpoint(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		endpoint string
 		want     bool
@@ -211,6 +215,7 @@ func TestIsStagingEndpoint(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.endpoint, func(t *testing.T) {
+			t.Parallel()
 			assert.Equal(t, tt.want, isStagingEndpoint(tt.endpoint))
 		})
 	}

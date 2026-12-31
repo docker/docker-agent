@@ -1,23 +1,31 @@
 package a2astore
 
 import (
+	"database/sql"
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/push"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/docker/docker-agent/pkg/sqliteutil"
 )
 
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
-	s, err := New(t.Context(), t.TempDir())
+	db, err := sql.Open("sqlite", ":memory:?_pragma=foreign_keys(1)")
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, s.Close()) })
-	return s
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	_, err = db.ExecContext(t.Context(), schemaSQL)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqliteutil.CloseDB(db)) })
+	return &Store{db: db}
 }
 
 func TestSaveGeneratesIDAndRoundTrips(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	ctx := t.Context()
 
@@ -33,6 +41,7 @@ func TestSaveGeneratesIDAndRoundTrips(t *testing.T) {
 }
 
 func TestSavePreservesProvidedIDAndAuth(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	ctx := t.Context()
 
@@ -57,6 +66,7 @@ func TestSavePreservesProvidedIDAndAuth(t *testing.T) {
 }
 
 func TestSaveUpsertsExistingConfig(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	ctx := t.Context()
 
@@ -76,12 +86,14 @@ func TestSaveUpsertsExistingConfig(t *testing.T) {
 }
 
 func TestGetMissingReturnsNotFound(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	_, err := s.Get(t.Context(), "task-1", "nope")
 	assert.ErrorIs(t, err, push.ErrPushConfigNotFound)
 }
 
 func TestListMultipleAndEmpty(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	ctx := t.Context()
 
@@ -104,6 +116,7 @@ func TestListMultipleAndEmpty(t *testing.T) {
 }
 
 func TestDeleteIsIdempotent(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	ctx := t.Context()
 
@@ -120,6 +133,7 @@ func TestDeleteIsIdempotent(t *testing.T) {
 }
 
 func TestDeleteAll(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	ctx := t.Context()
 
@@ -135,6 +149,7 @@ func TestDeleteAll(t *testing.T) {
 }
 
 func TestValidationErrors(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	ctx := t.Context()
 
@@ -157,6 +172,7 @@ func TestValidationErrors(t *testing.T) {
 }
 
 func TestPersistenceAcrossReopen(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	path := t.TempDir()
 
@@ -176,6 +192,7 @@ func TestPersistenceAcrossReopen(t *testing.T) {
 }
 
 func TestReturnedConfigIsCopy(t *testing.T) {
+	t.Parallel()
 	s := newTestStore(t)
 	ctx := t.Context()
 

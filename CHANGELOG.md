@@ -3,6 +3,227 @@
 All notable changes to this project will be documented in this file.
 
 
+## [v1.175.0] - 2026-12-30
+
+This release adds several new built-in providers, expands ACP capabilities with live tool output streaming and session notices, and delivers a wide range of bug fixes across sessions, MCP, RAG, telemetry, and the TUI.
+
+## What's New
+
+- Adds DropRouter to the built-in provider catalog (`droprouter`, OpenAI-compatible)
+- Adds GMI Cloud to the built-in provider catalog (`gmicloud`, OpenAI-compatible) with a default 16384-token output budget
+- Adds SparkRay to the built-in provider catalog (`sparkray`, OpenAI-compatible)
+- Adds Sidehop to the built-in provider catalog (`sidehop`, OpenAI-compatible)
+- Streams live tool output in ACP `tool_call_update` notifications while tools are running
+- Sends ACP session notices for live warnings and model fallback events (for clients that support ACP v1 session notices)
+- Reports persisted session compactions live and on load via native ACP v1 `compaction_update` markers
+- Accepts reordered workspace roots on ACP session reconnect without rejecting the session
+- Mirrors `x-mcp-header` event arguments as HTTP headers on MCP Events push stream requests
+- Adds a shared title-job coordinator for automatic session title generation
+
+## Improvements
+
+- Speeds up incremental markdown sanitization in the TUI
+- Speeds up `pkg/agui` tests by sharing the models.dev store across requests
+- Caches parsed models.dev disk snapshots across Store instances to avoid repeated JSON unmarshaling
+- Parallelizes cross-compile and WASM CI jobs to reduce wall-clock build time
+- Warms cross-compile, WASM, and lint CI caches
+- Caches test-race Go builds and runs `sdk/typescript/gen` tests in parallel
+
+## Bug Fixes
+
+- Fixes crash when loading a legacy config whose `agents` mapping contains a non-string key (e.g. integer or boolean)
+- Fixes panic when an agent YAML configures an invalid regular expression in `toolsets[].toon`
+- Preserves UTF-8 rune boundaries when truncating API tool output in `limitOutput`
+- Preserves UTF-8 rune boundaries in the prompt truncate helper used by hooks
+- Fixes RAG word-boundary splitting to keep text without spaces (e.g. Japanese or base64 content) instead of silently dropping it
+- Fixes double-counting of reasoning tokens in RAG semantic embeddings usage reporting
+- Fixes `docker agent sessions diff` to ignore superseded retry attempts, preventing false `--fail-on-divergence` failures
+- Fixes `read_session` tool so that `-1` correctly refers to the most recent session rather than the running one
+- Fixes relative session references (e.g. `-1`) in `docker agent sessions diff`
+- Fixes `docker agent share pull` to not overwrite locally edited agent files (use `--force` to overwrite); also replaces `:` in file names with `@` for Windows compatibility
+- Fixes the A2A toolset to return the remote agent's answer once, report failures as errors, and not cut long answers
+- Fixes A2A task handling to wait for the root session to stop rather than treating child session stop events as terminal
+- Fixes A2A store to acquire its lock before opening SQLite, preventing a second server from touching a live server's database file
+- Fixes session resume and `/new` to reapply agent limits (`max_iterations`, `max_consecutive_tool_calls`, etc.) from the current agent file
+- Fixes background agents started from spawned TUI tabs being left running after the tab is closed
+- Fixes telemetry client blocking the agent during HTTP requests by releasing the lock before sending
+- Fixes webhook delivery so a failed message can be resent (previously recorded as delivered before being sent)
+- Fixes `docker agent doctor agent.yaml` incorrectly failing due to the automatic model when all agents use their own custom provider
+- Fixes `docker agent debug toolsets` to report which toolsets failed to start and why
+- Fixes `docker agent eval` with Debian 12 or Ubuntu 24.04 base images (removed unsupported `pipefail` option)
+- Fixes RAG tool to return as many results as `results.limit` configures (previously hard-capped at 10)
+- Fixes runtime to skip auto-compaction when a request is too large (instead of compacting and failing again)
+- Fixes ACP initial slash-command advertisement ordering so commands are available immediately after session creation in Zed 1.33.0+
+- Fixes TUI to bring back queued messages (with `busy_send_mode: queue`) when pressing `Alt+Up` in the lean interface
+- Fixes AHP host to preserve accepted attachments in queued prompts
+- Fixes Anthropic provider to omit image/document attachments from failed tool results (which Anthropic rejects)
+- Fixes telemetry chat spans to include cached input tokens in usage counts
+- Fixes remote client double-escaping of endpoint paths in `GetAgentToolCount`
+- Fixes remote client to handle literal percent signs and escaped path parameters correctly
+- Fixes `Team.StopToolSets` to stop toolsets on all reachable linked agents, not just directly listed ones
+- Fixes TUI session restore to correctly pair replayed tool results when call IDs are reused across consecutive assistant responses
+- Fixes `serve chat` to not return a previous answer on empty turns (when a model hits its token limit before producing text)
+- Fixes `serve chat` to report `length` as the finish reason when the model exhausts its output budget
+- Fixes `serve chat` to release completed stateless sessions from pooled runtimes
+- Fixes runtime to not compact when a request is too large for the provider
+- Fixes runtime to avoid double backoff and post-final sleep on 429 retries
+- Fixes runtime to preserve context cancellation on the final 429 retry
+- Fixes runtime to decrement `activeRootStreams` before closing the events channel
+- Fixes MCP to honor negotiated heartbeat intervals in Events push streams instead of using a fixed 60-second timeout
+- Fixes MCP to avoid replaying tool calls after ambiguous disconnects (preventing duplicate side effects)
+- Fixes MCP Tasks timing hints to prevent integer overflow on large `pollIntervalMs` or `ttlMs` values
+- Fixes MCP to bound retained SEP-2663 task response handoffs
+- Fixes ACP to bound tool payloads retained by the prompt tracker (2 MiB aggregate limit)
+- Fixes ACP to bound the deferred slash-command advertisement buffer
+- Fixes AHP host to bound memory retained by pending action effects
+- Fixes AHP host to bound pending chat runner work
+- Fixes AHP host to bound retired URI retention and preserve watch events on reconnect
+- Fixes AHP host to keep steering delivery in sync with accepted edits
+- Fixes LSP rename to report successfully completed edits when a later workspace edit fails
+- Fixes Node 24 hanging after WASM/JS tests complete
+
+## Technical Changes
+
+- Refactors TUI `chatPage`, `appModel`, and `messages` model into multiple focused controllers and files (message queue, inline editing, scroll/focus, sidebar resize, layout, rendering, stream state, run lifecycle, view composition, input handling, transcript mutation, session loading, settings, startup banner, media tracker, and more)
+- Refactors `LocalRuntime` to extract hook lifecycle dispatcher (`hookRunner`), delegation and background runner (`delegationRunner`), control-hook routing coordinator (`routingCoordinator`), live-session registry and compaction coordinator, toolset coordinator and MCP prompts, and narrows the `Runtime` interface with optional capability interfaces
+- Refactors `pkg/app/app.go` into focused lifecycle files and extracts `eventHub` and `streamController`
+- Refactors `pkg/session/session.go` into focused files (eval types, options, compaction, prompt assembly moved to `pkg/prompt`)
+- Refactors server `SessionManager` to use `sessiontitle.Coordinator` and extracts attachment lifecycle state machine
+- Refactors safety policy and mode transitions from `pkg/session` into `pkg/safety`
+- Splits provider catalog into per-provider embedded JSON files and data-driven tests to reduce merge conflicts when adding providers
+- Upgrades `github.com/modelcontextprotocol/go-sdk` from v1.8.0 to v1.9.1
+- Upgrades `acp-go-sdk` to v0.20.0 with native tool-call names and stable session deletion
+- Refreshes the embedded models.dev snapshot (166 models added, 65 removed, ~542 updated)
+- Adds CI check for commit signatures and DCO sign-off in the gate
+- Isolates Go tests from inherited API keys and proxy environment variables
+### Pull Requests
+
+- [#5277](https://github.com/docker/docker-agent/pull/5277) - docs(otel): add Agnost AI to the OTLP backends
+- [#5309](https://github.com/docker/docker-agent/pull/5309) - fix(lsp): kill servers that ignore the shutdown request
+- [#5318](https://github.com/docker/docker-agent/pull/5318) - ci: check commit signatures and DCO sign-off in the gate
+- [#5327](https://github.com/docker/docker-agent/pull/5327) - fix(share): keep local edits and use portable file names on pull
+- [#5330](https://github.com/docker/docker-agent/pull/5330) - fix(a2a): read remote agent answers correctly
+- [#5332](https://github.com/docker/docker-agent/pull/5332) - fix(session): reapply agent limits when a session is resumed
+- [#5333](https://github.com/docker/docker-agent/pull/5333) - fix(tui): stop background agents when a spawned tab is closed
+- [#5334](https://github.com/docker/docker-agent/pull/5334) - fix(telemetry): do not block the agent while an event is sent
+- [#5335](https://github.com/docker/docker-agent/pull/5335) - fix(webhook): let the agent resend a message that was not delivered
+- [#5336](https://github.com/docker/docker-agent/pull/5336) - fix(sessions): make relative session references work
+- [#5337](https://github.com/docker/docker-agent/pull/5337) - fix(doctor): ignore the auto model when a file does not need it
+- [#5339](https://github.com/docker/docker-agent/pull/5339) - fix(acp): advertise initial slash commands after session creation
+- [#5341](https://github.com/docker/docker-agent/pull/5341) - fix(replay): ignore superseded retry attempts in sessions diff
+- [#5342](https://github.com/docker/docker-agent/pull/5342) - fix(runtime): preserve text and reasoning alongside tool call deltas
+- [#5349](https://github.com/docker/docker-agent/pull/5349) - fix(tui): match replayed tool results when call IDs are reused
+- [#5350](https://github.com/docker/docker-agent/pull/5350) - fix(chatserver): avoid returning a previous answer on empty turns
+- [#5352](https://github.com/docker/docker-agent/pull/5352) - fix(chatserver): preserve the length finish reason in JSON and SSE
+- [#5356](https://github.com/docker/docker-agent/pull/5356) - fix(chatserver): release completed stateless sessions from pooled runtimes
+- [#5360](https://github.com/docker/docker-agent/pull/5360) - fix(eval): start on images whose sh has no pipefail
+- [#5361](https://github.com/docker/docker-agent/pull/5361) - fix(rag): return as many results as configured
+- [#5363](https://github.com/docker/docker-agent/pull/5363) - fix(runtime): do not compact when a request is too large
+- [#5364](https://github.com/docker/docker-agent/pull/5364) - fix(debug): report toolsets that fail to start
+- [#5365](https://github.com/docker/docker-agent/pull/5365) - fix(lean): bring back queued messages with Alt+Up
+- [#5366](https://github.com/docker/docker-agent/pull/5366) - fix(ahphost): preserve accepted attachments in queued prompts
+- [#5367](https://github.com/docker/docker-agent/pull/5367) - feat: add DropRouter to the built-in provider catalog
+- [#5368](https://github.com/docker/docker-agent/pull/5368) - test(tui): render test frames on demand
+- [#5369](https://github.com/docker/docker-agent/pull/5369) - fix(test): isolate Go tests from inherited API keys and proxies
+- [#5371](https://github.com/docker/docker-agent/pull/5371) - refactor(tui): extract messageQueue controller from chatPage
+- [#5373](https://github.com/docker/docker-agent/pull/5373) - refactor(tui): break up messages component model
+- [#5377](https://github.com/docker/docker-agent/pull/5377) - fix(anthropic): omit attachments from failed tool results
+- [#5378](https://github.com/docker/docker-agent/pull/5378) - fix(a2a): wait for the root session to stop
+- [#5379](https://github.com/docker/docker-agent/pull/5379) - fix(telemetry): include cached input in chat span usage
+- [#5382](https://github.com/docker/docker-agent/pull/5382) - feat: add GMI Cloud to the built-in provider catalog
+- [#5383](https://github.com/docker/docker-agent/pull/5383) - refactor(sessiontitle): extract shared title-job coordinator
+- [#5384](https://github.com/docker/docker-agent/pull/5384) - feat(acp): stream live tool output in tool_call_update notifications
+- [#5386](https://github.com/docker/docker-agent/pull/5386) - fix(toon): return error instead of panicking on invalid toolset toon regex
+- [#5387](https://github.com/docker/docker-agent/pull/5387) - docs: auto-update for merged PRs (2026-12-27)
+- [#5388](https://github.com/docker/docker-agent/pull/5388) - fix(rag): avoid double-counting reasoning tokens in semantic embeddings usage
+- [#5389](https://github.com/docker/docker-agent/pull/5389) - fix(config): return error instead of panicking on non-string legacy agent key
+- [#5390](https://github.com/docker/docker-agent/pull/5390) - feat: add SparkRay to the built-in provider catalog
+- [#5391](https://github.com/docker/docker-agent/pull/5391) - fix(team): stop toolsets on all reachable linked agents
+- [#5392](https://github.com/docker/docker-agent/pull/5392) - fix(api): preserve UTF-8 rune boundaries in limitOutput
+- [#5393](https://github.com/docker/docker-agent/pull/5393) - fix(remote): handle escaped agent names in GetAgentToolCount
+- [#5394](https://github.com/docker/docker-agent/pull/5394) - fix(rag): keep text without spaces when splitting at word boundaries
+- [#5395](https://github.com/docker/docker-agent/pull/5395) - fix(hooks): preserve UTF-8 rune boundaries in prompt truncate helper
+- [#5396](https://github.com/docker/docker-agent/pull/5396) - refactor(tui): extract theme controller from appModel
+- [#5397](https://github.com/docker/docker-agent/pull/5397) - refactor(runtime): extract hook lifecycle dispatcher into hookRunner
+- [#5398](https://github.com/docker/docker-agent/pull/5398) - refactor(safety): move safety policy and mode transitions from pkg/session to pkg/safety
+- [#5399](https://github.com/docker/docker-agent/pull/5399) - test(sdk): speed up sdk/typescript/gen tests under GOMAXPROCS=1
+- [#5400](https://github.com/docker/docker-agent/pull/5400) - fix(ahphost): keep steering delivery in sync with accepted edits
+- [#5402](https://github.com/docker/docker-agent/pull/5402) - perf(tui): speed up incremental markdown sanitization and tui/markdown tests
+- [#5403](https://github.com/docker/docker-agent/pull/5403) - refactor(app): wire App title-job tracking to sessiontitle.Coordinator
+- [#5404](https://github.com/docker/docker-agent/pull/5404) - refactor(tui): extract scroll, slack, and focus from messages model
+- [#5405](https://github.com/docker/docker-agent/pull/5405) - refactor(tui): extract sidebarResize controller from chatPage
+- [#5406](https://github.com/docker/docker-agent/pull/5406) - fix(test): keep Node 24 from hanging in the js/wasm tests
+- [#5407](https://github.com/docker/docker-agent/pull/5407) - chore(deps): bump github.com/modelcontextprotocol/go-sdk from v1.8.0 to v1.9.1
+- [#5408](https://github.com/docker/docker-agent/pull/5408) - fix(mcp): honor negotiated heartbeats in Events push streams
+- [#5409](https://github.com/docker/docker-agent/pull/5409) - chore(acp): upgrade acp-go-sdk to v0.20.0
+- [#5410](https://github.com/docker/docker-agent/pull/5410) - fix(mcp): bound retained SEP-2663 task response handoffs
+- [#5411](https://github.com/docker/docker-agent/pull/5411) - refactor(tui): extract message submission, inline edit, and interrupt handling from chatPage
+- [#5412](https://github.com/docker/docker-agent/pull/5412) - refactor(tui): extract layoutState and sidebar layout geometry from chatPage
+- [#5413](https://github.com/docker/docker-agent/pull/5413) - refactor(tui): extract rendering, caching, and deferred tail from messages model
+- [#5414](https://github.com/docker/docker-agent/pull/5414) - refactor(prompt): move prompt assembly from pkg/session to pkg/prompt and pkg/internal/prompt
+- [#5416](https://github.com/docker/docker-agent/pull/5416) - docs: auto-update for merged PRs (2026-12-28)
+- [#5418](https://github.com/docker/docker-agent/pull/5418) - fix(lsp): report completed edits when rename fails
+- [#5419](https://github.com/docker/docker-agent/pull/5419) - chore: refresh models.dev snapshot (+166 -65 ~542)
+- [#5420](https://github.com/docker/docker-agent/pull/5420) - fix(acp): bound tool payloads retained by prompt tracker
+- [#5421](https://github.com/docker/docker-agent/pull/5421) - feat(acp): accept reordered workspace roots on session reconnect
+- [#5424](https://github.com/docker/docker-agent/pull/5424) - refactor(tui): extract plans state controller from appModel
+- [#5425](https://github.com/docker/docker-agent/pull/5425) - docs(remote-mcp): add Zipline to development and infrastructure servers
+- [#5426](https://github.com/docker/docker-agent/pull/5426) - refactor(runtime): extract control-hook routing coordinator from LocalRuntime
+- [#5427](https://github.com/docker/docker-agent/pull/5427) - refactor(runtime): extract delegation and background runner from LocalRuntime
+- [#5428](https://github.com/docker/docker-agent/pull/5428) - refactor(tui): extract view composition and mouse routing from chatPage
+- [#5429](https://github.com/docker/docker-agent/pull/5429) - perf(agui): share models.dev store and speed up pkg/agui tests
+- [#5430](https://github.com/docker/docker-agent/pull/5430) - refactor(tui): extract pointer and keyboard input handling from messages model
+- [#5431](https://github.com/docker/docker-agent/pull/5431) - refactor(tui): extract transcript mutation and session loading from messages model
+- [#5432](https://github.com/docker/docker-agent/pull/5432) - refactor(runtime): narrow Runtime interface with local-only capability interfaces
+- [#5433](https://github.com/docker/docker-agent/pull/5433) - refactor(runtime): extract live-session registry and compaction coordinator
+- [#5434](https://github.com/docker/docker-agent/pull/5434) - refactor(tui): extract settings and preferences from appModel
+- [#5435](https://github.com/docker/docker-agent/pull/5435) - fix(ahphost): bound memory retained by pending action effects
+- [#5436](https://github.com/docker/docker-agent/pull/5436) - docs(remote-mcp): add Pethost to development and infrastructure servers
+- [#5437](https://github.com/docker/docker-agent/pull/5437) - feat: add Sidehop to the built-in provider catalog
+- [#5438](https://github.com/docker/docker-agent/pull/5438) - refactor(provider): split provider catalog into per-provider files and data-driven tests
+- [#5439](https://github.com/docker/docker-agent/pull/5439) - fix(runtime): avoid double backoff and post-final sleep on 429 retries
+- [#5440](https://github.com/docker/docker-agent/pull/5440) - fix(acp): bound deferred slash-command advertisement buffer
+- [#5442](https://github.com/docker/docker-agent/pull/5442) - fix(ahphost): bound retired URI retention and preserve watch events on reconnect
+- [#5443](https://github.com/docker/docker-agent/pull/5443) - feat(acp): send session notices for live warnings and model fallback
+- [#5444](https://github.com/docker/docker-agent/pull/5444) - refactor(provider): eliminate shared schema, docs, and examples conflicts
+- [#5445](https://github.com/docker/docker-agent/pull/5445) - feat(acp): report persisted session compactions live and on load
+- [#5446](https://github.com/docker/docker-agent/pull/5446) - fix(ahphost): bound pending chat runner work
+- [#5447](https://github.com/docker/docker-agent/pull/5447) - test(mcp): check owned OAuth callback listener is closed
+- [#5448](https://github.com/docker/docker-agent/pull/5448) - refactor(runtime): move model switching, MCP prompts, toolset, and pause to capability interfaces
+- [#5450](https://github.com/docker/docker-agent/pull/5450) - perf(modelsdev): cache parsed disk snapshots across Store instances
+- [#5451](https://github.com/docker/docker-agent/pull/5451) - refactor(server): wire SessionManager title-job tracking to sessiontitle.Coordinator
+- [#5452](https://github.com/docker/docker-agent/pull/5452) - fix(mcp): prevent overflow in Tasks timing hints
+- [#5453](https://github.com/docker/docker-agent/pull/5453) - feat(mcp): mirror x-mcp-header event arguments in HTTP headers
+- [#5454](https://github.com/docker/docker-agent/pull/5454) - fix(runtime): decrement activeRootStreams before closing events channel
+- [#5455](https://github.com/docker/docker-agent/pull/5455) - test(cli): isolate provider overrides in model-list tests
+- [#5456](https://github.com/docker/docker-agent/pull/5456) - docs: auto-update for merged PRs (2026-12-29)
+- [#5457](https://github.com/docker/docker-agent/pull/5457) - test(mcp): make the startup boundary tests deterministic
+- [#5463](https://github.com/docker/docker-agent/pull/5463) - refactor(app): decompose pkg/app/app.go into focused lifecycle files
+- [#5464](https://github.com/docker/docker-agent/pull/5464) - refactor(tui): extract streamState and runLifecycle controllers from chatPage
+- [#5465](https://github.com/docker/docker-agent/pull/5465) - refactor(tui): extract layout, viewport, and input routing from appModel
+- [#5466](https://github.com/docker/docker-agent/pull/5466) - refactor(session): split remaining session.go concerns into focused files and group title/routing state
+- [#5467](https://github.com/docker/docker-agent/pull/5467) - refactor(tui): extract startupBanner and mediaTracker from chatPage
+- [#5468](https://github.com/docker/docker-agent/pull/5468) - refactor(tui): extract session, tab, dialog, and event routing from appModel
+- [#5469](https://github.com/docker/docker-agent/pull/5469) - refactor(server): extract attachment lifecycle state machine
+- [#5471](https://github.com/docker/docker-agent/pull/5471) - refactor(app): extract encapsulated eventHub and streamController from App
+- [#5472](https://github.com/docker/docker-agent/pull/5472) - ci: parallelize cross-compile and WASM CI jobs
+- [#5473](https://github.com/docker/docker-agent/pull/5473) - ci: warm cross-compile, WASM, and lint CI caches
+- [#5474](https://github.com/docker/docker-agent/pull/5474) - test(plan): speed up size-cap and lock tests in pkg/tools/builtin/plan
+- [#5475](https://github.com/docker/docker-agent/pull/5475) - test(e2e): speed up e2e and e2e/tui test suites
+- [#5477](https://github.com/docker/docker-agent/pull/5477) - fix(mcp): avoid replaying tool calls after ambiguous disconnects
+- [#5478](https://github.com/docker/docker-agent/pull/5478) - test(teamloader): make TestLoadExamples and teamloader tests offline
+- [#5479](https://github.com/docker/docker-agent/pull/5479) - ci: cache test-race Go builds and run sdk/typescript/gen in parallel
+- [#5480](https://github.com/docker/docker-agent/pull/5480) - perf(cmd/root): eliminate non-modelsdev CPU and wall-clock hotspots in tests
+- [#5483](https://github.com/docker/docker-agent/pull/5483) - fix(a2a): acquire a2astore lock before opening SQLite and make Run tests offline
+- [#5484](https://github.com/docker/docker-agent/pull/5484) - test: speed up pkg/skills, pkg/chat, and lint test suites
+- [#5485](https://github.com/docker/docker-agent/pull/5485) - perf(session): seed SQLite test DBs from migrated templates and parallelize tests
+- [#5486](https://github.com/docker/docker-agent/pull/5486) - refactor(runtime): extract toolset coordinator and MCP prompts
+- [#5487](https://github.com/docker/docker-agent/pull/5487) - test(hooks,worktree): speed up hooks, builtins, and worktree tests on Windows
+- [#5488](https://github.com/docker/docker-agent/pull/5488) - docs(remote-mcp): add Prefectures Japan Trip to Utilities & Tools
+- [#5489](https://github.com/docker/docker-agent/pull/5489) - perf(test): speed up pkg/config, pkg/fuzzy/fzfalgo, and pkg/toolinstall tests
+- [#5491](https://github.com/docker/docker-agent/pull/5491) - docs: auto-update for merged PRs (2026-12-30)
+
+
 ## [v1.174.0] - 2026-12-23
 
 Maintenance release with dependency updates.
@@ -8224,3 +8445,5 @@ This release improves the terminal user interface with better error handling and
 [v1.172.0]: https://github.com/docker/docker-agent/releases/tag/v1.172.0
 
 [v1.174.0]: https://github.com/docker/docker-agent/releases/tag/v1.174.0
+
+[v1.175.0]: https://github.com/docker/docker-agent/releases/tag/v1.175.0

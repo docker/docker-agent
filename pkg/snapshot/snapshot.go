@@ -82,16 +82,17 @@ func (m *Manager) Open(ctx context.Context, dir string) (*Repo, error) {
 	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
 		abs = resolved
 	}
-	worktree, err := gitWorktree(ctx, abs)
+	worktree, excludeFile, err := gitWorktree(ctx, abs)
 	if err != nil {
 		return nil, err
 	}
 	gitdir := filepath.Join(m.dataDir, "snapshot", hashPath(worktree))
 	return &Repo{
-		directory: abs,
-		worktree:  worktree,
-		gitdir:    gitdir,
-		lock:      m.lock(gitdir),
+		directory:   abs,
+		worktree:    worktree,
+		excludeFile: excludeFile,
+		gitdir:      gitdir,
+		lock:        m.lock(gitdir),
 	}, nil
 }
 
@@ -111,10 +112,11 @@ func (m *Manager) lock(key string) *sync.Mutex {
 
 // Repo is a shadow git repository paired with a source worktree.
 type Repo struct {
-	directory string
-	worktree  string
-	gitdir    string
-	lock      *sync.Mutex
+	directory   string
+	worktree    string
+	excludeFile string
+	gitdir      string
+	lock        *sync.Mutex
 }
 
 // Directory returns the directory used to scope pathspecs for this repo.
@@ -488,7 +490,7 @@ func (r *Repo) ensure(ctx context.Context) error {
 }
 
 func (r *Repo) add(ctx context.Context) error {
-	if err := r.syncExcludes(ctx, nil); err != nil {
+	if err := r.syncExcludes(nil); err != nil {
 		return err
 	}
 	// Both git plumbing commands emit worktree-root-relative paths here:
@@ -545,8 +547,10 @@ func (r *Repo) add(ctx context.Context) error {
 			block = append(block, item)
 		}
 	}
-	if err := r.syncExcludes(ctx, block); err != nil {
-		return err
+	if len(block) > 0 {
+		if err := r.syncExcludes(block); err != nil {
+			return err
+		}
 	}
 	stage := make([]string, 0, len(allow))
 	for _, item := range allow {
@@ -600,15 +604,11 @@ func (r *Repo) stage(ctx context.Context, files []string) error {
 	return nil
 }
 
-func (r *Repo) syncExcludes(ctx context.Context, list []string) error {
+func (r *Repo) syncExcludes(list []string) error {
 	source := ""
-	result := command(ctx, []string{"-C", r.worktree, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"}, gitOpts{})
-	if result.err == nil && result.code == 0 {
-		file := strings.TrimSpace(result.stdout)
-		if file != "" {
-			if data, err := os.ReadFile(file); err == nil {
-				source = strings.TrimRight(string(data), "\r\n")
-			}
+	if r.excludeFile != "" {
+		if data, err := os.ReadFile(r.excludeFile); err == nil {
+			source = strings.TrimRight(string(data), "\r\n")
 		}
 	}
 	parts := make([]string, 0, 1+len(list))
@@ -697,22 +697,31 @@ func command(ctx context.Context, args []string, opts gitOpts) gitResult {
 	return res
 }
 
-func gitWorktree(ctx context.Context, dir string) (string, error) {
-	inside := command(ctx, []string{"-C", dir, "rev-parse", "--is-inside-work-tree"}, gitOpts{})
-	if inside.err != nil {
-		return "", inside.err
+func gitWorktree(ctx context.Context, dir string) (worktree, excludeFile string, err error) {
+	res := command(ctx, []string{"-C", dir, "rev-parse", "--is-inside-work-tree", "--show-toplevel"}, gitOpts{})
+	if res.err != nil {
+		return "", "", res.err
 	}
-	if inside.code != 0 || strings.TrimSpace(inside.stdout) != "true" {
-		return "", ErrNotGitRepository
+	if res.code != 0 {
+		return "", "", ErrNotGitRepository
 	}
-	root := command(ctx, []string{"-C", dir, "rev-parse", "--show-toplevel"}, gitOpts{})
-	if root.err != nil {
-		return "", root.err
+	inside, rest, ok := strings.Cut(res.stdout, "\n")
+	if !ok || strings.TrimSpace(inside) != "true" {
+		return "", "", ErrNotGitRepository
 	}
-	if root.code != 0 {
-		return "", ErrNotGitRepository
+	worktree = strings.TrimRight(rest, "\r\n")
+	if worktree == "" {
+		return "", "", ErrNotGitRepository
 	}
-	return filepath.Clean(strings.TrimSpace(root.stdout)), nil
+	worktree = filepath.Clean(worktree)
+
+	excl := command(ctx, []string{"-C", worktree, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"}, gitOpts{})
+	if excl.err == nil && excl.code == 0 {
+		if p := strings.TrimRight(excl.stdout, "\r\n"); p != "" {
+			excludeFile = filepath.Clean(p)
+		}
+	}
+	return worktree, excludeFile, nil
 }
 
 func hashPath(path string) string {

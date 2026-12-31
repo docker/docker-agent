@@ -57,7 +57,7 @@ type SessionManager struct {
 	deletedSessions *concurrent.Map[string, *activeRuntimes]
 	attachments     *attachmentCoordinator
 	attachmentsOnce sync.Once
-	eventLogs       *concurrent.Map[string, *pumpedEventLog]
+	eventLogReg     *eventLogRegistry
 	sessionStore    session.Store
 	Sources         config.Sources
 
@@ -98,32 +98,6 @@ type SessionManager struct {
 	streamCoalesceWindow time.Duration
 
 	mux sync.Mutex
-
-	// eventLogsMu serialises event-log lifecycle transitions: on-demand
-	// creation (ensureEventLog), source attachment (RegisterEventSource) and
-	// teardown (dropEventLog), together with deletedEventLogs. Reads of
-	// eventLogs stay lock-free. It is a leaf lock: sm.mux may be held when
-	// acquiring it (DeleteSession/BatchDeleteSessions), never the reverse —
-	// ensureEventLog runs on runtime goroutines (elicitation sink callbacks)
-	// and must not need sm.mux.
-	eventLogsMu sync.Mutex
-
-	// deletedEventLogs tombstones the IDs of deleted sessions so a stale
-	// elicitation-sink closure — held by an in-flight or detached background
-	// elicitation that outlives DeleteSession — cannot lazily recreate an
-	// event log for a session that no longer exists (#3584 review). Entries
-	// are permanent: session IDs are never reused, and one string per deleted
-	// session is far cheaper than the leaked event log it prevents. Guarded
-	// by eventLogsMu.
-	deletedEventLogs map[string]struct{}
-
-	// eventLogLastSeq remembers the last sequence number each session's
-	// detached event log reached, so a same-ID reattachment continues the
-	// numbering instead of restarting at zero: a client reconnecting with its
-	// previous Last-Event-ID must keep a valid cursor and not silently filter
-	// out the replacement's startup events (#4909 review). Guarded by
-	// eventLogsMu; entries are dropped with the session (dropEventLog).
-	eventLogLastSeq map[string]uint64
 
 	// sessionReady is closed once the first session is attached or created,
 	// signalling that the server is ready to accept session-scoped requests.
@@ -212,9 +186,7 @@ func NewSessionManager(ctx context.Context, sources config.Sources, sessionStore
 	sm := &SessionManager{
 		runtimeSessions:       concurrent.NewMap[string, *activeRuntimes](),
 		deletedSessions:       concurrent.NewMap[string, *activeRuntimes](),
-		eventLogs:             concurrent.NewMap[string, *pumpedEventLog](),
-		deletedEventLogs:      make(map[string]struct{}),
-		eventLogLastSeq:       make(map[string]uint64),
+		eventLogReg:           newEventLogRegistry(),
 		followUpInjectors:     concurrent.NewMap[string, FollowUpInjector](),
 		recallInjectors:       concurrent.NewMap[string, RecallInjector](),
 		followUpKeys:          concurrent.NewMap[string, *idempotencyCache](),
@@ -300,20 +272,6 @@ func (sm *SessionManager) WaitReady(ctx context.Context) error {
 	}
 }
 
-// pumpedEventLog couples an [eventLog] with the goroutine (the pump) that
-// feeds it from a registered [EventSource]. cancel stops the pump; the log
-// keeps buffering events for the session's lifetime so reconnecting clients
-// can replay.
-type pumpedEventLog struct {
-	log    *eventLog
-	cancel context.CancelFunc
-
-	// lazy marks a log created on demand by ensureEventLog: ring buffer
-	// only, no pump goroutine. RegisterEventSource adopts such a log (see
-	// there) instead of clobbering it.
-	lazy bool
-}
-
 // RegisterEventSource attaches an event source for sessionID and immediately
 // starts pumping its events into a per-session [eventLog]. It is used by
 // callers that own a runtime out-of-band (e.g. the TUI) so that HTTP clients
@@ -328,130 +286,35 @@ type pumpedEventLog struct {
 // sessionID — because an out-of-band event beat the source registration —
 // is adopted rather than replaced: its buffered events, sequence numbers
 // and connected listeners all survive, and only the lifetime owner changes.
-// The adopted entry's cancel becomes the pump cancel, whose deferred close
-// below ends the log — the exact same contract a brand-new attached source
-// gets. The lazy entry's old cancel closure held nothing but the log, so
-// dropping it leaks nothing.
 //
-// Registering for a deleted session is a no-op: like ensureEventLog, the
-// registration is serialised with dropEventLog under eventLogsMu and gated
-// on the deletedEventLogs tombstone, so a registration racing
-// DeleteSession/BatchDeleteSessions can neither store a log nobody will ever
-// tear down nor start a pump for a session that is gone — src is never
-// invoked. The pump context is only created after the tombstone check, so a
-// rejected registration leaves nothing behind to clean up.
+// Registering for a deleted session is a no-op and never invokes src.
 func (sm *SessionManager) RegisterEventSource(sessionID string, src EventSource) {
-	sm.eventLogsMu.Lock()
-	if _, deleted := sm.deletedEventLogs[sessionID]; deleted {
-		sm.eventLogsMu.Unlock()
-		return
-	}
-	var log *eventLog
-	// Continue the sequence of the session's previous log, if it had one: a
-	// reattached session must not restart a reconnecting client's cursor.
-	startSeq := sm.eventLogLastSeq[sessionID]
-	if pe, ok := sm.eventLogs.Load(sessionID); ok {
-		if pe.lazy {
-			log = pe.log
-		} else if seq := pe.log.lastSeq(); seq > startSeq {
-			startSeq = seq
-		}
-	}
-	if log == nil {
-		log = newEventLogAt(defaultEventLogCapacity, startSeq)
-	}
-	pumpCtx, cancel := context.WithCancel(context.Background())
-	sm.eventLogs.Store(sessionID, &pumpedEventLog{log: log, cancel: cancel})
-	sm.eventLogsMu.Unlock()
-
-	go func() {
-		defer log.close("session ended")
-		src(pumpCtx, log.append)
-	}()
+	sm.eventLogReg.register(sessionID, src)
 }
 
 // HasEventSource reports whether an event log is registered for sessionID.
 func (sm *SessionManager) HasEventSource(sessionID string) bool {
-	_, ok := sm.eventLogs.Load(sessionID)
-	return ok
+	return sm.eventLogReg.has(sessionID)
 }
 
-// ensureEventLog returns sessionID's [pumpedEventLog], creating a bare one —
-// ring buffer only, no pump goroutine — if none is registered yet. An
-// existing log (e.g. one attached via RegisterEventSource) is always reused,
-// never replaced. Used by appendSessionEvent to give a session a replayable
-// event route even when it was never attached via RegisterEventSource (the
-// common case for a session created directly by the API server rather than
-// by an external embedder like the TUI).
-//
-// Returns nil — and creates nothing — once the session has been deleted:
-// creation is serialised with dropEventLog under eventLogsMu and gated on
-// the deletedEventLogs tombstone, so a stale elicitation-sink closure that
-// fires after DeleteSession cannot resurrect a log for a session whose
-// runtime is gone (its events would be permanently unanswerable) or leak
-// one nobody will ever tear down (#3584 review). The lock-free fast path is
-// safe without the tombstone check: a log that deletion is concurrently
-// tearing down is closed before it is removed, and appends to a closed log
-// are no-ops.
-//
-// cancel closes the log (delivering session_exited and disconnecting any
-// live listener) instead of being a no-op: there is no external source pump
-// to stop, but DeleteSession/BatchDeleteSessions call pe.cancel()
-// unconditionally expecting it to end the log's lifetime. A no-op here would
-// leave a connected GET /api/sessions/:id/events request on a lazily-created
-// log blocked forever after deletion — it would never see session_exited and
-// never close, contradicting the end-of-session contract documented on
-// Server.sessionEvents.
-func (sm *SessionManager) ensureEventLog(sessionID string) *pumpedEventLog {
-	if pe, ok := sm.eventLogs.Load(sessionID); ok {
-		return pe
-	}
-
-	sm.eventLogsMu.Lock()
-	defer sm.eventLogsMu.Unlock()
-	if _, deleted := sm.deletedEventLogs[sessionID]; deleted {
-		return nil
-	}
-	if pe, ok := sm.eventLogs.Load(sessionID); ok {
-		return pe
-	}
-	log := newEventLogAt(defaultEventLogCapacity, sm.eventLogLastSeq[sessionID])
-	pe := &pumpedEventLog{log: log, cancel: func() { log.close("session ended") }, lazy: true}
-	sm.eventLogs.Store(sessionID, pe)
-	return pe
+func (sm *SessionManager) ensureEventLog(sessionID string) {
+	sm.eventLogReg.ensure(sessionID)
 }
 
-// dropEventLog tombstones sessionID and tears down its event log, if any.
-// Serialised with ensureEventLog/RegisterEventSource under eventLogsMu so
-// that once it returns, no event log for sessionID exists or can ever be
-// created again — neither lazily nor via a source registration. Callers may
-// hold sm.mux (see eventLogsMu's lock ordering note).
 func (sm *SessionManager) dropEventLog(sessionID string) {
-	sm.eventLogsMu.Lock()
-	defer sm.eventLogsMu.Unlock()
-	sm.deletedEventLogs[sessionID] = struct{}{}
-	delete(sm.eventLogLastSeq, sessionID)
-	if pe, ok := sm.eventLogs.Load(sessionID); ok {
-		pe.cancel()
-		sm.eventLogs.Delete(sessionID)
-	}
+	sm.eventLogReg.drop(sessionID)
 }
 
-// appendSessionEvent appends event to sessionID's event log, creating the
-// log on demand (see ensureEventLog) if this is the first out-of-band event
-// the session has ever produced. Events for a deleted session are dropped.
 func (sm *SessionManager) appendSessionEvent(sessionID string, event any) {
-	if pe := sm.ensureEventLog(sessionID); pe != nil {
-		pe.log.append(event)
-	}
+	sm.eventLogReg.append(sessionID, event)
 }
 
 // Only API-owned runtimes may create a replay log. Attached views own their log's lifetime.
 func (sm *SessionManager) appendTitleEvent(rs *activeRuntimes, id string, event runtime.Event) {
 	if rs.done == nil {
-		sm.appendSessionEvent(id, event)
-	} else if pe, ok := sm.eventLogs.Load(id); ok {
-		pe.log.append(event)
+		sm.eventLogReg.append(id, event)
+	} else {
+		sm.eventLogReg.appendIfExists(id, event)
 	}
 }
 
@@ -486,11 +349,7 @@ type elicitationSinkMirror interface {
 // so a snapshot can advertise the exact point from which a client should tail.
 // Returns 0 and false when no event log exists.
 func (sm *SessionManager) LastEventSeq(sessionID string) (uint64, bool) {
-	pe, ok := sm.eventLogs.Load(sessionID)
-	if !ok {
-		return 0, false
-	}
-	return pe.log.lastSeq(), true
+	return sm.eventLogReg.lastSeq(sessionID)
 }
 
 // RegisterFollowUpInjector registers fn as the follow-up delivery path for an
@@ -541,12 +400,7 @@ func (sm *SessionManager) registerRecallHandler(sessionID string, rt runtime.Run
 // detached via [SessionManager.DeleteSession], or the source ends. Returns
 // false when no event log is registered.
 func (sm *SessionManager) StreamEvents(ctx context.Context, sessionID string, since *uint64, send func(seq uint64, event any)) bool {
-	pe, ok := sm.eventLogs.Load(sessionID)
-	if !ok {
-		return false
-	}
-	pe.log.stream(ctx, since, send)
-	return true
+	return sm.eventLogReg.stream(ctx, sessionID, since, send)
 }
 
 // AttachRuntime registers a pre-built runtime + session under sessionID so
@@ -587,21 +441,8 @@ func (sm *SessionManager) AttachRuntimeAfter(ctx context.Context, sessionID stri
 	return a
 }
 
-// detachEventLog removes the session's event log without marking the session as
-// deleted, so a later AttachRuntime can register a fresh one. The log's last
-// sequence number is remembered so a same-ID reattachment continues the
-// numbering (see eventLogLastSeq).
 func (sm *SessionManager) detachEventLog(sessionID string) {
-	sm.eventLogsMu.Lock()
-	defer sm.eventLogsMu.Unlock()
-	if pe, ok := sm.eventLogs.Load(sessionID); ok {
-		if sm.eventLogLastSeq == nil {
-			sm.eventLogLastSeq = make(map[string]uint64)
-		}
-		sm.eventLogLastSeq[sessionID] = pe.log.lastSeq()
-		pe.cancel()
-		sm.eventLogs.Delete(sessionID)
-	}
+	sm.eventLogReg.detach(sessionID)
 }
 
 // GetSession retrieves a session by ID.

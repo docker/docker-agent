@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -28,7 +27,6 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/telemetry/genai"
 	"github.com/docker/docker-agent/pkg/tools"
@@ -81,9 +79,7 @@ func TestTodoListSurvivesResume(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "session.db")
 			store := session.NewInMemorySessionStore()
 			if kind == "sqlite" {
-				var err error
-				store, err = sqlitestore.New(t.Context(), path)
-				require.NoError(t, err)
+				store = openFileSQLiteStore(t, path)
 			}
 			first := &queueProvider{streams: []chat.MessageStream{
 				todoStream("create", todo.ToolNameCreateTodos, `{"descriptions":["plan","ship"]}`), thinkStop(),
@@ -98,9 +94,7 @@ func TestTodoListSurvivesResume(t *testing.T) {
 			require.NoError(t, rt.Close())
 			if kind == "sqlite" {
 				require.NoError(t, store.Close())
-				var err error
-				store, err = sqlitestore.New(t.Context(), path)
-				require.NoError(t, err)
+				store = openFileSQLiteStore(t, path)
 			}
 			t.Cleanup(func() { require.NoError(t, store.Close()) })
 
@@ -390,10 +384,7 @@ func TestTodoListSharedWithCommands(t *testing.T) {
 			t.Parallel()
 			store := session.NewInMemorySessionStore()
 			if kind == "sqlite" {
-				var err error
-				store, err = sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
-				require.NoError(t, err)
-				t.Cleanup(func() { require.NoError(t, store.Close()) })
+				store = openMemorySQLiteStore(t)
 			}
 			ts := todo.New()
 			caller := agent.New("root", "test", agent.WithModel(&mockProvider{stream: &mockStream{}}), agent.WithToolSets(ts),
@@ -516,10 +507,7 @@ func TestRoutedFollowUpCommandUsesTheEntryAgent(t *testing.T) {
 func TestCodeModeTodoWritesAreRedacted(t *testing.T) {
 	t.Parallel()
 	const secret = "dckr_pat_" + "AAAAAAAAAAAAAAAAAAAAAAAAAAA"
-	path := filepath.Join(t.TempDir(), "session.db")
-	store, err := sqlitestore.New(t.Context(), path)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	store, db := openMemorySQLiteStoreWithDB(t)
 	wrapped := codemode.Wrap(todo.New())
 	caller := agent.New("root", "test", agent.WithModel(&mockProvider{stream: &mockStream{}}), agent.WithRedactSecrets(true), agent.WithToolSets(wrapped))
 	rt := thinkRuntime(t, team.New(team.WithAgents(caller)), store, "root")
@@ -537,9 +525,6 @@ func TestCodeModeTodoWritesAreRedacted(t *testing.T) {
 		Function: tools.FunctionCall{Name: "run_tools_with_javascript", Arguments: string(script)},
 	}}, available, NewChannelSink(make(chan Event, 256)), nil)
 
-	db, err := sql.Open("sqlite", path)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	var todos string
 	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT todos FROM todo_lists WHERE session_id = ?", sess.ID).Scan(&todos))
 	assert.NotContains(t, todos, secret)

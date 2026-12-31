@@ -3,6 +3,7 @@ package backgroundjobs
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -80,6 +81,8 @@ type backgroundJobsHandler struct {
 	recallRetryInterval time.Duration
 	stopCh              chan struct{}
 	stopOnce            sync.Once
+	waitDelay           time.Duration
+	gracefulStopTimeout time.Duration
 }
 
 const (
@@ -233,6 +236,15 @@ func (h *backgroundJobsHandler) RunBackgroundJobWithRecall(ctx context.Context, 
 	return h.runBackgroundJob(ctx, rt, runBackgroundJobParams(params))
 }
 
+func (h *backgroundJobsHandler) buildCommand(command, cwd string) *exec.Cmd {
+	cmd := exec.Command(h.shell, append(h.shellArgsPrefix, command)...) //nolint:noctx // background jobs intentionally outlive the request context
+	cmd.Env = h.env
+	cmd.Dir = h.resolveWorkDir(cwd)
+	cmd.SysProcAttr = processgroup.SysProcAttr()
+	cmd.WaitDelay = cmp.Or(h.waitDelay, waitDelayAfterJobExit)
+	return cmd
+}
+
 func (h *backgroundJobsHandler) runBackgroundJob(ctx context.Context, rt tools.Runtime, params runBackgroundJobParams) (*tools.ToolCallResult, error) {
 	if blocked, _ := ctx.Value(noBackgroundJobsKey{}).(bool); blocked {
 		return nil, errors.New("background jobs are not supported by this host; use the shell tool for synchronous commands")
@@ -253,11 +265,7 @@ func (h *backgroundJobsHandler) runBackgroundJob(ctx context.Context, rt tools.R
 	counter := h.jobCounter.Add(1)
 	jobID := fmt.Sprintf("job_%d_%d", time.Now().Unix(), counter)
 
-	cmd := exec.Command(h.shell, append(h.shellArgsPrefix, params.Cmd)...) //nolint:noctx // background jobs intentionally outlive the request context
-	cmd.Env = h.env
-	cmd.Dir = h.resolveWorkDir(params.Cwd)
-	cmd.SysProcAttr = processgroup.SysProcAttr()
-	cmd.WaitDelay = waitDelayAfterJobExit
+	cmd := h.buildCommand(params.Cmd, params.Cwd)
 
 	job := &backgroundJob{
 		id:        jobID,
@@ -483,13 +491,13 @@ func (h *backgroundJobsHandler) StopBackgroundJob(_ context.Context, params Stop
 		return tools.ResultError("Job not found: " + params.JobID), nil
 	}
 
-	if err := stopBackgroundJob(job, false); err != nil {
+	if err := stopBackgroundJob(job, false, cmp.Or(h.gracefulStopTimeout, gracefulStopTimeout)); err != nil {
 		return tools.ResultError("Error: " + err.Error()), nil
 	}
 	return tools.ResultSuccess(fmt.Sprintf("Job %s stopped successfully", params.JobID)), nil
 }
 
-func stopBackgroundJob(job *backgroundJob, shutdown bool) error {
+func stopBackgroundJob(job *backgroundJob, shutdown bool, graceTimeout time.Duration) error {
 	job.stopMu.Lock()
 	defer job.stopMu.Unlock()
 	if status := job.status.Load(); status != statusRunning {
@@ -507,7 +515,7 @@ func stopBackgroundJob(job *backgroundJob, shutdown bool) error {
 		return nil
 	}
 	job.stopRequested.Store(true)
-	if !waitForJob(job.done, gracefulStopTimeout) {
+	if !waitForJob(job.done, graceTimeout) {
 		if err := processgroup.Terminate(job.process, job.processGroup, true); err != nil && job.status.Load() == statusRunning {
 			return fmt.Errorf("error force-stopping job %s: %w", job.id, err)
 		}
@@ -695,11 +703,12 @@ func (t *ToolSet) Stop(context.Context) error {
 		}
 	})
 
+	graceTimeout := cmp.Or(t.handler.gracefulStopTimeout, gracefulStopTimeout)
 	var wg sync.WaitGroup
 	errs := make(chan error)
 	t.handler.jobs.Range(func(_ string, job *backgroundJob) bool {
 		wg.Go(func() {
-			if err := stopBackgroundJob(job, true); err != nil {
+			if err := stopBackgroundJob(job, true, graceTimeout); err != nil {
 				errs <- err
 			}
 		})

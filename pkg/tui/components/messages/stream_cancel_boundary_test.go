@@ -16,6 +16,7 @@ import (
 )
 
 func TestFirstAssistantChunkAdvancesVisualGeneration(t *testing.T) {
+	t.Parallel()
 	m := NewScrollableView(animation.NewRuntime(), 60, 8, &service.SessionState{}).(*model)
 	m.AddAssistantMessage("root", "")
 	_ = m.View()
@@ -26,12 +27,14 @@ func TestFirstAssistantChunkAdvancesVisualGeneration(t *testing.T) {
 }
 
 func TestCancelledStreamEveryUTF8MarkdownBoundaryMatchesOneShot(t *testing.T) {
+	t.Parallel()
 	content := "Thinking λ界\n\n- item `inline`\n- [link](https://example.com)\n\n```go\nfmt.Println(\"界\")\n```\n"
 	for end := 0; end <= len(content); end++ {
 		if end == 0 || !utf8.ValidString(content[:end]) {
 			continue
 		}
 		t.Run(strings.ReplaceAll(content[max(0, end-8):end], "/", "_"), func(t *testing.T) {
+			t.Parallel()
 			prefix := content[:end]
 			m := NewScrollableView(animation.NewRuntime(), 64, 7, &service.SessionState{}).(*model)
 			m.AddAssistantMessage("root", "")

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -36,6 +37,7 @@ func (p *deferredRenderPage) View() string {
 }
 
 func TestRootHiddenDefersViewUntilVisible(t *testing.T) {
+	t.Parallel()
 	root, _, _ := frozenClockRoot(t, 120, 40)
 	page := &deferredRenderPage{Page: root.activeTab.chatPage}
 	root.activeTab.chatPage = page
@@ -62,6 +64,7 @@ func TestRootHiddenDefersViewUntilVisible(t *testing.T) {
 }
 
 func TestRootHiddenKeepsCompletionMetadataLive(t *testing.T) {
+	t.Parallel()
 	root, _, _ := frozenClockRoot(t, 120, 40)
 	page := &deferredRenderPage{Page: root.activeTab.chatPage}
 	root.activeTab.chatPage = page
@@ -95,8 +98,10 @@ func TestRootHiddenKeepsCompletionMetadataLive(t *testing.T) {
 }
 
 func TestRootHiddenStartupStillRenders(t *testing.T) {
+	t.Parallel()
 	for _, hiddenFirst := range []bool{false, true} {
 		t.Run(map[bool]string{false: "visible startup", true: "hidden before first view"}[hiddenFirst], func(t *testing.T) {
+			t.Parallel()
 			root, _ := newTestModel(t)
 			page := &countingChatPage{text: "first frame"}
 			root.activeTab.chatPage = page
@@ -124,8 +129,10 @@ func TestRootHiddenStartupStillRenders(t *testing.T) {
 }
 
 func TestRootHiddenResizeRefreshesGeometry(t *testing.T) {
+	t.Parallel()
 	for _, lean := range []bool{false, true} {
 		t.Run(map[bool]string{false: "fullscreen", true: "lean"}[lean], func(t *testing.T) {
+			t.Parallel()
 			root, _, _ := frozenClockRoot(t, 120, 40)
 			root.leanMode = lean
 			page := &deferredRenderPage{Page: root.activeTab.chatPage}
@@ -153,6 +160,7 @@ func TestRootHiddenResizeRefreshesGeometry(t *testing.T) {
 }
 
 func TestRootHiddenFinalLeanFrameIsCurrent(t *testing.T) {
+	t.Parallel()
 	root, _, _ := frozenClockRoot(t, 120, 40)
 	root.leanMode = true
 	_, _ = root.Update(agentruntime.StreamStarted("profile", "root"))
@@ -167,6 +175,7 @@ func TestRootHiddenFinalLeanFrameIsCurrent(t *testing.T) {
 }
 
 func TestRootHiddenDoesNotHideErrors(t *testing.T) {
+	t.Parallel()
 	root, _, _ := frozenClockRoot(t, 120, 40)
 	_, _ = root.Update(tmuxVisibilityMsg{hidden: true})
 	_, _ = root.Update(errors.New("hidden fatal error"))
@@ -178,35 +187,42 @@ func TestActualProgramHiddenSuppressesStreamWrites(t *testing.T) {
 	root, _, _ := frozenClockRoot(t, 120, 40)
 	_, _ = root.Update(agentruntime.StreamStarted("profile", "root"))
 	_, _ = root.Update(agentruntime.AgentChoice("root", "profile", "prefix "))
-	model := &streamingMotionModel{root: root, ready: make(chan struct{})}
-	writer := &wallClockCountingWriter{}
-	program := startStreamingMotionProgram(t, model, tea.WithOutput(writer))
-	program.Send(tmuxVisibilityMsg{hidden: true})
-	programAck(t, program)
-	waitForProgramQuiescence(t, model, writer)
-	before := programFrame(t, program)
-	baselineWrites := writer.writes.Load()
-	baselineCompositions := model.compositions.Load()
+	synctest.Test(t, func(t *testing.T) {
+		model := &streamingMotionModel{root: root, ready: make(chan struct{})}
+		writer := &wallClockCountingWriter{}
+		program := startSynctestStreamingMotionProgram(t, model, tea.WithOutput(writer))
+		program.Send(tmuxVisibilityMsg{hidden: true})
+		programAck(t, program)
+		waitForProgramQuiescence(t, model, writer)
+		before := programFrame(t, program)
+		baselineWrites := writer.writes.Load()
+		baselineCompositions := model.compositions.Load()
 
-	for range 100 {
-		program.Send(agentruntime.AgentChoice("root", "profile", "hidden "))
-	}
-	program.Send(agentruntime.AgentChoice("root", "profile", "VISIBILITY-CATCHUP"))
-	programAck(t, program)
-	waitForProgramQuiescence(t, model, writer)
-	require.Equal(t, uint64(101), model.chunks.Load())
-	require.Equal(t, before, programFrame(t, program))
-	require.Equal(t, baselineWrites, writer.writes.Load(), "hidden chunks must not reach the terminal")
-	require.Equal(t, baselineCompositions, model.compositions.Load(), "hidden chunks must not compose frames")
+		for i := range 100 {
+			program.Send(agentruntime.AgentChoice("root", "profile", "hidden "))
+			if (i+1)%25 == 0 {
+				flushSynctestRenderer(t, program)
+			}
+		}
+		program.Send(agentruntime.AgentChoice("root", "profile", "VISIBILITY-CATCHUP"))
+		programAck(t, program)
+		waitForProgramQuiescence(t, model, writer)
+		require.Equal(t, uint64(101), model.chunks.Load())
+		require.Equal(t, before, programFrame(t, program))
+		require.Equal(t, baselineWrites, writer.writes.Load(), "hidden chunks must not reach the terminal")
+		require.Equal(t, baselineCompositions, model.compositions.Load(), "hidden chunks must not compose frames")
 
-	program.Send(tmuxVisibilityMsg{})
-	programAck(t, program)
-	require.Contains(t, ansi.Strip(programFrame(t, program)), "VISIBILITY-CATCHUP")
+		program.Send(tmuxVisibilityMsg{})
+		programAck(t, program)
+		require.Contains(t, ansi.Strip(programFrame(t, program)), "VISIBILITY-CATCHUP")
+	})
 }
 
 func TestRootHiddenMouseReleasePreservesFollowTail(t *testing.T) {
+	t.Parallel()
 	for _, releaseBeforeVisible := range []bool{false, true} {
 		t.Run(map[bool]string{false: "release after focus", true: "release before focus"}[releaseBeforeVisible], func(t *testing.T) {
+			t.Parallel()
 			root, _, _ := frozenClockRoot(t, 120, 40)
 			_, _ = root.Update(agentruntime.StreamStarted("profile", "root"))
 			_, _ = root.Update(agentruntime.AgentChoice("root", "profile", "START-OF-CONVERSATION\n\n"))
@@ -245,33 +261,35 @@ func TestActualProgramHiddenHoverPreservesFollowTail(t *testing.T) {
 			_, _ = root.Update(agentruntime.AgentChoice("root", "profile", "START-OF-CONVERSATION\n\n"+strings.Repeat("history paragraph\n\n", 40)))
 			_, _ = root.Update(agentruntime.StreamStarted("profile", "root"))
 			_ = root.View()
-			model := &streamingMotionModel{root: root, ready: make(chan struct{})}
-			writer := &wallClockCountingWriter{}
-			program := startStreamingMotionProgram(t, model, tea.WithOutput(writer))
-			program.Send(tmuxVisibilityMsg{hidden: true})
-			programAck(t, program)
-			before := programFrame(t, program)
+			synctest.Test(t, func(t *testing.T) {
+				model := &streamingMotionModel{root: root, ready: make(chan struct{})}
+				writer := &wallClockCountingWriter{}
+				program := startSynctestStreamingMotionProgram(t, model, tea.WithOutput(writer))
+				program.Send(tmuxVisibilityMsg{hidden: true})
+				programAck(t, program)
+				before := programFrame(t, program)
 
-			program.Send(agentruntime.AgentChoice("root", "profile", strings.Repeat("background paragraph\n\n", 40)+"LATEST-RESPONSE\n\n"))
-			if stopped {
-				program.Send(agentruntime.StreamStopped("profile", "root", "normal"))
-			}
-			programAck(t, program)
-			// Let the returned bottom-scroll commands run while composition is deferred.
-			waitForProgramQuiescence(t, model, writer)
-			require.Equal(t, before, programFrame(t, program))
-			program.Send(tea.MouseMotionMsg{X: 40, Y: 15})
-			programAck(t, program)
-			require.Equal(t, before, programFrame(t, program))
-			program.Send(tmuxVisibilityMsg{})
-			programAck(t, program)
-			after := ansi.Strip(programFrame(t, program))
-			require.Contains(t, after, "LATEST-RESPONSE")
-			require.NotContains(t, after, "START-OF-CONVERSATION")
+				program.Send(agentruntime.AgentChoice("root", "profile", strings.Repeat("background paragraph\n\n", 40)+"LATEST-RESPONSE\n\n"))
+				if stopped {
+					program.Send(agentruntime.StreamStopped("profile", "root", "normal"))
+				}
+				programAck(t, program)
+				// Let the returned bottom-scroll commands run while composition is deferred.
+				waitForProgramQuiescence(t, model, writer)
+				require.Equal(t, before, programFrame(t, program))
+				program.Send(tea.MouseMotionMsg{X: 40, Y: 15})
+				programAck(t, program)
+				require.Equal(t, before, programFrame(t, program))
+				program.Send(tmuxVisibilityMsg{})
+				programAck(t, program)
+				after := ansi.Strip(programFrame(t, program))
+				require.Contains(t, after, "LATEST-RESPONSE")
+				require.NotContains(t, after, "START-OF-CONVERSATION")
 
-			program.Send(agentruntime.AgentChoice("root", "profile", strings.Repeat("new paragraph\n\n", 20)+"STILL-FOLLOWING\n\n"))
-			programAck(t, program)
-			require.Contains(t, ansi.Strip(programFrame(t, program)), "STILL-FOLLOWING")
+				program.Send(agentruntime.AgentChoice("root", "profile", strings.Repeat("new paragraph\n\n", 20)+"STILL-FOLLOWING\n\n"))
+				programAck(t, program)
+				require.Contains(t, ansi.Strip(programFrame(t, program)), "STILL-FOLLOWING")
+			})
 		})
 	}
 }

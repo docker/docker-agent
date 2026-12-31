@@ -1,6 +1,7 @@
 package builtins_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -562,21 +563,57 @@ func TestLimitLargeToolResultsReadFileContinuationRespectsRequestedStartLine(t *
 	payload := strings.Repeat(strings.Repeat("y", 600)+"\n", 3000)
 
 	fn := lookup(t, builtins.LimitLargeToolResults)
-	out, err := fn(t.Context(), &hooks.Input{
-		SessionID:     "read-file-offset-session",
-		HookEventName: hooks.EventToolResponseTransform,
-		ToolCategory:  "filesystem",
-		ToolName:      "read_file",
-		ToolInput:     map[string]any{"path": "big.txt", "line": float64(101)},
-		ToolResponse:  payload,
-	}, nil)
-	require.NoError(t, err)
-	require.NotNil(t, out)
-	require.NotNil(t, out.HookSpecificOutput.UpdatedToolResponse)
+	for _, tc := range []struct {
+		name string
+		line any
+	}{
+		{name: "float64", line: float64(101)},
+		{name: "json_number", line: json.Number("101")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := fn(t.Context(), &hooks.Input{
+				SessionID:     "read-file-offset-session",
+				HookEventName: hooks.EventToolResponseTransform,
+				ToolCategory:  "filesystem",
+				ToolName:      "read_file",
+				ToolInput:     map[string]any{"path": "big.txt", "line": tc.line},
+				ToolResponse:  payload,
+			}, nil)
+			require.NoError(t, err)
+			require.NotNil(t, out)
+			require.NotNil(t, out.HookSpecificOutput.UpdatedToolResponse)
 
-	updated := *out.HookSpecificOutput.UpdatedToolResponse
-	head := extractShownExcerpt(t, updated)
-	assert.Contains(t, updated, fmt.Sprintf(`"line": %d`, 101+strings.Count(head, "\n")))
+			updated := *out.HookSpecificOutput.UpdatedToolResponse
+			head := extractShownExcerpt(t, updated)
+			assert.Contains(t, updated, fmt.Sprintf(`"line": %d`, 101+strings.Count(head, "\n")))
+		})
+	}
+
+	t.Run("via_executor", func(t *testing.T) {
+		reg := hooks.NewRegistry()
+		require.NoError(t, builtins.Register(reg))
+		cfg := &hooks.Config{
+			ToolResponseTransform: []hooks.MatcherConfig{{
+				Matcher: "*",
+				Hooks:   []hooks.Hook{{Type: hooks.HookTypeBuiltin, Command: builtins.LimitLargeToolResults}},
+			}},
+		}
+		exec := hooks.NewExecutorWithRegistry(cfg, t.TempDir(), nil, reg)
+		res, err := exec.Dispatch(t.Context(), hooks.EventToolResponseTransform, &hooks.Input{
+			SessionID:     "read-file-offset-session",
+			HookEventName: hooks.EventToolResponseTransform,
+			ToolCategory:  "filesystem",
+			ToolName:      "read_file",
+			ToolInput:     map[string]any{"path": "big.txt", "line": json.Number("101")},
+			ToolResponse:  payload,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, res.UpdatedToolResponse)
+
+		updated := *res.UpdatedToolResponse
+		head := extractShownExcerpt(t, updated)
+		assert.Contains(t, updated, fmt.Sprintf(`"line": %d`, 101+strings.Count(head, "\n")))
+	})
 }
 
 // TestLimitLargeToolResultsReadFileSingleLongLineDoesNotSuggestLoopingRead

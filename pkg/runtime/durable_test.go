@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,8 +20,6 @@ import (
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
-	"github.com/docker/docker-agent/pkg/sqliteutil"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/transfertask"
@@ -94,10 +91,7 @@ func (p *probeToolSet) Tools(context.Context) ([]tools.Tool, error) {
 
 func durableStore(t *testing.T) session.Store {
 	t.Helper()
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
-	return store
+	return openMemorySQLiteStore(t)
 }
 
 // durableRuntime is a durable runtime over store, as a process that has just
@@ -642,12 +636,7 @@ func TestContinueStreamGivesUpARunThatKeepsDying(t *testing.T) {
 // has no way to do or to show.
 func storeWithDB(t *testing.T) (session.Store, *sql.DB) {
 	t.Helper()
-	db, err := sqliteutil.OpenDB(t.Context(), filepath.Join(t.TempDir(), "session.db"))
-	require.NoError(t, err)
-	store, err := session.NewSQLiteSessionStoreFromDB(t.Context(), db)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
-	return store, db
+	return openMemorySQLiteStoreWithDB(t)
 }
 
 // setCheckpoint replaces what a run's record says, and nothing else: SaveRun

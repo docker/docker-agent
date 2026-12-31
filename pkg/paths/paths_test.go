@@ -3,6 +3,7 @@ package paths_test
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -64,6 +65,39 @@ func TestGetHomeDirUsesPlatformNativeHome(t *testing.T) {
 	assert.Equal(t, filepath.Clean(home), paths.GetHomeDir())
 	assert.Equal(t, filepath.Join(home, ".config", "cagent"), paths.GetConfigDir())
 	assert.Equal(t, filepath.Join(home, ".cagent"), paths.GetDataDir())
+}
+
+func TestGetCacheDirDefault(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", t.TempDir())
+	t.Setenv("LocalAppData", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", "")
+	if runtime.GOOS == "plan9" {
+		t.Setenv("home", home)
+	}
+
+	cacheDir, err := os.UserCacheDir()
+	require.NoError(t, err)
+
+	assert.Equal(t, filepath.Join(cacheDir, "cagent"), paths.GetCacheDir())
+}
+
+func TestFallbackToTempDir(t *testing.T) {
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	t.Setenv("LocalAppData", "")
+	t.Setenv("XDG_CACHE_HOME", "")
+	if runtime.GOOS == "plan9" {
+		t.Setenv("home", "")
+	}
+
+	tempDir := os.TempDir()
+
+	assert.Empty(t, paths.GetHomeDir())
+	assert.Equal(t, filepath.Join(tempDir, ".cagent-cache"), paths.GetCacheDir())
+	assert.Equal(t, filepath.Join(tempDir, ".cagent-config"), paths.GetConfigDir())
+	assert.Equal(t, filepath.Join(tempDir, ".cagent"), paths.GetDataDir())
 }
 
 func TestSetRoot(t *testing.T) {

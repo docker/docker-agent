@@ -20,8 +20,11 @@ func TestRemoteBackendAuthentication(t *testing.T) {
 	srv := server.NewWithManager(sm, "secret")
 	ln, err := server.Listen(t.Context(), "127.0.0.1:0")
 	require.NoError(t, err)
-	done := make(chan error, 1)
-	go func() { done <- srv.Serve(t.Context(), ln) }()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(t.Context(), ln)
+	}()
 	t.Cleanup(func() {
 		_ = ln.Close()
 		<-done

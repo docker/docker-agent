@@ -17,6 +17,7 @@ import (
 	"github.com/docker/docker-agent/pkg/api"
 	"github.com/docker/docker-agent/pkg/app"
 	"github.com/docker/docker-agent/pkg/environment"
+	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/paths"
 	"github.com/docker/docker-agent/pkg/permissions"
 	"github.com/docker/docker-agent/pkg/programresume"
@@ -28,6 +29,12 @@ import (
 	msgtypes "github.com/docker/docker-agent/pkg/tui/messages"
 	"github.com/docker/docker-agent/pkg/tui/service/tuistate"
 )
+
+func newTestResumeFlags(instanceID string) *runExecFlags {
+	f := &runExecFlags{resumeInstanceID: instanceID}
+	f.runConfig.ModelsDevStoreOverride = modelsdev.NewDatabaseStore(&modelsdev.Database{})
+	return f
+}
 
 func clearResumeTargetEnvVars(t *testing.T) {
 	t.Helper()
@@ -126,17 +133,23 @@ settings:
 	}
 	require.NoError(t, instStore.Save(instanceID, state))
 
-	f := &runExecFlags{resumeInstanceID: instanceID}
+	f := newTestResumeFlags(instanceID)
+	injectedStore := f.runConfig.ModelsDevStoreOverride
 	// Pre-materialize EnvProvider against otherConfigDir to ensure prepareResumeInstance
 	// refreshes it against the instance's restored ConfigDir.
 	_ = f.runConfig.EnvProvider()
 	prepared, err := f.prepareResumeInstance(t.Context())
 	require.NoError(t, err)
 	assert.True(t, f.interactiveLogin)
+	assert.Same(t, injectedStore, f.runConfig.ModelsDevStoreOverride)
 	t.Cleanup(func() {
 		_ = prepared.instanceStore.Close()
 		prepared.cleanupAll()
 	})
+	initialLocal, ok := prepared.initialRT.(*runtime.LocalRuntime)
+	require.True(t, ok)
+	initialModelCfg := initialLocal.CurrentAgent().Model(t.Context()).BaseConfig()
+	assert.Same(t, injectedStore, initialModelCfg.ModelOptions.ModelsDevStore())
 	tok, found := f.runConfig.EnvProvider().Get(t.Context(), "CLI_RUNTIME_TEST_TOKEN")
 	assert.True(t, found)
 	assert.Equal(t, "from-restored-config-dir", tok)
@@ -288,7 +301,7 @@ func TestResumeInstanceFailsClosedOnBadHooksOrWorkspacePolicy(t *testing.T) {
 	}
 	require.NoError(t, instStore.Save(id, state))
 
-	f := &runExecFlags{resumeInstanceID: id}
+	f := newTestResumeFlags(id)
 	f.runConfig.EnvProviderOverride = environment.NewMapEnvProvider(nil)
 	_, err = f.prepareResumeInstance(t.Context())
 	require.ErrorContains(t, err, "resume security preflight")
@@ -356,7 +369,7 @@ func TestResumeInstanceIgnoresAliasAndRejectsRuntimeSandbox(t *testing.T) {
 	}
 	require.NoError(t, instStore.Save(id, state))
 
-	f := &runExecFlags{resumeInstanceID: id}
+	f := newTestResumeFlags(id)
 	prepared, err := f.prepareResumeInstance(t.Context())
 	require.NoError(t, err)
 	_ = prepared.instanceStore.Close()
@@ -419,7 +432,8 @@ func TestResumeInstanceWiresRecallCoordinatorForAllTabs(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, smStore.Close()) })
 	sm := server.NewSessionManager(t.Context(), nil, smStore, 0, nil)
 
-	f := &runExecFlags{resumeInstanceID: id, listenSM: sm}
+	f := newTestResumeFlags(id)
+	f.listenSM = sm
 	prepared, err := f.prepareResumeInstance(t.Context())
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -508,7 +522,7 @@ func TestResumeInstanceValidatesEnvOverridesAgainstRestoredConfigDir(t *testing.
 	}))
 
 	// Resuming succeeds because savedConfigDir/.env has no model/gateway override.
-	f := &runExecFlags{resumeInstanceID: id}
+	f := newTestResumeFlags(id)
 	prepared, err := f.prepareResumeInstance(t.Context())
 	require.NoError(t, err)
 	_ = prepared.instanceStore.Close()
@@ -517,20 +531,20 @@ func TestResumeInstanceValidatesEnvOverridesAgainstRestoredConfigDir(t *testing.
 	// An override inside savedConfigDir/.env is rejected.
 	paths.SetConfigDir(defaultConfigDir)
 	require.NoError(t, os.WriteFile(filepath.Join(savedConfigDir, ".env"), []byte("DOCKER_AGENT_MODELS_GATEWAY=http://saved-override:2222\nCLI_RUNTIME_TEST_TOKEN=test-token\nOPENAI_API_KEY=test-key\n"), 0o600))
-	f2 := &runExecFlags{resumeInstanceID: id}
+	f2 := newTestResumeFlags(id)
 	_, err = f2.prepareResumeInstance(t.Context())
 	require.ErrorContains(t, err, "environment overrides")
 
 	// A process-level override is also rejected.
 	require.NoError(t, os.WriteFile(filepath.Join(savedConfigDir, ".env"), []byte("CLI_RUNTIME_TEST_TOKEN=test-token\nOPENAI_API_KEY=test-key\n"), 0o600))
-	f3 := &runExecFlags{resumeInstanceID: id}
+	f3 := newTestResumeFlags(id)
 	f3.runConfig.EnvProviderOverride = environment.NewMapEnvProvider(map[string]string{envDefaultModel: "openai/gpt-4o"})
 	_, err = f3.prepareResumeInstance(t.Context())
 	require.ErrorContains(t, err, "environment overrides")
 
 	// A missing saved config directory fails closed instead of silently dropping hooks/permissions.
 	require.NoError(t, os.RemoveAll(savedConfigDir))
-	f4 := &runExecFlags{resumeInstanceID: id}
+	f4 := newTestResumeFlags(id)
 	_, err = f4.prepareResumeInstance(t.Context())
 	require.ErrorContains(t, err, "config directory")
 }

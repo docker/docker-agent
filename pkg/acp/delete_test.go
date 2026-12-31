@@ -18,9 +18,9 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/config"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/teamloader"
 	agenttool "github.com/docker/docker-agent/pkg/tools/builtin/agent"
@@ -60,9 +60,7 @@ func (s *deletionStore) DeleteSession(ctx context.Context, id string) error {
 
 func TestDeleteSessionSQLiteTreeAndIdempotency(t *testing.T) {
 	t.Parallel()
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, store.Close()) }()
+	store := sqlitestoretest.OpenMemory(t)
 	wd := t.TempDir()
 	file := filepath.Join(wd, "keep.txt")
 	require.NoError(t, os.WriteFile(file, []byte("workspace"), 0o600))
@@ -70,7 +68,7 @@ func TestDeleteSessionSQLiteTreeAndIdempotency(t *testing.T) {
 	require.NoError(t, store.AddSession(t.Context(), root))
 	child := session.New(session.WithParentID(root.ID), session.WithWorkingDir(wd))
 	require.NoError(t, store.AddSubSession(t.Context(), root.ID, child))
-	a := NewAgent(nil, &config.RuntimeConfig{}, store)
+	a := NewAgent(nil, testRuntimeConfig(), store)
 	a.team = team.New()
 	a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 		loaded, _ := loadedLifecycleTeam(t)
@@ -79,7 +77,7 @@ func TestDeleteSessionSQLiteTreeAndIdempotency(t *testing.T) {
 	defer func() { require.NoError(t, a.Stop(t.Context())) }()
 	out := &captureWriter{}
 	captureReplay(t, a, out)
-	_, err = a.ResumeSession(t.Context(), acpsdk.ResumeSessionRequest{SessionId: acpsdk.SessionId(root.ID), Cwd: wd})
+	_, err := a.ResumeSession(t.Context(), acpsdk.ResumeSessionRequest{SessionId: acpsdk.SessionId(root.ID), Cwd: wd})
 	require.NoError(t, err)
 	for range 2 {
 		_, err = a.DeleteSession(t.Context(), acpsdk.DeleteSessionRequest{SessionId: acpsdk.SessionId(root.ID)})
@@ -231,7 +229,7 @@ func TestDeleteFailuresPreserveHistory(t *testing.T) {
 	for _, cleanup := range []bool{false, true} {
 		t.Run(map[bool]string{false: "store", true: "cleanup"}[cleanup], func(t *testing.T) {
 			persisted := session.New(session.WithWorkingDir(t.TempDir()))
-			a := NewAgent(nil, nil, session.NewInMemorySessionStore())
+			a := NewAgent(nil, testRuntimeConfig(), session.NewInMemorySessionStore())
 			a.team = team.New()
 			require.NoError(t, a.sessionStore.AddSession(t.Context(), persisted))
 			s := &Session{id: persisted.ID, sess: persisted, rt: &fakeRuntime{}}
@@ -332,7 +330,7 @@ func TestDeleteRejectsUnknownConcurrentConstructor(t *testing.T) {
 
 func TestDeleteWireAndCapability(t *testing.T) {
 	t.Parallel()
-	a := NewAgent(config.NewBytesSource("test.yaml", nil), &config.RuntimeConfig{}, session.NewInMemorySessionStore())
+	a := NewAgent(config.NewBytesSource("test.yaml", nil), testRuntimeConfig(), session.NewInMemorySessionStore())
 	a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 		loaded, _ := loadedLifecycleTeam(t)
 		return loaded, nil
@@ -367,7 +365,7 @@ func TestDeleteWireAndCapability(t *testing.T) {
 
 func TestDeleteIgnoresFailedUnpersistedNewRoot(t *testing.T) {
 	t.Parallel()
-	a := NewAgent(nil, nil, failingAddStore{session.NewInMemorySessionStore()})
+	a := NewAgent(nil, testRuntimeConfig(), failingAddStore{session.NewInMemorySessionStore()})
 	a.team = team.New()
 	wd := t.TempDir()
 	saved := session.New(session.WithWorkingDir(wd))
@@ -448,9 +446,7 @@ func TestDeleteStopsClientMCPBackgroundWork(t *testing.T) {
 		return &teamloader.LoadResult{Team: team.New(team.WithAgents(root, worker))}, nil
 	}
 	markers, wd := t.TempDir(), t.TempDir()
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, store.Close()) }()
+	store := sqlitestoretest.OpenMemory(t)
 	a.sessionStore = store
 	defer func() { require.NoError(t, a.Stop(t.Context())) }()
 	out := &captureWriter{}

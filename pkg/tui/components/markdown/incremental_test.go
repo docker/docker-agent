@@ -2,8 +2,10 @@ package markdown
 
 import (
 	_ "embed"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 
@@ -16,6 +18,7 @@ func TestIncrementalRenderedPartsPreserveMarkdownSemantics(t *testing.T) {
 	cases := map[string]string{"long heading": "# A long heading that wraps across multiple terminal rows while retaining heading styling and continuation indentation", "unordered list": "- first list item with enough words to wrap onto a continuation line that stays indented\n- second item", "ordered list": "1. first ordered item with enough words to wrap onto a continuation line that stays indented\n2. second item", "mixed blocks": "# Heading\n\nOpening **paragraph** with a [link](https://example.com).\n\n- list item\n  continued content\n\n1. ordered item\n2. next item\n\nFinal `code` paragraph."}
 	for name, input := range cases {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			for _, width := range []int{24, 47, 80} {
 				r := NewIncrementalRenderer(width)
 				for end := 1; end <= len(input); end++ {
@@ -32,9 +35,11 @@ func TestIncrementalRenderedPartsPreserveMarkdownSemantics(t *testing.T) {
 }
 
 func TestIncrementalRenderedPartsMatchOneShotAtEveryMarkdownBoundary(t *testing.T) {
+	t.Parallel()
 	const input = "Thinking… λ界\n\n# Heading\n\nParagraph with **bold**, `more`, and [link](https://example.com).\n\n- one\n- two\n\n```console\nroot\nmore\n```\n\n## Result\n\nDone."
 	for _, width := range []int{24, 47, 80} {
 		t.Run(strconv.Itoa(width), func(t *testing.T) {
+			t.Parallel()
 			r := NewIncrementalRenderer(width)
 			for end := range len(input) + 1 {
 				if end < len(input) && !utf8.RuneStart(input[end]) {
@@ -75,20 +80,23 @@ func TestIncrementalRendererScalingBound(t *testing.T) {
 	t.Parallel()
 	const chunk = "Paragraph with **markdown**, Unicode λ界, and `code`.\n\n"
 	for _, target := range []int{1 << 10, 10 << 10, 50 << 10, 100 << 10, 200 << 10} {
-		r := NewIncrementalRenderer(100)
-		var input strings.Builder
-		for input.Len() < target {
-			input.WriteString(chunk)
-			parts, err := r.RenderParts(input.String())
-			require.NoError(t, err)
-			// Every completed paragraph advances the cached stable input boundary.
-			// Therefore only the final incomplete chunk can remain subject to
-			// reparse, independent of the accumulated transcript length.
-			uncommitted := input.Len() - len(r.inputPrefix)
-			assert.LessOrEqual(t, uncommitted, len(chunk))
-			assert.Equal(t, r.outputPrefix, parts.StablePrefix)
-		}
-		assert.GreaterOrEqual(t, len(r.inputPrefix), input.Len()-len(chunk))
+		t.Run(strconv.Itoa(target), func(t *testing.T) {
+			t.Parallel()
+			r := NewIncrementalRenderer(100)
+			var input strings.Builder
+			for input.Len() < target {
+				input.WriteString(chunk)
+				parts, err := r.RenderParts(input.String())
+				require.NoError(t, err)
+				// Every completed paragraph advances the cached stable input boundary.
+				// Therefore only the final incomplete chunk can remain subject to
+				// reparse, independent of the accumulated transcript length.
+				uncommitted := input.Len() - len(r.inputPrefix)
+				assert.LessOrEqual(t, uncommitted, len(chunk))
+				assert.Equal(t, r.outputPrefix, parts.StablePrefix)
+			}
+			assert.GreaterOrEqual(t, len(r.inputPrefix), input.Len()-len(chunk))
+		})
 	}
 }
 
@@ -177,16 +185,54 @@ func TestIncrementalRendererMatchesFullRenderForEachStep(t *testing.T) {
 
 	chunks := splitStreamingChunksForEquivalence(streamingBenchmarkContent)
 
-	full := NewFastRenderer(80)
 	inc := NewIncrementalRenderer(80)
-	var accumulated strings.Builder
+	endOffsets := make([]int, len(chunks))
+	got := make([]string, len(chunks))
+	offset := 0
 	for i, c := range chunks {
-		accumulated.WriteString(c)
-		expected, err := full.Render(accumulated.String())
+		offset += len(c)
+		endOffsets[i] = offset
+		out, err := inc.Render(streamingBenchmarkContent[:offset])
 		require.NoError(t, err)
-		got, err := inc.Render(accumulated.String())
-		require.NoError(t, err)
-		require.Equal(t, expected, got, "step %d (len=%d) diverged", i, accumulated.Len())
+		got[i] = out
+	}
+
+	workers := min(runtime.GOMAXPROCS(0), len(chunks))
+	type mismatch struct {
+		step     int
+		length   int
+		expected string
+		got      string
+		err      error
+	}
+	failures := make([]*mismatch, workers)
+	var wg sync.WaitGroup
+	for w := range workers {
+		start := w * len(chunks) / workers
+		end := (w + 1) * len(chunks) / workers
+		wg.Go(func() {
+			full := NewFastRenderer(80)
+			for i := start; i < end; i++ {
+				expected, err := full.Render(streamingBenchmarkContent[:endOffsets[i]])
+				if err != nil {
+					failures[w] = &mismatch{step: i, length: endOffsets[i], err: err}
+					return
+				}
+				if expected != got[i] {
+					failures[w] = &mismatch{step: i, length: endOffsets[i], expected: expected, got: got[i]}
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	for _, f := range failures {
+		if f == nil {
+			continue
+		}
+		require.NoError(t, f.err, "step %d (len=%d) full render failed", f.step, f.length)
+		require.Equal(t, f.expected, f.got, "step %d (len=%d) diverged", f.step, f.length)
 	}
 }
 

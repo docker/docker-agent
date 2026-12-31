@@ -223,12 +223,18 @@ func (a *Agent) HasSubAgents() bool {
 // Pass [context.TODO] from callers that don't have a request context
 // (configuration validation, debug commands).
 func (a *Agent) Model(ctx context.Context) provider.Provider {
+	return a.ModelForSnapshot(ctx, a.SnapshotModelOverride())
+}
+
+// ModelForSnapshot returns the model to use from a previously captured
+// override snapshot, falling back to the configured models when the snapshot
+// has no overrides.
+func (a *Agent) ModelForSnapshot(ctx context.Context, snap ModelOverrideSnapshot) provider.Provider {
 	var selected provider.Provider
 	var poolSize int
-	// Check for model override first (set via TUI model switching)
-	if overrides := a.modelOverrides.Load(); overrides != nil && len(*overrides) > 0 {
-		selected = (*overrides)[rand.Intn(len(*overrides))]
-		poolSize = len(*overrides)
+	if snap.ptr != nil && len(*snap.ptr) > 0 {
+		selected = (*snap.ptr)[rand.Intn(len(*snap.ptr))]
+		poolSize = len(*snap.ptr)
 	} else {
 		if len(a.models) == 0 {
 			return nil
@@ -240,39 +246,58 @@ func (a *Agent) Model(ctx context.Context) provider.Provider {
 	return selected
 }
 
+func modelOverridePtr(models []provider.Provider) *[]provider.Provider {
+	validModels := make([]provider.Provider, 0, len(models))
+	for _, m := range models {
+		if m != nil {
+			validModels = append(validModels, m)
+		}
+	}
+	return &validModels
+}
+
+func (a *Agent) logModelOverride(ptr *[]provider.Provider) {
+	if len(*ptr) == 0 {
+		slog.Debug("Cleared model override", "agent", a.name)
+		return
+	}
+	ids := make([]string, len(*ptr))
+	for i, m := range *ptr {
+		ids[i] = m.ID().String()
+	}
+	slog.Debug("Set model override", "agent", a.name, "models", ids)
+}
+
 // SetModelOverride sets runtime model override(s) for this agent.
 // The override(s) take precedence over the configured models.
 // For alloy models, multiple providers can be passed and one will be randomly selected.
 // Pass no arguments or nil providers to clear the override.
 //
 // SetModelOverride returns a snapshot of the value that was just stored.
+// Even an empty selection stores a distinct empty-slice pointer so CAS
+// callers (RestoreModelOverride / CompareAndSwapModelOverride) can tell a
+// newer explicit revert to default apart from an earlier cleared state.
 // Callers performing a scoped override (apply now, restore later) should
 // keep this snapshot and pass it as `current` to RestoreModelOverride so
 // the deferred restore can detect concurrent changes via CAS. Callers
 // that only need the side-effect can ignore the return value.
 func (a *Agent) SetModelOverride(models ...provider.Provider) ModelOverrideSnapshot {
-	// Filter out nil providers
-	var validModels []provider.Provider
-	for _, m := range models {
-		if m != nil {
-			validModels = append(validModels, m)
-		}
-	}
-
-	var ptr *[]provider.Provider
-	if len(validModels) == 0 {
-		a.modelOverrides.Store(nil)
-		slog.Debug("Cleared model override", "agent", a.name)
-	} else {
-		ptr = &validModels
-		a.modelOverrides.Store(ptr)
-		ids := make([]string, len(validModels))
-		for i, m := range validModels {
-			ids[i] = m.ID().String()
-		}
-		slog.Debug("Set model override", "agent", a.name, "models", ids)
-	}
+	ptr := modelOverridePtr(models)
+	a.modelOverrides.Store(ptr)
+	a.logModelOverride(ptr)
 	return ModelOverrideSnapshot{ptr: ptr}
+}
+
+// CompareAndSwapModelOverride atomically installs models as the runtime model
+// override only if the current override is still the one captured by expected
+// (pointer identity). Returns the newly stored snapshot and true on success.
+func (a *Agent) CompareAndSwapModelOverride(expected ModelOverrideSnapshot, models ...provider.Provider) (ModelOverrideSnapshot, bool) {
+	ptr := modelOverridePtr(models)
+	if !a.modelOverrides.CompareAndSwap(expected.ptr, ptr) {
+		return ModelOverrideSnapshot{}, false
+	}
+	a.logModelOverride(ptr)
+	return ModelOverrideSnapshot{ptr: ptr}, true
 }
 
 // HasModelOverride returns true if a model override is currently set.

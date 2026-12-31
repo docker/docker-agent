@@ -107,6 +107,7 @@ func (s *Session) Clone() *Session {
 		Permissions:             s.Permissions.Clone(),
 		Attributes:              maps.Clone(s.Attributes),
 		AgentModelOverrides:     cloneStringMap(s.AgentModelOverrides),
+		modelOverrideRev:        maps.Clone(s.modelOverrideRev),
 		CustomModelsUsed:        slices.Clone(s.CustomModelsUsed),
 		AttachedFiles:           slices.Clone(s.AttachedFiles),
 		ExcludedTools:           slices.Clone(s.ExcludedTools),
@@ -260,8 +261,7 @@ func copySessionMetadata(dst, src *Session, titleFn func(string) string) {
 	dst.Starred = src.Starred
 	dst.Permissions = src.Permissions.Clone()
 	dst.Attributes = src.AttributesSnapshot()
-	dst.AgentModelOverrides = cloneStringMap(src.AgentModelOverrides)
-	dst.CustomModelsUsed = slices.Clone(src.CustomModelsUsed)
+	dst.AgentModelOverrides, dst.modelOverrideRev, dst.CustomModelsUsed = src.modelStateSnapshotWithRevs()
 	dst.AttachedFiles = src.AttachedFilesSnapshot()
 }
 

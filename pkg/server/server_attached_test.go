@@ -487,7 +487,7 @@ func TestAttachedServer_EventStreamSignalsGapWhenResumePointEvicted(t *testing.T
 	_, pumpCancel := context.WithCancel(t.Context())
 	defer pumpCancel()
 	log := newEventLog(2)
-	sm.eventLogs.Store(sess.ID, &pumpedEventLog{log: log, cancel: pumpCancel})
+	sm.eventLogReg.logs.Store(sess.ID, &pumpedEventLog{log: log, cancel: pumpCancel})
 
 	for _, ty := range []string{"a", "b", "c", "d"} { // seqs 1..4; only 3,4 remain
 		log.append(map[string]string{"type": ty})

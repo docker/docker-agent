@@ -3,13 +3,13 @@ package board
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-
-	"github.com/docker/docker-agent/pkg/atomicfile"
 )
 
 // removeWorktree removes a card's git worktree and its branch. Best-effort:
@@ -88,16 +88,23 @@ func copyIndex(ctx context.Context, worktree string) (string, func(), error) {
 
 	indexCopy := filepath.Join(tmpDir, "index")
 	err = func() error {
-		src, err := os.Open(indexPath)
-		if os.IsNotExist(err) {
-			// No index yet: start from an empty one.
-			return atomicfile.Write(indexCopy, bytes.NewReader(nil), 0o600)
-		}
+		dst, err := os.OpenFile(indexCopy, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err != nil {
 			return err
 		}
-		defer func() { _ = src.Close() }()
-		return atomicfile.Write(indexCopy, src, 0o600)
+		src, openErr := os.Open(indexPath)
+		if openErr != nil {
+			closeErr := dst.Close()
+			if os.IsNotExist(openErr) {
+				// No index yet: start from an empty one.
+				return closeErr
+			}
+			return openErr
+		}
+		_, copyErr := io.Copy(dst, src)
+		srcCloseErr := src.Close()
+		dstCloseErr := dst.Close()
+		return errors.Join(copyErr, srcCloseErr, dstCloseErr)
 	}()
 	if err != nil {
 		cleanup()
@@ -126,15 +133,29 @@ func upstreamBase(ctx context.Context, dir string) string {
 			return ref
 		}
 	}
-	for _, branch := range []string{"main", "master"} {
-		ref := remote + "/" + branch
-		if _, err := runGit(ctx, dir, "rev-parse", "--verify", "--quiet", "refs/remotes/"+ref); err == nil {
-			return ref
-		}
+	candidates := []struct {
+		full  string
+		short string
+	}{
+		{"refs/remotes/" + remote + "/main", remote + "/main"},
+		{"refs/remotes/" + remote + "/master", remote + "/master"},
+		{"refs/heads/main", "main"},
+		{"refs/heads/master", "master"},
 	}
-	for _, branch := range []string{"main", "master"} {
-		if _, err := runGit(ctx, dir, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch); err == nil {
-			return branch
+	args := make([]string, 0, 2+len(candidates))
+	args = append(args, "for-each-ref", "--format=%(refname)")
+	for _, c := range candidates {
+		args = append(args, c.full)
+	}
+	if out, err := runGit(ctx, dir, args...); err == nil {
+		present := make(map[string]bool, len(candidates))
+		for ref := range strings.FieldsSeq(out) {
+			present[ref] = true
+		}
+		for _, c := range candidates {
+			if present[c.full] {
+				return c.short
+			}
 		}
 	}
 	return "HEAD"

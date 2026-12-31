@@ -49,6 +49,7 @@ func assertTranscriptExistsAndIsCanonical(t *testing.T, m *model) {
 }
 
 func TestScrollHoverAlternationPreservesTranscriptRepresentation(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		setup func(*model)
@@ -67,6 +68,7 @@ func TestScrollHoverAlternationPreservesTranscriptRepresentation(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			m := NewScrollableView(animation.NewRuntime(), 72, 10, &service.SessionState{}).(*model)
 			m.SetSize(72, 10)
 			for i := range 3 {

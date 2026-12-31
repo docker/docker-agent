@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -66,12 +67,18 @@ func TestSQLiteUnpricedCompactionUpgradesAndForks(t *testing.T) {
 	require.NoError(t, NewMigrationManagerWithMigrations(db, legacyMigrations).InitializeMigrations(ctx))
 
 	legacy := New(WithUserMessage("hello"))
-	v34 := &SQLiteSessionStore{db: db}
-	require.NoError(t, v34.AddSession(ctx, legacy))
+	_, err = db.ExecContext(ctx, `INSERT INTO sessions (id, created_at) VALUES (?, ?)`,
+		legacy.ID, legacy.CreatedAt.Format(time.RFC3339))
+	require.NoError(t, err)
+	msgJSON, err := json.Marshal(legacy.Messages[0].Message)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `INSERT INTO session_items (session_id, position, item_type, message_json)
+		VALUES (?, 0, 'message', ?)`, legacy.ID, string(msgJSON))
+	require.NoError(t, err)
 	_, err = db.ExecContext(ctx, `INSERT INTO session_items (session_id, position, item_type, summary_text, cost)
 		VALUES (?, 1, 'summary', 'v34 summary', 1.25)`, legacy.ID)
 	require.NoError(t, err)
-	require.NoError(t, v34.Close())
+	require.NoError(t, db.Close())
 
 	upgraded, err := newSQLiteStoreForTest(t, path)
 	require.NoError(t, err)

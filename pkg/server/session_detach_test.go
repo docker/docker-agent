@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -93,34 +94,36 @@ func (g *gatedTitleGenerator) Generate(context.Context, string, []string) (strin
 func TestDetachRuntime_TitleFinishingAfterDeleteIsNotPersisted(t *testing.T) {
 	t.Parallel()
 
-	ctx := t.Context()
-	store := session.NewInMemorySessionStore()
-	sess := session.New()
-	require.NoError(t, store.AddSession(ctx, sess))
-	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
-	rt := &runStreamRecordingRuntime{fakeRuntime: &fakeRuntime{}, store: store, started: make(chan struct{})}
-	attachment := sm.AttachRuntime(ctx, sess.ID, rt, sess)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		store := session.NewInMemorySessionStore()
+		sess := session.New()
+		require.NoError(t, store.AddSession(ctx, sess))
+		sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+		rt := &runStreamRecordingRuntime{fakeRuntime: &fakeRuntime{}, store: store, started: make(chan struct{})}
+		attachment := sm.AttachRuntime(ctx, sess.ID, rt, sess)
 
-	gen := &gatedTitleGenerator{
-		entered: make(chan struct{}),
-		release: make(chan struct{}),
-		done:    make(chan struct{}),
-	}
-	directApp := app.New(ctx, rt, sess, app.WithStreamGuard(attachment), app.WithTitleGenerator(gen))
-	runCtx, runCancel := context.WithCancel(ctx)
-	defer runCancel()
-	directApp.Run(runCtx, runCancel, "hello", nil)
-	<-gen.entered
-	<-rt.started
+		gen := &gatedTitleGenerator{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+			done:    make(chan struct{}),
+		}
+		directApp := app.New(ctx, rt, sess, app.WithStreamGuard(attachment), app.WithTitleGenerator(gen))
+		runCtx, runCancel := context.WithCancel(ctx)
+		defer runCancel()
+		directApp.Run(runCtx, runCancel, "hello", nil)
+		<-gen.entered
+		<-rt.started
+		waitSessionIdle(t, sm, sess.ID)
 
-	require.NoError(t, sm.DeleteSession(ctx, sess.ID))
-	close(gen.release)
-	<-gen.done
+		require.NoError(t, sm.DeleteSession(ctx, sess.ID))
+		close(gen.release)
+		<-gen.done
 
-	assert.Never(t, func() bool {
+		synctest.Wait()
 		_, err := store.GetSession(ctx, sess.ID)
-		return err == nil
-	}, 200*time.Millisecond, 10*time.Millisecond, "a late title must not recreate the deleted session")
+		assert.Error(t, err, "a late title must not recreate the deleted session")
+	})
 }
 
 // TestDetachRuntime_ReplacedAttachmentTitleAfterDeleteIsNotPersisted checks
@@ -130,41 +133,42 @@ func TestDetachRuntime_TitleFinishingAfterDeleteIsNotPersisted(t *testing.T) {
 func TestDetachRuntime_ReplacedAttachmentTitleAfterDeleteIsNotPersisted(t *testing.T) {
 	t.Parallel()
 
-	ctx := t.Context()
-	store := session.NewInMemorySessionStore()
-	sess := session.New()
-	require.NoError(t, store.AddSession(ctx, sess))
-	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
-	rt := &runStreamRecordingRuntime{fakeRuntime: &fakeRuntime{}, store: store, started: make(chan struct{})}
-	oldAttachment := sm.AttachRuntime(ctx, sess.ID, rt, sess)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		store := session.NewInMemorySessionStore()
+		sess := session.New()
+		require.NoError(t, store.AddSession(ctx, sess))
+		sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+		rt := &runStreamRecordingRuntime{fakeRuntime: &fakeRuntime{}, store: store, started: make(chan struct{})}
+		oldAttachment := sm.AttachRuntime(ctx, sess.ID, rt, sess)
 
-	gen := &gatedTitleGenerator{
-		entered: make(chan struct{}),
-		release: make(chan struct{}),
-		done:    make(chan struct{}),
-	}
-	directApp := app.New(ctx, rt, sess, app.WithStreamGuard(oldAttachment), app.WithTitleGenerator(gen))
-	runCtx, runCancel := context.WithCancel(ctx)
-	defer runCancel()
-	directApp.Run(runCtx, runCancel, "hello", nil)
-	<-gen.entered
-	<-rt.started
+		gen := &gatedTitleGenerator{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+			done:    make(chan struct{}),
+		}
+		directApp := app.New(ctx, rt, sess, app.WithStreamGuard(oldAttachment), app.WithTitleGenerator(gen))
+		runCtx, runCancel := context.WithCancel(ctx)
+		defer runCancel()
+		directApp.Run(runCtx, runCancel, "hello", nil)
+		<-gen.entered
+		<-rt.started
 
-	// Attach replacement BEFORE calling oldAttachment.Detach(), so the old
-	// Detach returns on the identity check without setting closing.
-	replacementSess := sess.Clone()
-	replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, replacementSess)
-	waitForHandoff(replacement)
-	oldAttachment.Detach()
+		// Attach replacement BEFORE calling oldAttachment.Detach(), so the old
+		// Detach returns on the identity check without setting closing.
+		replacementSess := sess.Clone()
+		replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, replacementSess)
+		waitForHandoff(replacement)
+		oldAttachment.Detach()
 
-	require.NoError(t, sm.DeleteSession(ctx, sess.ID))
-	close(gen.release)
-	<-gen.done
+		require.NoError(t, sm.DeleteSession(ctx, sess.ID))
+		close(gen.release)
+		<-gen.done
 
-	assert.Never(t, func() bool {
+		synctest.Wait()
 		_, err := store.GetSession(ctx, sess.ID)
-		return err == nil
-	}, 200*time.Millisecond, 10*time.Millisecond, "a late title from a replaced attachment must not recreate the deleted session")
+		assert.Error(t, err, "a late title from a replaced attachment must not recreate the deleted session")
+	})
 }
 
 // gatedStreamTitleRuntime keeps its stream open until release is closed, and
@@ -300,8 +304,7 @@ func TestAttachRuntime_DetachCleansUpAttachedState(t *testing.T) {
 
 	attached, ok := sm.runtimeSessions.Load(sess.ID)
 	require.True(t, ok)
-	_, ok = sm.eventLogs.Load(sess.ID)
-	require.True(t, ok)
+	require.True(t, sm.HasEventSource(sess.ID))
 
 	attachment.Detach()
 
@@ -310,8 +313,7 @@ func TestAttachRuntime_DetachCleansUpAttachedState(t *testing.T) {
 	assert.Nil(t, rt.handler, "detach must unregister the recall handler")
 	_, ok = sm.followUpInjectors.Load(sess.ID)
 	assert.False(t, ok, "detach must drop the follow-up injector")
-	_, ok = sm.eventLogs.Load(sess.ID)
-	assert.False(t, ok, "detach must drop the event log")
+	assert.False(t, sm.HasEventSource(sess.ID), "detach must drop the event log")
 	select {
 	case <-attached.done:
 	default:
@@ -326,8 +328,7 @@ func TestAttachRuntime_DetachCleansUpAttachedState(t *testing.T) {
 	// event log permanently gone.
 	replacement := sm.AttachRuntime(ctx, sess.ID, rt, sess)
 	sm.RegisterEventSource(sess.ID, blockUntilCancelled)
-	_, ok = sm.eventLogs.Load(sess.ID)
-	assert.True(t, ok, "a detached session must be attachable again")
+	assert.True(t, sm.HasEventSource(sess.ID), "a detached session must be attachable again")
 	replacement.Detach()
 
 	// Detaching twice is a no-op.
@@ -607,7 +608,7 @@ func TestDetachRuntime_WaitsForInFlightMetadataWrite(t *testing.T) {
 	assert.Never(t, func() bool {
 		_, ok := sm.runtimeSessions.Load(sess.ID)
 		return !ok
-	}, 100*time.Millisecond, 10*time.Millisecond, "the session must stay registered until the write is persisted")
+	}, 30*time.Millisecond, 5*time.Millisecond, "the session must stay registered until the write is persisted")
 
 	close(store.release)
 	require.NoError(t, <-updated)
@@ -644,7 +645,7 @@ func TestDetachRuntime_ReattachWaitsForInFlightMetadataWrite(t *testing.T) {
 
 	newWrite := make(chan error, 1)
 	go func() { newWrite <- sm.UpdateSessionTitle(ctx, sess.ID, "new") }()
-	assert.Never(t, func() bool { return len(newWrite) > 0 }, 100*time.Millisecond, 10*time.Millisecond,
+	assert.Never(t, func() bool { return len(newWrite) > 0 }, 30*time.Millisecond, 5*time.Millisecond,
 		"a write on the replacement must wait for the detached attachment's write")
 
 	// Other session IDs are not held behind the drain.
@@ -698,7 +699,7 @@ func TestDetachRuntime_ReattachPreservesDrainedMetadataFields(t *testing.T) {
 
 	titleWrite := make(chan error, 1)
 	go func() { titleWrite <- sm.UpdateSessionTitle(ctx, sess.ID, "renamed") }()
-	assert.Never(t, func() bool { return len(titleWrite) > 0 }, 100*time.Millisecond, 10*time.Millisecond,
+	assert.Never(t, func() bool { return len(titleWrite) > 0 }, 30*time.Millisecond, 5*time.Millisecond,
 		"the replacement write must wait for the drained model write")
 
 	close(store.release)
@@ -775,7 +776,7 @@ func TestDetachRuntime_ReattachDuringDeleteRejectsQueuedUpdate(t *testing.T) {
 
 	titleWrite := make(chan error, 1)
 	go func() { titleWrite <- sm.UpdateSessionTitle(ctx, sess.ID, "resurrected") }()
-	assert.Never(t, func() bool { return len(titleWrite) > 0 }, 100*time.Millisecond, 10*time.Millisecond,
+	assert.Never(t, func() bool { return len(titleWrite) > 0 }, 30*time.Millisecond, 5*time.Millisecond,
 		"a write on the replacement must wait for the in-flight delete")
 
 	close(store.release)
@@ -785,7 +786,7 @@ func TestDetachRuntime_ReattachDuringDeleteRejectsQueuedUpdate(t *testing.T) {
 	// Wait for the handoff to finish and verify the queued direct turn never
 	// added a message, never started RunStream, and never resurrected the row.
 	waitForHandoff(replacement)
-	assert.Never(t, func() bool { return replacementRT.calls.Load() > 0 }, 100*time.Millisecond, 10*time.Millisecond,
+	assert.Never(t, func() bool { return replacementRT.calls.Load() > 0 }, 30*time.Millisecond, 5*time.Millisecond,
 		"a queued direct turn must not start after DELETE succeeds")
 	assert.Empty(t, replacementSess.Messages, "a queued direct turn must not add messages to a deleted attachment")
 	assert.Zero(t, titleGen.calls.Load(), "a queued direct turn must not generate a title for a deleted session")
@@ -826,7 +827,7 @@ func TestDetachRuntime_ReattachDuringFailedDeleteAllowsQueuedUpdate(t *testing.T
 
 	titleWrite := make(chan error, 1)
 	go func() { titleWrite <- sm.UpdateSessionTitle(ctx, sess.ID, "kept") }()
-	assert.Never(t, func() bool { return len(titleWrite) > 0 }, 100*time.Millisecond, 10*time.Millisecond)
+	assert.Never(t, func() bool { return len(titleWrite) > 0 }, 30*time.Millisecond, 5*time.Millisecond)
 
 	close(store.release)
 	require.ErrorIs(t, <-deleted, deleteErr)
@@ -860,13 +861,13 @@ func TestRuntimeAttachment_RegistrationsAreScopedToTheAttachment(t *testing.T) {
 	var delivered []string
 	replacement.RegisterEventSource(blockUntilCancelled)
 	replacement.RegisterFollowUpInjector(func(context.Context, string) { delivered = append(delivered, "replacement") })
-	want, ok := sm.eventLogs.Load(sess.ID)
+	want, ok := sm.eventLogReg.logs.Load(sess.ID)
 	require.True(t, ok)
 
 	old.RegisterEventSource(blockUntilCancelled)
 	old.RegisterFollowUpInjector(func(context.Context, string) { delivered = append(delivered, "old") })
 
-	got, ok := sm.eventLogs.Load(sess.ID)
+	got, ok := sm.eventLogReg.logs.Load(sess.ID)
 	require.True(t, ok)
 	assert.Same(t, want, got, "a stale attachment must not replace the event source")
 	inject, ok := sm.followUpInjectors.Load(sess.ID)
@@ -1260,7 +1261,7 @@ func TestDetachRuntime_ReattachLockWaitsForHandoff(t *testing.T) {
 	select {
 	case model := <-firstTurnModel:
 		t.Fatalf("the run started before the handoff finished, with model %q", model)
-	case <-time.After(100 * time.Millisecond):
+	case <-time.After(30 * time.Millisecond):
 	}
 
 	close(store.release)

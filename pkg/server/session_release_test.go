@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -115,7 +116,7 @@ func TestDeleteSession_LeavesAttachedRuntimeAlone(t *testing.T) {
 
 	assert.Never(t, func() bool {
 		return ts.stopped.Load() != 0 || rt.closed.Load() != 0
-	}, 300*time.Millisecond, 10*time.Millisecond, "an embedder-owned runtime must not be closed by the session manager")
+	}, 50*time.Millisecond, 5*time.Millisecond, "an embedder-owned runtime must not be closed by the session manager")
 }
 
 // The real AttachRuntime path must be left alone too, not only a hand-built entry.
@@ -135,7 +136,7 @@ func TestDeleteSession_LeavesRuntimeFromAttachRuntimeAlone(t *testing.T) {
 	require.NoError(t, sm.DeleteSession(ctx, sess.ID))
 
 	assert.Never(t, func() bool { return rt.closed.Load() != 0 },
-		300*time.Millisecond, 10*time.Millisecond, "an attached runtime must not be closed by the session manager")
+		50*time.Millisecond, 5*time.Millisecond, "an attached runtime must not be closed by the session manager")
 }
 
 // hangingCloseRuntime blocks in Close until unblock is closed, like a LocalRuntime waiting on a
@@ -194,30 +195,37 @@ func TestReleaseRuntimeResources_NilTeam(t *testing.T) {
 func TestDeleteSession_WaitsForInFlightStreamBeforeRelease(t *testing.T) {
 	t.Parallel()
 
-	ctx := t.Context()
-	store := session.NewInMemorySessionStore()
-	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		store := session.NewInMemorySessionStore()
+		sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
 
-	sess := session.New()
-	require.NoError(t, store.AddSession(ctx, sess))
+		sess := session.New()
+		require.NoError(t, store.AddSession(ctx, sess))
 
-	tm, ts := newStartedTeam(t)
-	rt := &closeTrackingRuntime{}
-	rs := &activeRuntimes{runtime: rt, team: tm, cancel: func() {}, session: sess}
-	sm.runtimeSessions.Store(sess.ID, rs)
+		tm, ts := newStartedTeam(t)
+		rt := &closeTrackingRuntime{}
+		rs := &activeRuntimes{runtime: rt, team: tm, cancel: func() {}, session: sess}
+		sm.runtimeSessions.Store(sess.ID, rs)
 
-	rs.state.streaming.Lock() // a turn is in flight
-	require.NoError(t, sm.DeleteSession(ctx, sess.ID))
+		rs.state.streaming.Lock() // a turn is in flight
+		require.NoError(t, sm.DeleteSession(ctx, sess.ID))
 
-	assert.Never(t, func() bool {
-		return ts.stopped.Load() != 0 || rt.closed.Load() != 0
-	}, 500*time.Millisecond, 10*time.Millisecond, "the runtime must not be released while its stream is running")
+		// Advance fake time past multiple 100ms awaitStreamIdle retry ticks while
+		// the stream remains locked.
+		synctest.Sleep(500 * time.Millisecond)
+		synctest.Wait()
+		assert.Zero(t, ts.stopped.Load(), "toolsets must not be stopped while stream is running")
+		assert.Zero(t, rt.closed.Load(), "runtime must not be closed while stream is running")
 
-	rs.state.streaming.Unlock() // the turn ends
+		rs.state.streaming.Unlock() // the turn ends
 
-	require.Eventually(t, func() bool {
-		return ts.stopped.Load() == 1 && rt.closed.Load() == 1
-	}, 5*time.Second, 10*time.Millisecond, "the runtime must be released once the stream has ended")
+		// Advance fake time to the next retry tick so releaseRuntime runs.
+		synctest.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		assert.EqualValues(t, 1, ts.stopped.Load(), "toolsets must be stopped once the stream has ended")
+		assert.EqualValues(t, 1, rt.closed.Load(), "runtime must be closed once the stream has ended")
+	})
 }
 
 // Batch deletion (trackStopped=false) must release too.

@@ -792,7 +792,7 @@ func TestRunStreamIncrementsActiveRootStreamsBeforeReturning(t *testing.T) {
 		require.NoError(t, rt.recall(t.Context(), QueuedMessage{Content: "during startup"}))
 		assert.False(t, recallWoke.Load(), "recall during startup must steer instead of invoking recallHandler")
 
-		got, ok := rt.steerQueue.Dequeue(t.Context())
+		got, ok := rt.control.steerQueue.Dequeue(t.Context())
 		require.True(t, ok, "recall during startup must enqueue onto steerQueue")
 		assert.Equal(t, QueuedMessage{Content: "during startup", Recall: true}, got)
 
@@ -844,7 +844,7 @@ func (s *blockingUpdateSessionStore) UpdateSession(ctx context.Context, sess *se
 func TestRecallUsesSteerWhileRootStreamActive(t *testing.T) {
 	t.Parallel()
 
-	rt := &LocalRuntime{steerQueue: NewInMemoryMessageQueue(1)}
+	rt := &LocalRuntime{control: streamControl{steerQueue: NewInMemoryMessageQueue(1)}}
 	rt.activeRootStreams.Store(1)
 	handlerCalled := false
 	rt.SetRecallHandler(func(context.Context, QueuedMessage) bool {
@@ -855,7 +855,7 @@ func TestRecallUsesSteerWhileRootStreamActive(t *testing.T) {
 	require.NoError(t, rt.recall(t.Context(), QueuedMessage{Content: "job finished"}))
 	assert.False(t, handlerCalled)
 
-	got, ok := rt.steerQueue.Dequeue(t.Context())
+	got, ok := rt.control.steerQueue.Dequeue(t.Context())
 	require.True(t, ok)
 	assert.Equal(t, QueuedMessage{Content: "job finished", Recall: true}, got)
 }
@@ -926,7 +926,7 @@ func TestSubSessionEndKeepsRootStreamActive(t *testing.T) {
 func TestRecallHandlerReceivesRecallProvenance(t *testing.T) {
 	t.Parallel()
 
-	rt := &LocalRuntime{steerQueue: NewInMemoryMessageQueue(1)}
+	rt := &LocalRuntime{control: streamControl{steerQueue: NewInMemoryMessageQueue(1)}}
 	var got QueuedMessage
 	rt.SetRecallHandler(func(_ context.Context, msg QueuedMessage) bool {
 		got = msg
@@ -3001,7 +3001,7 @@ func TestToolRejectionWithReason(t *testing.T) {
 	for ev := range events {
 		if _, ok := ev.(*ToolCallConfirmationEvent); ok {
 			// Send rejection with a specific reason
-			rt.resumeChan <- ResumeReject("The arguments provided are incorrect.")
+			rt.control.resumeChan <- ResumeReject("The arguments provided are incorrect.")
 		}
 		if resp, ok := ev.(*ToolCallResponseEvent); ok {
 			toolResponse = resp
@@ -3059,7 +3059,7 @@ func TestToolRejectionWithoutReason(t *testing.T) {
 	for ev := range events {
 		if _, ok := ev.(*ToolCallConfirmationEvent); ok {
 			// Send rejection without a reason
-			rt.resumeChan <- ResumeReject("")
+			rt.control.resumeChan <- ResumeReject("")
 		}
 		if resp, ok := ev.(*ToolCallResponseEvent); ok {
 			toolResponse = resp

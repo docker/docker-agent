@@ -67,7 +67,7 @@ func installFakeHub(t *testing.T, token string) *fakeHub {
 	resetState(t)
 
 	hub := &fakeHub{token: token}
-	loginEndpoint = newServer(t, hub.ServeHTTP)
+	loginEndpoint = newInMemoryServer(t, hub.ServeHTTP)
 	return hub
 }
 
@@ -94,15 +94,6 @@ func (h *fakeHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"token": token})
 }
 
-func installInMemoryHub(t *testing.T, token string) *fakeHub {
-	t.Helper()
-	resetState(t)
-
-	hub := &fakeHub{token: token}
-	loginEndpoint = newInMemoryServer(t, hub.ServeHTTP)
-	return hub
-}
-
 func newInMemoryServer(t *testing.T, handler http.HandlerFunc) func() string {
 	t.Helper()
 	server := httptest.NewTestServer(t, handler)
@@ -111,15 +102,6 @@ func newInMemoryServer(t *testing.T, handler http.HandlerFunc) func() string {
 	client.Transport = server.Client().Transport
 	httpClient = &client
 	t.Cleanup(func() { httpClient = oldClient })
-	return func() string { return server.URL }
-}
-
-// newServer starts a test server and returns a resolver for its URL, shaped
-// like the [loginEndpoint] it replaces.
-func newServer(t *testing.T, handler http.HandlerFunc) func() string {
-	t.Helper()
-	server := httptest.NewServer(handler)
-	t.Cleanup(server.Close)
 	return func() string { return server.URL }
 }
 

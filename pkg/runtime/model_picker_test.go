@@ -1,8 +1,6 @@
 package runtime
 
 import (
-	"io"
-	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -12,7 +10,6 @@ import (
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/modelpicker"
@@ -53,13 +50,7 @@ func TestModelPickerRecordsOverrideOnSession(t *testing.T) {
 	t.Parallel()
 	picker := modelpicker.New([]string{"chosen"})
 	root := agent.New("root", "", agent.WithModel(&mockProvider{id: "test/root"}), agent.WithToolSets(picker))
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		if c, ok := store.(io.Closer); ok {
-			require.NoError(t, c.Close())
-		}
-	})
+	store := openMemorySQLiteStore(t)
 	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionStore(store), WithModelStore(mockModelStore{}), WithModelSwitcherConfig(&modelcatalog.Config{
 		Models: map[string]latest.ModelConfig{"chosen": {Provider: "openai", Model: "gpt-4o-mini"}}, ProviderRegistry: testProviderRegistry(),
 	}))

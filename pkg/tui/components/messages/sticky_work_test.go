@@ -49,6 +49,7 @@ func stickyFrameMatchesBody(t *testing.T, m *model, header string, wantInset int
 }
 
 func TestStickyWorkInsertedPreviewRowsAndHits(t *testing.T) {
+	t.Parallel()
 	m := stickyFixture(t, 4, "")
 	anchor := m.lineOffsets[1]
 	m.userHasScrolled = true
@@ -77,6 +78,7 @@ func TestStickyWorkInsertedPreviewRowsAndHits(t *testing.T) {
 }
 
 func TestInlineWorkHeaderTakesPrecedenceOverStickyUserMessage(t *testing.T) {
+	t.Parallel()
 	m := stickyFixture(t, 8, strings.Repeat("answer\n\n", 20))
 	m.userHasScrolled = true
 	m.setScrollOffset(m.lineOffsets[1])
@@ -87,6 +89,7 @@ func TestInlineWorkHeaderTakesPrecedenceOverStickyUserMessage(t *testing.T) {
 }
 
 func TestStickyWorkResizeAndBottomReserve(t *testing.T) {
+	t.Parallel()
 	m := stickyFixture(t, 6, strings.Repeat("answer\n\n", 22))
 	m.userHasScrolled = true
 	m.setScrollOffset(m.lineOffsets[2] + 7)
@@ -115,6 +118,7 @@ func TestStickyWorkResizeAndBottomReserve(t *testing.T) {
 }
 
 func TestStickyWorkResponseFoldPreservesReaderAndPageGeometry(t *testing.T) {
+	t.Parallel()
 	m := stickyFixture(t, 8, strings.Repeat("answer\n\n", 25))
 	m.work.blocks[1].SetExpandedImmediately(true)
 	m.invalidateAllItems()
@@ -136,6 +140,7 @@ func TestStickyWorkResponseFoldPreservesReaderAndPageGeometry(t *testing.T) {
 }
 
 func TestStickyWorkReaderStaysOnInertPreviewDuringRepaint(t *testing.T) {
+	t.Parallel()
 	m := stickyFixture(t, 6, strings.Repeat("answer\n\n", 12))
 	m.userHasScrolled = true
 	m.setScrollOffset(m.lineOffsets[1] + 1)
@@ -146,6 +151,7 @@ func TestStickyWorkReaderStaysOnInertPreviewDuringRepaint(t *testing.T) {
 }
 
 func TestStickyWorkKeepsPreviewAfterWheelScroll(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, header string
 		completed    bool
@@ -155,6 +161,7 @@ func TestStickyWorkKeepsPreviewAfterWheelScroll(t *testing.T) {
 		{name: "completed", header: "Work [+]", completed: true, preview: []string{"preview one"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			m := newCompactParityModel(t)
 			m.SetSize(64, 8)
 			m.SetPosition(8, 5)
@@ -215,6 +222,7 @@ func visibleCell(t *testing.T, m *model, frame, marker string) (cell struct{ X, 
 }
 
 func TestCompactWorkPreviewGapBeforeReply(t *testing.T) {
+	t.Parallel()
 	for _, sender := range []string{"root", "other"} {
 		for _, pinned := range []bool{false, true} {
 			mode := "inline"
@@ -222,6 +230,7 @@ func TestCompactWorkPreviewGapBeforeReply(t *testing.T) {
 				mode = "pinned"
 			}
 			t.Run(sender+"/"+mode, func(t *testing.T) {
+				t.Parallel()
 				const first = "firstglyph"
 				const wrapped = "wrappedglyph"
 				const following = "followingglyph"
@@ -291,6 +300,7 @@ func TestCompactWorkPreviewGapBeforeReply(t *testing.T) {
 }
 
 func TestStickyWorkPreviewGapBodyMapping(t *testing.T) {
+	t.Parallel()
 	m := stickyFixture(t, 8, strings.Repeat("answer\n\n", 22))
 	m.userHasScrolled = true
 	for _, tc := range []struct {
@@ -326,6 +336,7 @@ func TestStickyWorkPreviewGapBodyMapping(t *testing.T) {
 }
 
 func TestStickyWorkSelectionKeepsInsetStable(t *testing.T) {
+	t.Parallel()
 	m := stickyFixture(t, 14, strings.Repeat("answer line\n\n", 22))
 	m.userHasScrolled = true
 	m.setScrollOffset(m.lineOffsets[2] + 1)
@@ -343,6 +354,7 @@ func TestStickyWorkSelectionKeepsInsetStable(t *testing.T) {
 }
 
 func TestStickyWorkScrollbarReachesBottomReserve(t *testing.T) {
+	t.Parallel()
 	m := stickyFixture(t, 8, strings.Repeat("answer\n\n", 22))
 	wantBottom := m.totalScrollableHeight() - m.height
 	require.Greater(t, wantBottom, m.totalHeight-m.height, "fixture needs a nonzero sticky bottom reserve")

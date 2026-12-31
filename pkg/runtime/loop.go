@@ -203,9 +203,7 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 	entry := r.registerLiveSessionWithIdleRetry(sess, idleRetryPolicy)
 
 	// Persist the root before tools can append root-owned state.
-	r.persistMetadata(ctx, sess, "session", func(ctx context.Context, store session.Store) error {
-		return store.UpdateSession(ctx, sess)
-	})
+	r.persistSessionStart(ctx, sess, rootStream, resume)
 
 	goroutineStarted = true
 	go func() {
@@ -233,6 +231,12 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	defer r.finishLiveSession(ctx, liveEntry)
 	defer r.toolsets.subscribePlanChanges(sess, sr.sink)()
 	defer r.toolsets.subscribeToolsetEvents(sess, sr.sink)()
+
+	if resume != nil {
+		for _, warning := range resume.warnings {
+			sr.sink.Emit(warning)
+		}
+	}
 
 	ctx, prompt, ok := sr.beginRun(ctx)
 	if !ok {
@@ -966,7 +970,7 @@ func (r *LocalRuntime) afterAnswer(ctx context.Context, t *turn, answer *modelAn
 	// a new turn — the model sees them as fresh input, not a
 	// mid-stream interruption. Each follow-up gets a full
 	// undivided agent turn.
-	if followUp, ok := r.followUpQueue.Dequeue(ctx); ok {
+	if followUp, ok := r.control.dequeueFollowUp(ctx); ok {
 		r.addUserMessage(ctx, sess, followUp, events)
 		text, attached := promptText(followUp.Content, followUp.MultiContent)
 		stop, msg, ctxMsgs := r.hooks.userFollowupSubmit(promptHookContext(ctx, attached), sess, a, text, events)
