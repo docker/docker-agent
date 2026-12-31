@@ -1,6 +1,6 @@
 # Experimental MCP Skills demo
 
-Enable experimental MCP Skills in `~/.config/cagent/config.yaml`:
+Enable experimental MCP Skills in `<config-dir>/config.yaml`:
 
 ```yaml
 settings:

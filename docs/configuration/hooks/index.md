@@ -209,24 +209,48 @@ as an additional invocation at its configured position.
 
 ## Global (user-level) hooks
 
-Global hooks let you apply the same hook configuration to every agent you run. Define them in your user config file at `~/.config/cagent/config.yaml` under `settings.hooks`:
+Global hooks let you apply the same hook configuration to every agent you run. Define them in your user config file at [`<config-dir>`](../directories/index.md)`/config.yaml` under `settings.hooks`:
 
 ```yaml
-# ~/.config/cagent/config.yaml
+# <config-dir>/config.yaml
 settings:
   hooks:
     session_start:
       - type: command
-        command: "~/.config/cagent/hooks/session-start.sh"
+        command: 'CONFIG_FILE="$(docker agent doctor --json | jq -er .user_config.path)" || exit 1; [ -n "$CONFIG_FILE" ] || exit 1; exec "$(dirname "$CONFIG_FILE")/hooks/session-start.sh"'
     pre_compact:
       - type: command
-        command: "~/.config/cagent/hooks/pre-compact.sh"
+        command: 'CONFIG_FILE="$(docker agent doctor --json | jq -er .user_config.path)" || exit 1; [ -n "$CONFIG_FILE" ] || exit 1; exec "$(dirname "$CONFIG_FILE")/hooks/pre-compact.sh"'
     pre_tool_use:
       - matcher: "shell"
         hooks:
           - type: command
-            command: "~/.config/cagent/hooks/check-shell.sh"
+            command: 'CONFIG_FILE="$(docker agent doctor --json | jq -er .user_config.path)" || exit 1; [ -n "$CONFIG_FILE" ] || exit 1; exec "$(dirname "$CONFIG_FILE")/hooks/check-shell.sh"'
 ```
+
+These examples require a POSIX shell and `jq`. Command hooks run under the shell Docker Agent detects for the platform: `$SHELL` or `/bin/sh` on Linux and macOS, and PowerShell (`pwsh.exe` or `powershell.exe`) or, when neither is installed, `cmd.exe` on Windows. The POSIX assignment and `exec` syntax above do not parse under PowerShell or `cmd.exe`, so on Windows use a form for that shell that invokes the script by its quoted path. Under PowerShell, which parses JSON without `jq`:
+
+```yaml
+# <config-dir>/config.yaml
+settings:
+  hooks:
+    session_start:
+      - type: command
+        command: '$c = (docker agent doctor --json | ConvertFrom-Json).user_config.path; if (-not $c) { exit 1 }; & "$(Split-Path -Parent $c)\hooks\session-start.ps1"'
+```
+
+Under `cmd.exe`, which cannot parse the JSON itself, quote the script path directly instead:
+
+```yaml
+# <config-dir>/config.yaml
+settings:
+  hooks:
+    session_start:
+      - type: command
+        command: '"%APPDATA%\cagent\hooks\session-start.cmd"'
+```
+
+If you start Docker Agent with `--config-dir`, pass the same `--config-dir` to `docker agent doctor` in these commands (or set `DOCKER_AGENT_CONFIG_DIR` for both), and replace the default `cmd.exe` path with the one that matches your config directory.
 
 Global hooks use the same schema as agent-level hooks and are additive. If an event is configured in multiple places, all matching hooks run in this order:
 
@@ -239,10 +263,10 @@ Global hooks cannot be suppressed by an individual agent. Use them for user-wide
 
 ### Hook drop-in files (`hooks.d`)
 
-External tools that integrate with Docker Agent (terminal emulators, IDEs, audit or observability sidecars) shouldn't have to rewrite your `config.yaml` to install a hook. Instead, Docker Agent also loads every `*.yaml` / `*.yml` file from the `hooks.d` directory next to your user config (default: `~/.config/cagent/hooks.d/`). Each file is a standalone hooks block with the same schema as the content of `settings.hooks`:
+External tools that integrate with Docker Agent (terminal emulators, IDEs, audit or observability sidecars) shouldn't have to rewrite your `config.yaml` to install a hook. Instead, Docker Agent also loads every `*.yaml` / `*.yml` file from the `hooks.d` directory next to your user config (default: `<config-dir>/hooks.d/`). Each file is a standalone hooks block with the same schema as the content of `settings.hooks`:
 
 ```yaml
-# ~/.config/cagent/hooks.d/50-mytool.yaml
+# <config-dir>/hooks.d/50-mytool.yaml
 session_start:
   - type: command
     command: mytool notify --event session-start

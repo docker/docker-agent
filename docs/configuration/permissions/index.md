@@ -39,8 +39,8 @@ Safety modes can also be declared as **defaults** in YAML, at four scopes:
 
 | Scope | Location | Owner |
 | ----- | -------- | ----- |
-| Alias | `aliases.<name>.safety` in `~/.config/cagent/config.yaml` (or `docker agent alias add ... --safety <mode>`) | User |
-| Global settings | `settings.safety` in `~/.config/cagent/config.yaml` | User |
+| Alias | `aliases.<name>.safety` in [`<config-dir>`](../directories/index.md)`/config.yaml` (or `docker agent alias add ... --safety <mode>`) | User |
+| Global settings | `settings.safety` in `<config-dir>/config.yaml` | User |
 | Per-agent | `agents.<name>.safety` in the agent YAML | Agent author |
 | Config-wide | `runtime.safety` in the agent YAML | Agent author |
 
@@ -84,7 +84,7 @@ Permissions can be defined at two levels:
 | Level | Location | Scope |
 | ----- | -------- | ----- |
 | **Agent-level** | Agent YAML config (`permissions:` section) | Applies to that specific agent config |
-| **Global (user-level)** | `~/.config/cagent/config.yaml` under `settings.permissions` | Applies to every agent you run |
+| **Global (user-level)** | `<config-dir>/config.yaml` under `settings.permissions` | Applies to every agent you run |
 
 Hooks follow the same user-config pattern: agent-level hooks live under `agents.<name>.hooks`, and global hooks live under `settings.hooks`. See [Hooks](../hooks/index.md#global-user-level-hooks).
 
@@ -120,14 +120,14 @@ permissions:
 
 The three lists are evaluated in order `deny` → `allow` → `ask`. An `ask:` entry does not override a matching allow rule; narrow or remove the allow rule where confirmation is required. Team-level asks also yield to the active safety mode as described above.
 
-When an `ask:` pattern is provably shadowed by an `allow:` pattern — an unconditional `*` allow, or an argument-free allow whose tool name matches the ask's tool name — Docker Agent logs a warning at startup naming both patterns, since the ask rule can never prompt. Normal runs discard log output, so the warning is only recorded when you run with `--debug`; it is written to the debug log (`~/.cagent/cagent.debug.log` by default, or the path given with `--log-file`) rather than printed to the terminal. A silent startup therefore does not prove that no rule is shadowed. The check is conservative: it does not report glob ask patterns (other than against a `*` allow) or argument-scoped allow patterns.
+When an `ask:` pattern is provably shadowed by an `allow:` pattern — an unconditional `*` allow, or an argument-free allow whose tool name matches the ask's tool name — Docker Agent logs a warning at startup naming both patterns, since the ask rule can never prompt. Normal runs discard log output, so the warning is only recorded when you run with `--debug`; it is written to the debug log (`<data-dir>/cagent.debug.log` by default, or the path given with `--log-file`) rather than printed to the terminal. A silent startup therefore does not prove that no rule is shadowed. The check is conservative: it does not report glob ask patterns (other than against a `*` allow) or argument-scoped allow patterns.
 
 ## Global Permissions
 
 Global permissions let you enforce rules across **all** agents, regardless of which agent config you run. Define them in your user config file:
 
 ```yaml
-# ~/.config/cagent/config.yaml
+# <config-dir>/config.yaml
 settings:
   permissions:
     deny:

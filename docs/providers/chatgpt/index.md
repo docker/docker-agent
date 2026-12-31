@@ -33,7 +33,7 @@ docker agent setup
 Pick **chatgpt** in the provider list: instead of asking for an API key, the
 wizard opens your browser on the ChatGPT sign-in page and stores the
 resulting OAuth credential in the Docker Agent config directory
-(`~/.config/cagent/chatgpt-auth.json`, owner-only permissions). The access
+([`<config-dir>`](../../configuration/directories/index.md)`/chatgpt-auth.json`, owner-only permissions). The access
 token is refreshed automatically; you only need to sign in again if the
 refresh token is revoked.
 
@@ -59,7 +59,7 @@ during `--record` or cassette replay, and in the lean TUI.
 
 To sign out locally during a TUI session, run `/logout` (or `/logout chatgpt`)
 and confirm (`y`) to remove `chatgpt-auth.json` from your active Docker Agent
-config directory (`~/.config/cagent/chatgpt-auth.json` by default). Sign-out
+config directory (`<config-dir>/chatgpt-auth.json`). Sign-out
 affects all tabs and sessions sharing that config directory, is local-only (it
 does not sign out your browser or revoke tokens with OpenAI), and leaves any
 explicit `CHATGPT_OAUTH_TOKEN` or custom model `token_key` intact. Stop older
@@ -76,7 +76,14 @@ Related commands:
 
 ```bash
 docker agent doctor                        # the chatgpt row shows the credential state
+
+# sign out (remove the stored sign-in); stop if the config path cannot be resolved
+CONFIG_FILE="$(docker agent doctor --json | jq -er .user_config.path)" || exit 1
+[ -n "$CONFIG_FILE" ] || exit 1
+rm "$(dirname "$CONFIG_FILE")/chatgpt-auth.json"
 ```
+
+If you start Docker Agent with `--config-dir`, pass the same `--config-dir` to `docker agent doctor` in the command above.
 
 ## Configuration
 

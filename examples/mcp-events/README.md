@@ -33,7 +33,7 @@ server is unauthenticated; keep it bound to loopback for local use.
 ## Opt in
 
 MCP Events is disabled by default. Enable it globally in your user settings
-(`~/.config/cagent/config.yaml`):
+(`<config-dir>/config.yaml`):
 
 ```yaml
 settings:

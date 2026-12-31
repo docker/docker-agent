@@ -227,7 +227,7 @@ Append-only outputs such as CLI `--exec` and ACP thought chunks cannot retract b
 
 An external UI can use [MCP Apps (2026-01-26)](https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx) over the native API. Docker Agent owns the MCP connections and approval policy. Your UI renders the apps. For in-process hosts, see the [Go SDK](../../guides/go-sdk/index.md#experimental-mcp-apps).
 
-Enable the extension in `~/.config/cagent/config.yaml` on the server:
+Enable the extension in `<config-dir>/config.yaml` on the server:
 
 ```yaml
 settings:
