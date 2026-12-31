@@ -45,6 +45,9 @@ models:
     model: deepseek-v4.1-flash-1214
     context_window: 1000000
     max_tokens: 16384
+    capabilities:
+      image: true # this model reads images
+    bypass_models_gateway: true # connect directly with OAKLM_API_KEY
 
 agents:
   root:
@@ -52,6 +55,13 @@ agents:
     description: Assistant using OakLM
     instruction: You are a helpful assistant.
 ```
+
+The URL and the key on this page describe a direct connection. When a Docker
+Agent models gateway is configured (`--models-gateway` or
+`DOCKER_AGENT_MODELS_GATEWAY`), the built-in alias routes through that gateway
+instead, also with the inline syntax. Set `bypass_models_gateway: true` on a
+named model, as above, to connect directly with your OakLM key. See
+[Gateway Bypass](../../configuration/models/index.md#gateway-bypass).
 
 Because OakLM is not in the `models.dev` catalog yet, Docker Agent cannot infer
 a model's context window automatically. Use a named model with an explicit
@@ -75,8 +85,13 @@ Use an ID from the response unchanged as the `model` value, for example
 [model page](https://oaklm.com/models) lists all of them.
 
 Docker Agent does not import context limits or attachment capabilities for
-OakLM models. Most OakLM models read images, but Docker Agent drops image and
-PDF attachments for them, with a warning logged once per model.
+OakLM models. By default it treats them as text-only and drops attachments, with
+a warning logged once per model. Most OakLM models read images, and the
+[model page](https://oaklm.com/models) names the ones that do not. For a model
+that does, set `capabilities: {image: true}` on the named model, as above, to
+keep image attachments. Leave `pdf` off, because the API does not accept PDF
+files. See
+[Attachment Capability Overrides](../../configuration/models/index.md#attachment-capability-overrides).
 
 ## How It Works
 

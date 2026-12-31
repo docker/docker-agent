@@ -6,6 +6,8 @@ models:
     model: deepseek-v4.1-flash-1214
     context_window: 1000000
     max_tokens: 16384
+    capabilities:
+      image: true
 
 agents:
   root:
