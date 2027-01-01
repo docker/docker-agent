@@ -32,11 +32,18 @@ var (
 	cacheDirOverride  override
 	configDirOverride override
 	dataDirOverride   override
+	readOnly          atomic.Bool
 )
 
 func SetCacheDir(dir string)  { cacheDirOverride.set(dir) }
 func SetConfigDir(dir string) { configDirOverride.set(dir) }
 func SetDataDir(dir string)   { dataDirOverride.set(dir) }
+
+// SetReadOnly switches the state roots to read-only (or back to writable).
+func SetReadOnly(v bool) { readOnly.Store(v) }
+
+// ReadOnly reports whether [SetReadOnly] put the state roots in read-only mode.
+func ReadOnly() bool { return readOnly.Load() }
 
 func SetRoot(root string) {
 	if root == "" {

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/crane"
@@ -50,6 +51,44 @@ var ErrReadOnly = errors.New("content store is read-only")
 // Store manages the local content store for artifacts
 type Store struct {
 	baseDir string
+	// scratch marks a store in a temporary directory. It may write while
+	// [paths.ReadOnly] is set because it never touches the selected state root.
+	scratch bool
+}
+
+// readOnlyScratch is the temporary content store of a read-only run: it holds
+// artifacts pulled from a registry so exempt commands (doctor) can read a
+// freshly pulled image without writing the selected data root.
+var readOnlyScratch struct {
+	mu  sync.Mutex
+	dir string
+}
+
+// ReadOnlyScratchStore returns a content store in a temporary directory for
+// artifacts pulled while the selected state roots are read-only. The directory
+// is created on first use and removed by [CleanupReadOnlyScratch].
+func ReadOnlyScratchStore() (*Store, error) {
+	readOnlyScratch.mu.Lock()
+	defer readOnlyScratch.mu.Unlock()
+	if readOnlyScratch.dir == "" {
+		dir, err := os.MkdirTemp("", "cagent-content-")
+		if err != nil {
+			return nil, fmt.Errorf("creating temporary content store: %w", err)
+		}
+		readOnlyScratch.dir = dir
+	}
+	return &Store{baseDir: readOnlyScratch.dir, scratch: true}, nil
+}
+
+// CleanupReadOnlyScratch removes the temporary content store directory, if one
+// was created. It runs when a read-only command exits.
+func CleanupReadOnlyScratch() {
+	readOnlyScratch.mu.Lock()
+	defer readOnlyScratch.mu.Unlock()
+	if readOnlyScratch.dir != "" {
+		_ = os.RemoveAll(readOnlyScratch.dir)
+		readOnlyScratch.dir = ""
+	}
 }
 
 // ArtifactMetadata contains metadata about stored artifacts
@@ -99,7 +138,7 @@ func digestFilename(digest, ext string) string {
 
 // StoreArtifact stores an artifact with the given reference and returns its digest
 func (s *Store) StoreArtifact(img v1.Image, reference string) (string, error) {
-	if paths.ReadOnly() {
+	if paths.ReadOnly() && !s.scratch {
 		return "", ErrReadOnly
 	}
 	digest, err := img.Digest()
@@ -280,7 +319,7 @@ func (s *Store) ListArtifacts() ([]ArtifactMetadata, error) {
 
 // DeleteArtifact removes an artifact from the store
 func (s *Store) DeleteArtifact(identifier string) error {
-	if paths.ReadOnly() {
+	if paths.ReadOnly() && !s.scratch {
 		return ErrReadOnly
 	}
 	digest, err := s.resolveIdentifier(identifier)

@@ -3,17 +3,22 @@ package root
 import (
 	"bytes"
 	"io"
+	"log"
 	"log/slog"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/google/go-containerregistry/pkg/crane"
+	testregistry "github.com/google/go-containerregistry/pkg/registry"
 	"github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/static"
+	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -287,7 +292,7 @@ func TestAllowsUnsettledState(t *testing.T) {
 	assert.False(t, allowsUnsettledState(&cobra.Command{Use: "run"}))
 }
 
-func runRootCommandWithOutput(t *testing.T, args ...string) (stdout, stderr string, err error) {
+func runRootCommandWithOutput(t *testing.T, args ...string) (string, error) {
 	t.Helper()
 	var out, errOut bytes.Buffer
 	root := NewRootCmd()
@@ -295,8 +300,23 @@ func runRootCommandWithOutput(t *testing.T, args ...string) (stdout, stderr stri
 	root.SetOut(&out)
 	root.SetErr(&errOut)
 	root.SetArgs(args)
-	err = root.Execute()
-	return out.String(), errOut.String(), err
+	err := root.Execute()
+	return out.String(), err
+}
+
+// assertDirContainsOnly checks that dir holds exactly the named entries, so a
+// test can prove a read-only run added nothing to the selected root. Data and
+// cache are the same directory on Windows, so callers compare them explicitly
+// instead of assuming separate roots exist.
+func assertDirContainsOnly(t *testing.T, dir string, want ...string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	assert.Equal(t, want, names)
 }
 
 // storeCachedAgent stores an agent config as an OCI artifact in the content
@@ -330,11 +350,18 @@ func TestRootCommand_ThemeCompletionReadsSelectedDataDir(t *testing.T) {
 	dataDir := t.TempDir()
 	themes := filepath.Join(dataDir, "themes")
 	require.NoError(t, os.MkdirAll(themes, 0o700))
-	require.NoError(t, os.WriteFile(filepath.Join(themes, "solarized.yaml"), []byte("name: solarized\n"), 0o600))
+	// A name no built-in theme has, so a match can only come from the
+	// selected data directory.
+	const theme = "installed-theme-7f3a"
+	require.NoError(t, os.WriteFile(filepath.Join(themes, theme+".yaml"), []byte("name: "+theme+"\n"), 0o600))
 
-	stdout, _, err := runRootCommandWithOutput(t, "__complete", "run", "--data-dir", dataDir, "--theme", "")
+	// Cobra does not parse the root flags for __complete, so --data-dir is not
+	// applied there; the root pre-run still reads DOCKER_AGENT_DATA_DIR.
+	t.Setenv(envDataDir, dataDir)
+
+	stdout, err := runRootCommandWithOutput(t, "__complete", "run", "--theme", "")
 	require.NoError(t, err)
-	assert.Contains(t, stdout, "solarized")
+	assert.Contains(t, stdout, theme)
 
 	wantConfig, _, wantCache := testutil.DefaultDirs(runtime.GOOS, home)
 	assert.NoDirExists(t, wantConfig)
@@ -346,7 +373,7 @@ func TestRootCommand_ExemptDoctorReadsCachedDigestAgent(t *testing.T) {
 	isolateRootState(t, home)
 	t.Setenv("TELEMETRY_ENABLED", "true")
 
-	_, dataDir, _ := testutil.DefaultDirs(runtime.GOOS, home)
+	wantConfig, dataDir, wantCache := testutil.DefaultDirs(runtime.GOOS, home)
 	require.NoError(t, os.MkdirAll(dataDir, 0o700))
 	digestRef := storeCachedAgent(t, dataDir, "registry.example.com/team/agent:latest", `
 agents:
@@ -355,22 +382,53 @@ agents:
     instruction: cached offline agent
 `)
 
-	stdout, _, err := runRootCommandWithOutput(t, "doctor", digestRef, "--json")
+	stdout, err := runRootCommandWithOutput(t, "doctor", digestRef, "--json")
 	if err != nil {
 		assert.NotContains(t, err.Error(), "initializing state directories")
 	}
 	assert.Contains(t, stdout, digestRef)
 
-	wantConfig, _, wantCache := testutil.DefaultDirs(runtime.GOOS, home)
 	assert.NoDirExists(t, wantConfig)
-	assert.NoDirExists(t, wantCache)
-	entries, readErr := os.ReadDir(dataDir)
-	require.NoError(t, readErr)
-	var names []string
-	for _, entry := range entries {
-		names = append(names, entry.Name())
+	assertDirContainsOnly(t, dataDir, "store")
+	if wantCache != dataDir {
+		assert.NoDirExists(t, wantCache, "doctor must not create the cache root")
 	}
-	assert.Equal(t, []string{"store"}, names, "doctor must read the selected store without writing other state")
+}
+
+func TestRootCommand_ExemptDoctorPullsUncachedRegistryAgent(t *testing.T) {
+	home := t.TempDir()
+	isolateRootState(t, home)
+	t.Setenv("TELEMETRY_ENABLED", "true")
+
+	server := httptest.NewServer(testregistry.New(testregistry.Logger(log.New(io.Discard, "", 0))))
+	t.Cleanup(server.Close)
+	ref := strings.TrimPrefix(server.URL, "http://") + "/team/fresh:v1"
+
+	layer := static.NewLayer([]byte(`
+agents:
+  root:
+    model: openai/gpt-5
+    instruction: freshly pulled agent
+`), types.OCIUncompressedLayer)
+	img, err := mutate.AppendLayers(empty.Image, layer)
+	require.NoError(t, err)
+	img = mutate.Annotations(img, map[string]string{"io.docker.agent.version": "test"}).(v1.Image)
+	require.NoError(t, crane.Push(img, ref, crane.Insecure))
+
+	wantConfig, wantData, wantCache := testutil.DefaultDirs(runtime.GOOS, home)
+	require.NoDirExists(t, wantData, "the registry agent must not be cached before the run")
+
+	stdout, err := runRootCommandWithOutput(t, "doctor", ref, "--json")
+	if err != nil {
+		assert.NotContains(t, err.Error(), "initializing state directories")
+	}
+	assert.Contains(t, stdout, ref, "doctor must diagnose the freshly pulled agent")
+
+	assert.NoDirExists(t, wantConfig)
+	assert.NoDirExists(t, wantData, "a read-only pull must not write the selected data root")
+	if wantCache != wantData {
+		assert.NoDirExists(t, wantCache)
+	}
 }
 
 func TestRootCommand_ExemptDoctorLeavesRootsUntouchedWithoutTempDir(t *testing.T) {
@@ -378,7 +436,7 @@ func TestRootCommand_ExemptDoctorLeavesRootsUntouchedWithoutTempDir(t *testing.T
 	isolateRootState(t, home)
 	t.Setenv("TELEMETRY_ENABLED", "true")
 
-	_, dataDir, _ := testutil.DefaultDirs(runtime.GOOS, home)
+	wantConfig, dataDir, wantCache := testutil.DefaultDirs(runtime.GOOS, home)
 	require.NoError(t, os.MkdirAll(dataDir, 0o700))
 	digestRef := storeCachedAgent(t, dataDir, "registry.example.com/team/offline:latest", `
 agents:
@@ -393,22 +451,17 @@ agents:
 	require.NoError(t, os.WriteFile(blocker, nil, 0o600))
 	t.Setenv("TMPDIR", blocker)
 
-	stdout, _, err := runRootCommandWithOutput(t, "doctor", digestRef, "--json")
+	stdout, err := runRootCommandWithOutput(t, "doctor", digestRef, "--json")
 	if err != nil {
 		assert.NotContains(t, err.Error(), "initializing state directories")
 	}
 	assert.Contains(t, stdout, digestRef)
 
-	wantConfig, _, wantCache := testutil.DefaultDirs(runtime.GOOS, home)
 	assert.NoDirExists(t, wantConfig)
-	assert.NoDirExists(t, wantCache)
-	entries, readErr := os.ReadDir(dataDir)
-	require.NoError(t, readErr)
-	var names []string
-	for _, entry := range entries {
-		names = append(names, entry.Name())
+	assertDirContainsOnly(t, dataDir, "store")
+	if wantCache != dataDir {
+		assert.NoDirExists(t, wantCache, "doctor must not create the cache root")
 	}
-	assert.Equal(t, []string{"store"}, names, "selected roots must stay untouched")
 }
 
 func TestRootCommand_ExemptCommandHonoursExplicitLogFile(t *testing.T) {

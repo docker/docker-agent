@@ -17,6 +17,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/docker/docker-agent/pkg/codingharness"
+	"github.com/docker/docker-agent/pkg/content"
 	"github.com/docker/docker-agent/pkg/feedback"
 	"github.com/docker/docker-agent/pkg/logging"
 	pathx "github.com/docker/docker-agent/pkg/path"
@@ -271,11 +272,13 @@ func (f *rootFlags) cleanup() {
 // kept intact, so completion and doctor still see installed themes and
 // cached agents.
 func (f *rootFlags) prepareReadOnlyRoots() {
+	content.CleanupReadOnlyScratch()
 	paths.SetReadOnly(true)
 	previous, had := os.LookupEnv("TELEMETRY_ENABLED")
 	_ = os.Setenv("TELEMETRY_ENABLED", "false")
 	f.readOnlyCleanup = func() {
 		paths.SetReadOnly(false)
+		content.CleanupReadOnlyScratch()
 		if had {
 			_ = os.Setenv("TELEMETRY_ENABLED", previous)
 		} else {

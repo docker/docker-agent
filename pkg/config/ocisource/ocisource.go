@@ -14,6 +14,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/content"
 	"github.com/docker/docker-agent/pkg/memoize"
+	"github.com/docker/docker-agent/pkg/paths"
 	"github.com/docker/docker-agent/pkg/protect"
 	"github.com/docker/docker-agent/pkg/remote"
 )
@@ -147,17 +148,25 @@ func (a ociSource) read(ctx context.Context) (data []byte, degraded bool, err er
 		return nil, false, fmt.Errorf("normalizing OCI reference %s: %w", a.reference, err)
 	}
 
+	stores := readStores(store)
+
 	// For digest references, the content is immutable. If we already have
 	// the artifact locally, serve it directly without any network call.
 	if remote.IsDigestReference(a.reference) {
-		if data, loadErr := a.loadArtifact(store, storeKey); loadErr == nil {
+		if data, loadErr := a.loadArtifactFrom(stores, storeKey); loadErr == nil {
 			slog.DebugContext(ctx, "Serving digest-pinned OCI artifact from cache", "ref", a.reference)
 			return data, false, nil
 		}
 	}
 
 	// Check whether we have a local copy to fall back on.
-	hasLocal := hasLocalArtifact(store, storeKey)
+	hasLocal := false
+	for _, s := range stores {
+		if hasLocalArtifact(s, storeKey) {
+			hasLocal = true
+			break
+		}
+	}
 
 	// Pull from registry (checks remote digest, skips download if unchanged).
 	if _, pullErr := pullOCIArtifact(ctx, a.reference, false); pullErr != nil {
@@ -170,7 +179,7 @@ func (a ociSource) read(ctx context.Context) (data []byte, degraded bool, err er
 	}
 
 	// Try loading from store.
-	data, err = a.loadArtifact(store, storeKey)
+	data, err = a.loadArtifactFrom(stores, storeKey)
 	if err == nil {
 		return data, degraded, nil
 	}
@@ -185,11 +194,48 @@ func (a ociSource) read(ctx context.Context) (data []byte, degraded bool, err er
 		return nil, false, fmt.Errorf("failed to force re-pull OCI image %s: %w", a.reference, pullErr)
 	}
 
-	data, err = a.loadArtifact(store, storeKey)
+	data, err = a.loadArtifactFrom(stores, storeKey)
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to load agent from OCI source %s: %w", a.reference, err)
 	}
 	return data, false, nil
+}
+
+// readStores returns the content stores to consult for artifact data. In
+// read-only mode the temporary store comes first: it holds an artifact pulled
+// from the registry during this run, which must win over an older copy of the
+// tag in the selected store.
+func readStores(store *content.Store) []*content.Store {
+	if !paths.ReadOnly() {
+		return []*content.Store{store}
+	}
+	scratch, err := content.ReadOnlyScratchStore()
+	if err != nil {
+		slog.Debug("No temporary content store for read-only mode", "error", err)
+		return []*content.Store{store}
+	}
+	return []*content.Store{scratch, store}
+}
+
+// loadArtifactFrom returns the artifact from the first store that has it. An
+// artifact missing from one store is not corruption if another store has it.
+func (a ociSource) loadArtifactFrom(stores []*content.Store, storeKey string) ([]byte, error) {
+	corrupted := false
+	var lastErr error
+	for _, store := range stores {
+		data, err := a.loadArtifact(store, storeKey)
+		if err == nil {
+			return data, nil
+		}
+		if errors.Is(err, content.ErrStoreCorrupted) {
+			corrupted = true
+		}
+		lastErr = err
+	}
+	if corrupted || lastErr == nil {
+		return nil, fmt.Errorf("loading artifact %s: %w", storeKey, content.ErrStoreCorrupted)
+	}
+	return nil, lastErr
 }
 
 // loadArtifact reads the agent YAML from the content store and, when a
