@@ -350,6 +350,25 @@ var (
 	errBatchStoppedByHook  = errors.New("tool batch stopped by post_tool_use hook")
 )
 
+// batchDoneError is the cancellation cause of a batch whose calls have all returned.
+type batchDoneError struct {
+	parent context.Context //nolint:containedctx // lets work started by a call follow the run instead
+}
+
+func (*batchDoneError) Error() string { return "tool batch done" }
+
+// Is keeps the cause a cancellation for callers that return context.Cause.
+func (*batchDoneError) Is(target error) bool { return target == context.Canceled }
+
+// AfterBatch returns the context a batch ran under when ctx ended only because
+// that batch is done, and nil when ctx is live or was really canceled.
+func AfterBatch(ctx context.Context) context.Context {
+	if done, ok := errors.AsType[*batchDoneError](context.Cause(ctx)); ok {
+		return done.parent
+	}
+	return nil
+}
+
 // Process runs every tool call in calls, emitting events through em. Calls in
 // the same model batch are independent and execute in parallel; interactive
 // confirmations are still serialized because resume decisions are not keyed by
@@ -371,7 +390,7 @@ func (d *Dispatcher) Process(ctx context.Context, sess *session.Session, calls [
 	}
 
 	batchCtx, cancelBatch := context.WithCancelCause(ctx)
-	defer cancelBatch(nil)
+	defer cancelBatch(&batchDoneError{parent: ctx})
 
 	var stopOnce sync.Once
 	run := func(tc tools.ToolCall) CallOutcome {

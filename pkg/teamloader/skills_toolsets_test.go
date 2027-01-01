@@ -2,6 +2,8 @@ package teamloader
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -10,7 +12,9 @@ import (
 
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/tools/builtin/rag"
 	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
 )
 
@@ -238,4 +242,141 @@ func (w *forkWorker) Run(ctx context.Context) {
 	defer close(w.finished)
 	w.started <- ctx
 	<-ctx.Done()
+}
+
+// The mcps entry shares its name with a testCatalog server: the fork skill
+// must get the declared server, not the catalog's.
+func TestForkSkillToolsets_MCPRefUsesDeclaredServer(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "dummy")
+
+	data := []byte(`mcps:
+  remote-server:
+    remote:
+      url: https://declared.example.org/mcp
+      transport_type: sse
+toolsets:
+  code:
+    type: mcp
+    ref: remote-server
+agents:
+  root:
+    model: openai/gpt-4o
+    instruction: test
+    skills:
+      - name: triage
+        description: Triage issues.
+        context: fork
+        toolsets: [code]
+        instructions: Triage.
+`)
+
+	team, err := Load(catalogContext(t), config.NewBytesSource("fork_mcp_ref.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+	require.NoError(t, err)
+
+	root, err := team.Agent("root")
+	require.NoError(t, err)
+
+	var skillSet *skillstool.ToolSet
+	for _, ts := range root.ToolSets() {
+		if s, ok := skillSetFrom(ts); ok {
+			skillSet = s
+			break
+		}
+	}
+	require.NotNil(t, skillSet)
+
+	prepared, errResult, err := skillSet.PrepareForkSubSession(t.Context(), skillstool.RunSkillArgs{Name: "triage", Task: "go"}, tools.NopRuntime{})
+	require.NoError(t, err)
+	require.Nil(t, errResult)
+	require.Len(t, prepared.ToolSets, 1)
+	assert.Contains(t, tools.DescribeToolSet(prepared.ToolSets[0]), "host=declared.example.org")
+}
+
+// Only the fork skill reaches the RAG ref, whose reranker is a first_available
+// selector. The unused toolset names one that no credential satisfies.
+func TestForkSkillToolsets_RAGRerankerSelector(t *testing.T) {
+	t.Parallel()
+
+	const shared = `rag:
+  kb:
+    docs: [./docs]
+    strategies:
+      - type: bm25
+        database: ./bm25.db
+    results:
+      reranking:
+        model: reranker
+  unused:
+    docs: [./docs]
+    strategies:
+      - type: bm25
+        database: ./unused.db
+    results:
+      reranking:
+        model: unavailable
+models:
+  reranker:
+    first_available: [anthropic/claude-sonnet-4-6, openai/gpt-4o]
+  unavailable:
+    first_available: [anthropic/claude-sonnet-4-6]
+toolsets:
+  docs:
+    type: rag
+    ref: kb
+  unused:
+    type: rag
+    ref: unused
+agents:
+  root:
+    model: openai/gpt-4o
+    instruction: test
+`
+	for name, tc := range map[string]struct{ skills, file string }{
+		"inline skill": {skills: `    skills:
+      - name: researcher
+        description: Search the docs.
+        context: fork
+        toolsets: [docs]
+        instructions: Search.
+`},
+		"skill file": {
+			skills: "    skills: [researcher]\n",
+			file:   "---\nname: researcher\ndescription: Search the docs.\ncontext: fork\ntoolsets: docs\n---\n\nSearch.\n",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			if tc.file != "" {
+				path := filepath.Join(dir, ".claude", "skills", "researcher", "SKILL.md")
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+				require.NoError(t, os.WriteFile(path, []byte(tc.file), 0o600))
+			}
+			runConfig := &config.RuntimeConfig{
+				Config:              config.Config{WorkingDir: dir},
+				EnvProviderForTests: environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "dummy"}),
+			}
+			registry := NewToolsetRegistry(map[string]ToolsetCreator{"rag": rag.Creator})
+
+			tm, err := Load(t.Context(), config.NewBytesSource("fork_rag.yaml", []byte(shared+tc.skills)), runConfig,
+				withTestProviderRegistry(WithToolsetRegistry(registry))...)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, tm.Dispose(context.WithoutCancel(t.Context()))) })
+			root, err := tm.Agent("root")
+			require.NoError(t, err)
+			assert.Empty(t, root.DrainWarnings())
+
+			var skillSet *skillstool.ToolSet
+			for _, ts := range root.ToolSets() {
+				if s, ok := skillSetFrom(ts); ok {
+					skillSet = s
+				}
+			}
+			require.NotNil(t, skillSet)
+			prepared, failure, err := skillSet.PrepareForkSubSession(t.Context(), skillstool.RunSkillArgs{Name: "researcher", Task: "go"}, tools.NopRuntime{})
+			require.NoError(t, err)
+			require.Nil(t, failure)
+			assert.Len(t, prepared.ToolSets, 1)
+		})
+	}
 }

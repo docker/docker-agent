@@ -68,6 +68,12 @@ func createToolSet(ctx context.Context, toolset latest.Toolset, runConfig *confi
 
 	switch {
 	case toolset.Ref != "":
+		// A bare name is an unresolved `mcps:` reference: looking it up in the
+		// catalog could silently select a different server.
+		if !strings.HasPrefix(toolset.Ref, "docker:") {
+			return nil, fmt.Errorf("unresolved MCP ref %q: catalog servers must use the docker: prefix (e.g., 'docker:context7')", toolset.Ref)
+		}
+
 		mcpServerName := gateway.ParseServerRef(toolset.Ref)
 		serverSpec, err := gateway.ServerSpec(ctx, mcpServerName)
 		if err != nil {

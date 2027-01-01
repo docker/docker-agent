@@ -374,7 +374,7 @@ An `mcps` entry accepts every field a regular `type: mcp` toolset accepts (comma
 
 The top-level `toolsets:` map defines named toolset configurations that agents can reference by name through `use_toolsets:`. This avoids repeating the same toolset definition across multiple agents — the same pattern as `mcps:` for MCP servers and `commands:` / `skills:` for reusable prompt groups.
 
-Any toolset type is supported, including ones that reference MCP or RAG definitions. Shared toolsets are resolved before the MCP/RAG pass, so they can contain `{type: mcp, ref: <name>}` references.
+Any toolset type is supported, including ones that reference MCP or RAG definitions. Shared toolsets are resolved before the MCP/RAG pass, so they can contain `{type: mcp, ref: <name>}` references. These references resolve the same way whether the toolset is used by an agent or by a [fork skill](../../features/skills/index.md#scoping-a-fork-skills-tools), and one that matches no definition is a load-time error, even if nothing uses the toolset.
 
 ```yaml
 toolsets:

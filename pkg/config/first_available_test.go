@@ -613,3 +613,102 @@ func TestResolveFirstAvailableModels_InteractiveLoginComesAfterAvailableCandidat
 		})
 	}
 }
+
+func TestResolveFirstAvailableModels_SkillToolsets(t *testing.T) {
+	t.Parallel()
+
+	rag := func(model string) latest.Toolset {
+		return latest.Toolset{Type: "rag", RAGConfig: &latest.RAGConfig{
+			Results: latest.RAGResultsConfig{Reranking: &latest.RAGRerankingConfig{Model: model}},
+		}}
+	}
+	newConfig := func(skills latest.SkillsConfig) *latest.Config {
+		return &latest.Config{
+			Agents: []latest.AgentConfig{{Name: "root", Model: "dmr/ai/qwen3", Skills: skills}},
+			Toolsets: map[string]latest.Toolset{
+				"docs":  rag("available"),
+				"other": rag("unavailable"),
+				"fetch": {Type: "fetch", Model: "override"},
+			},
+			Models: map[string]latest.ModelConfig{
+				"available":   {FirstAvailable: []string{"anthropic/claude-sonnet-4-6", "openai/gpt-5"}},
+				"override":    {FirstAvailable: []string{"openai/gpt-5"}},
+				"unavailable": {FirstAvailable: []string{"anthropic/claude-sonnet-4-6"}},
+			},
+		}
+	}
+	fork := func(toolsets ...string) latest.SkillsConfig {
+		return latest.SkillsConfig{Inline: []latest.InlineSkill{{Name: "s", Context: "fork", Toolsets: toolsets}}}
+	}
+	env := environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"})
+
+	for name, tc := range map[string]struct {
+		skills   latest.SkillsConfig
+		resolved []string
+	}{
+		"no skill":          {},
+		"inline fork skill": {skills: fork("docs", "fetch"), resolved: []string{"available", "override"}},
+		"discovered skills": {
+			skills:   latest.SkillsConfig{Sources: []string{latest.SkillSourceLocal}},
+			resolved: []string{"available", "override"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg := newConfig(tc.skills)
+			require.NoError(t, ResolveFirstAvailableModels(t.Context(), cfg, "", env))
+			var resolved []string
+			for _, model := range []string{"available", "override", "unavailable"} {
+				if m := cfg.Models[model]; !m.IsFirstAvailable() {
+					assert.Equal(t, "openai", m.Provider)
+					resolved = append(resolved, model)
+				}
+			}
+			assert.Equal(t, tc.resolved, resolved)
+		})
+	}
+
+	require.Error(t, ResolveFirstAvailableModels(t.Context(), newConfig(fork("other")), "", env),
+		"a toolset the config is known to use reports its missing credentials")
+}
+
+// A discovered skill's toolset and the agent may name the same selector, which
+// can be resolved only once.
+func TestResolveFirstAvailableModels_SkillToolsetSharesAgentSelector(t *testing.T) {
+	t.Parallel()
+
+	newConfig := func(primary latest.ModelConfig) *latest.Config {
+		primary.Provider, primary.Model = "dmr", "ai/qwen3"
+		return &latest.Config{
+			Agents: []latest.AgentConfig{{
+				Name: "root", Model: "primary",
+				Skills: latest.SkillsConfig{Sources: []string{latest.SkillSourceLocal}},
+			}},
+			Toolsets: map[string]latest.Toolset{
+				"docs": {Type: "rag", RAGConfig: &latest.RAGConfig{
+					Results: latest.RAGResultsConfig{Reranking: &latest.RAGRerankingConfig{Model: "shared"}},
+				}},
+			},
+			Models: map[string]latest.ModelConfig{
+				"primary": primary,
+				"shared":  {FirstAvailable: []string{"anthropic/claude-sonnet-4-6", "openai/gpt-5"}},
+			},
+		}
+	}
+
+	for name, primary := range map[string]latest.ModelConfig{
+		"compaction": {CompactionModel: "shared"},
+		"title":      {TitleModel: "shared"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg := newConfig(primary)
+			env := environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"})
+			require.NoError(t, ResolveFirstAvailableModels(t.Context(), cfg, "", env))
+			assert.Equal(t, "openai", cfg.Models["shared"].Provider)
+
+			err := ResolveFirstAvailableModels(t.Context(), newConfig(primary), "", environment.NewMapEnvProvider(nil))
+			require.ErrorContains(t, err, "ANTHROPIC_API_KEY", "a selector the agent needs still reports its missing credentials")
+		})
+	}
+}

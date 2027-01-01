@@ -42,6 +42,8 @@ type streamRun struct {
 	liveEntry         *liveSessionEntry
 	resume            *checkpoint
 	events            chan Event
+	late              *lateEvents
+	lifetime          *runLifetime
 	releaseRootStream func()
 	streamID          string
 	sink              EventSink
@@ -111,6 +113,7 @@ func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, 
 	} else if !sess.IsSubSession() || r.delegation.isolatedWorktree || r.team != r.root().team {
 		ctx = withConfiguredModelAgents(ctx, nil)
 	}
+	ctx, lifetime := withRunLifetime(ctx, r, sess)
 
 	return ctx, &streamRun{
 		r:                 r,
@@ -118,6 +121,8 @@ func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, 
 		liveEntry:         liveEntry,
 		resume:            resume,
 		events:            events,
+		late:              newLateEvents(events),
+		lifetime:          lifetime,
 		releaseRootStream: releaseRootStream,
 		streamID:          streamID,
 		sink:              sink,
@@ -138,11 +143,14 @@ func (sr *streamRun) teardown(ctx context.Context, crash any) {
 			sr.streamReason = sr.r.stopUnrecorded(ctx, sr.sess, sr.r.resolveSessionAgent(sr.sess), err, sr.sink)
 		}
 	}
+	sr.lifetime.end(ctx)
 	spanReason := sr.streamReason
 	if crash != nil {
 		spanReason = turnEndReasonError
 	}
 	sr.ar.finish(spanReason, sr.finishReason)
+	// StreamStopped must stay the last event, even while session_end hooks run.
+	sr.late.close()
 	sr.r.finalizeEventChannel(
 		trace.ContextWithSpan(ctx, sr.sessionSpan),
 		sr.sess,
@@ -283,10 +291,19 @@ func (sr *streamRun) emitInitialBudget() {
 }
 
 func (sr *streamRun) withHandlerScope(ctx context.Context) context.Context {
+	parent, _ := tools.HandlerScopeFrom(ctx)
 	return tools.WithHandlerScope(ctx, tools.HandlerScope{
 		Elicitation: sr.r.elicitationHandler,
+		// A sign-in may outlive this stream: the nearest open one reports it.
 		OAuthSuccess: func() {
-			sr.sink.Emit(Authorization(tools.ElicitationActionAccept, sr.r.resolveSessionAgent(sr.sess).Name()))
+			ev := Authorization(tools.ElicitationActionAccept, sr.r.resolveSessionAgent(sr.sess).Name())
+			switch {
+			case sr.late.send(ev):
+			case parent.OAuthSuccess != nil:
+				parent.OAuthSuccess()
+			default:
+				sr.r.delegation.emitEvent(context.WithoutCancel(ctx), ev)
+			}
 		},
 	})
 }

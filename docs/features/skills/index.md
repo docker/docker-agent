@@ -351,6 +351,13 @@ by name. The referenced toolsets are exposed in the sub-session **in
 addition to** the inherited tools, and they bypass the `allowed_tools`
 filter (the skill explicitly asked for them).
 
+When a referenced toolset and an inherited one both provide a tool with the
+same name, the skill's version is used. A toolset that takes more than 30
+seconds to start (e.g. a RAG source being indexed, or an MCP server waiting
+for you to sign in) is skipped until it is ready; it keeps starting in the
+background, and a warning names it. You can still sign in after the agent has
+answered. Canceling the run, or closing the session, cancels a pending sign-in.
+
 ```yaml
 toolsets:
   web:
