@@ -52,6 +52,7 @@ Use this table to find a built-in provider's config key and authentication metho
 | [Atlas Cloud](../atlascloud/index.md) | `atlascloud` | `ATLASCLOUD_API_KEY` |
 | Azure OpenAI | `azure` | `AZURE_API_KEY` + `base_url` |
 | [Baseten](../baseten/index.md) | `baseten` | `BASETEN_API_KEY` |
+| BeatAPI | `beatapi` | `BEATAPI_API_KEY` |
 | [BF16](../bf16/index.md) | `bf16` | `BF16_API_KEY` |
 | [Cerebras](../cerebras/index.md) | `cerebras` | `CEREBRAS_API_KEY` |
 | [ChatGPT (OpenAI account)](../chatgpt/index.md) | `chatgpt` | sign in with your ChatGPT account: `docker agent setup` |
