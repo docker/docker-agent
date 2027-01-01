@@ -346,7 +346,7 @@ func TestFoldCandidateIsBoundedInertAndUsesCanonicalDuration(t *testing.T) {
 	require.Contains(t, initial, "first response line")
 	require.Contains(t, initial, "third response line")
 	require.NotContains(t, initial, "fourth response line")
-	require.Equal(t, 3, model.foldRows)
+	require.Equal(t, 3, model.fold.ActiveRows())
 	_, _, ok := model.SourceAt(1)
 	require.False(t, ok, "excerpt lines are inert rather than mapped to hidden source content")
 	require.Equal(t, animation.ShortDuration, model.fold.Duration())

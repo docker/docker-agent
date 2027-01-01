@@ -32,8 +32,8 @@ func TestLivePreviewRevealKeepsDeadlineGeometryAndShiftedRows(t *testing.T) {
 			m.SetStatus(Status{Active: true})
 			child.AppendReasoning("\n\nb")
 			m.InvalidateSource(1)
-			require.True(t, m.previewFade.Running())
-			require.Equal(t, []time.Duration{previewSettled, ar.Now()}, m.previewRevealAt)
+			require.True(t, m.preview.fade.Running())
+			require.Equal(t, []time.Duration{previewSettled, ar.Now()}, m.preview.revealAt)
 			revealB := ar.Now()
 			require.Equal(t, 4, m.Height(), "live preview reserves its bounded row budget")
 			generation := m.VisualGeneration()
@@ -41,17 +41,17 @@ func TestLivePreviewRevealKeepsDeadlineGeometryAndShiftedRows(t *testing.T) {
 			require.Greater(t, m.VisualGeneration(), generation)
 			child.AppendReasoning("c\n\nd\n\ne")
 			m.InvalidateSource(1)
-			require.Equal(t, revealB, m.previewRevealAt[0], "a growing row never restarts its reveal")
-			require.Equal(t, []time.Duration{ar.Now(), ar.Now()}, m.previewRevealAt[1:], "distinct arrivals start their own reveal")
+			require.Equal(t, revealB, m.preview.revealAt[0], "a growing row never restarts its reveal")
+			require.Equal(t, []time.Duration{ar.Now(), ar.Now()}, m.preview.revealAt[1:], "distinct arrivals start their own reveal")
 			require.Equal(t, 4, m.Height())
 			for _, row := range strings.Split(m.View(), "\n")[1:] {
 				require.Equal(t, width, ansi.StringWidth(row), "opacity never changes width, even at narrow widths")
 			}
 			advance(t, ar, m, clock, time.Second)
-			require.False(t, m.previewFade.Running())
+			require.False(t, m.preview.fade.Running())
 			child.AppendReasoning("\n\nf")
 			m.InvalidateSource(1)
-			require.Equal(t, []time.Duration{previewSettled, previewSettled, ar.Now()}, m.previewRevealAt, "shifted tail rows do not re-fade")
+			require.Equal(t, []time.Duration{previewSettled, previewSettled, ar.Now()}, m.preview.revealAt, "shifted tail rows do not re-fade")
 			m.SetStatus(Status{})
 			advance(t, ar, m, clock, time.Second)
 			require.False(t, m.NeedsTick())
@@ -75,7 +75,7 @@ func TestPreviewLifecycleSnapsOnResizeHideExpandAndReplay(t *testing.T) {
 			m.SetStatus(Status{Active: true, Waiting: "Waiting for approval"})
 			child.AppendReasoning("\n\nb")
 			m.InvalidateSource(1)
-			require.True(t, m.previewFade.Running())
+			require.True(t, m.preview.fade.Running())
 			switch stop {
 			case "resize":
 				m.SetSize(20, 10)
@@ -87,7 +87,7 @@ func TestPreviewLifecycleSnapsOnResizeHideExpandAndReplay(t *testing.T) {
 				m.SetStatus(Status{})
 				m.SetSize(20, 10)
 			}
-			require.False(t, m.previewFade.Running())
+			require.False(t, m.preview.fade.Running())
 			require.Zero(t, ar.ActiveCount())
 			require.False(t, m.NeedsTick(), "waiting status alone must not request ticks")
 			if stop == "hide" {
@@ -126,10 +126,10 @@ func TestLivePreviewDoesNotShrinkBetweenChunksOrRestartOnUnchangedInvalidation(t
 	child.lines = []string{"first", "second"}
 	m.InvalidateSource(1)
 	advance(t, ar, m, clock, 80*time.Millisecond)
-	elapsed := m.previewFade.Elapsed()
+	elapsed := m.preview.fade.Elapsed()
 	m.InvalidateSource(1)
 	m.SetItems([]Item{{SourceIndex: 1, View: child}})
-	require.Equal(t, elapsed, m.previewFade.Elapsed(), "projection rebuilds and unchanged invalidations preserve the clock")
+	require.Equal(t, elapsed, m.preview.fade.Elapsed(), "projection rebuilds and unchanged invalidations preserve the clock")
 	child.lines = nil
 	m.InvalidateSource(1)
 	require.Equal(t, 4, m.Height(), "transient empty markdown tail cannot shrink live geometry")
@@ -173,11 +173,11 @@ func TestEmptyAndDeletedPreviewSourcesRetireWithoutLosingPaint(t *testing.T) {
 				m.SetItems([]Item{{SourceIndex: 1, View: replacement}})
 			}
 			require.Equal(t, before, ansi.Strip(m.View()), "retirement keeps the last painted rows")
-			require.True(t, m.previewRetire.Running())
-			deadline := ar.Now() + m.previewRetire.Duration() - m.previewRetire.Elapsed()
+			require.True(t, m.preview.retire.Running())
+			deadline := ar.Now() + m.preview.retire.Duration() - m.preview.retire.Elapsed()
 			advance(t, ar, m, clock, 80*time.Millisecond)
 			m.Invalidate()
-			require.Equal(t, deadline, ar.Now()+m.previewRetire.Duration()-m.previewRetire.Elapsed(), "unchanged empty sources cannot restart retirement")
+			require.Equal(t, deadline, ar.Now()+m.preview.retire.Duration()-m.preview.retire.Elapsed(), "unchanged empty sources cannot restart retirement")
 			advance(t, ar, m, clock, time.Second)
 			require.Equal(t, 1, m.Height(), "empty sources cannot retain blank rows forever")
 			require.False(t, m.NeedsTick())
@@ -208,7 +208,7 @@ func TestClearingOnlyActiveChildFallsBackToSettledHistoryPreview(t *testing.T) {
 	require.Contains(t, ansi.Strip(m.View()), "settled history", "source clearing exposes the remaining displayable tail")
 	advance(t, ar, m, clock, time.Second)
 	require.Equal(t, 2, m.Height(), "settled history uses only its actual row")
-	require.Equal(t, []string{"settled history"}, m.previewLines)
+	require.Equal(t, []string{"settled history"}, m.preview.lines)
 	m.Invalidate()
 	require.Equal(t, 2, m.Height())
 }
@@ -230,7 +230,7 @@ func TestLatePreviewRowRevealsOverItsOwnDuration(t *testing.T) {
 	m.SetItems([]Item{{SourceIndex: 1, View: child}})
 	m.SetStatus(Status{Active: true})
 	advance(t, ar, m, clock, time.Second)
-	require.False(t, m.previewFade.Running())
+	require.False(t, m.preview.fade.Running())
 
 	// Rows are compared by their opening SGR so source padding does not matter.
 	styled := func(s lipgloss.Style, text string) string {
@@ -255,21 +255,21 @@ func TestLatePreviewRowRevealsOverItsOwnDuration(t *testing.T) {
 	child.AppendReasoning("\n\nfive")
 	m.InvalidateSource(1)
 	late := ar.Now()
-	require.Equal(t, start, m.previewRevealAt[1], "the in-flight row keeps its clock")
-	require.Equal(t, late, m.previewRevealAt[2])
+	require.Equal(t, start, m.preview.revealAt[1], "the in-flight row keeps its clock")
+	require.Equal(t, late, m.preview.revealAt[2])
 	require.Contains(t, rowContaining(t, m.View(), "five"), at("five", 0), "a late row does not pop in at the shared opacity")
 
 	advance(t, ar, m, clock, oldDeadline-ar.Now())
 	require.GreaterOrEqual(t, ar.Now(), oldDeadline)
 	m.SetStatus(Status{Active: true, ToolCount: 1})
-	require.Equal(t, late, m.previewRevealAt[2], "a status refresh at the old deadline does not restart the late row")
-	require.True(t, m.previewFade.Running(), "the late row keeps the lease past the old deadline")
+	require.Equal(t, late, m.preview.revealAt[2], "a status refresh at the old deadline does not restart the late row")
+	require.True(t, m.preview.fade.Running(), "the late row keeps the lease past the old deadline")
 	require.Contains(t, rowContaining(t, m.View(), "four grows"), plain("four grows"), "the in-flight row settles at its own deadline")
 	progress := float64(ar.Now()-late) / float64(animation.ShortDuration)
 	require.Contains(t, rowContaining(t, m.View(), "five"), at("five", animation.EaseOutCubic(progress)), "the late row is still revealing")
 	require.Contains(t, rowContaining(t, m.View(), "three"), faint("three"), "overflow cue is independent of reveal")
 
 	advance(t, ar, m, clock, late+animation.ShortDuration-ar.Now())
-	require.False(t, m.previewFade.Running())
+	require.False(t, m.preview.fade.Running())
 	require.Contains(t, rowContaining(t, m.View(), "five"), plain("five"))
 }
