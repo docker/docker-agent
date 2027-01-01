@@ -2340,8 +2340,11 @@ func TestOpenAPITool_ArrayParameters(t *testing.T) {
 	result = callTool(t, tool, `{"ids":[],"tags":[],"colors":null,"ages":[],"body_names":[]}`)
 	assert.Equal(t, `/pets/%5B%5D {"names":[]}`, result.Output)
 
-	result = callTool(t, tool, `{"ids":[""]}`)
-	assert.Equal(t, "/pets/%5B%5D ", result.Output)
+	// A path list without any value left is sent as an empty list.
+	for _, ids := range []string{`[""]`, `[null]`, `[null,null]`, `[null,""]`} {
+		result = callTool(t, tool, `{"ids":`+ids+`}`)
+		assert.Equal(t, "/pets/%5B%5D ", result.Output, ids)
+	}
 }
 
 func TestParseOpenAPISpec_ArrayItemTypes(t *testing.T) {

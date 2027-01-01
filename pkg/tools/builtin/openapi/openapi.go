@@ -527,10 +527,11 @@ func (h *openAPIHandler) classifyParams(params openAPICallArgs) (string, url.Val
 
 func pathParam(value any) string {
 	if items, ok := value.([]any); ok {
-		// An empty segment would address the parent collection.
 		if joined := joinEscaped(arrayItems(items), url.PathEscape); joined != "" {
 			return joined
 		}
+		// An empty segment would address the parent collection.
+		return url.PathEscape("[]")
 	}
 	return url.PathEscape(fmt.Sprint(value))
 }
