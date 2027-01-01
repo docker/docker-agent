@@ -19,9 +19,6 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
-	// go.mod pins adk/v2 to pseudo-version v2.2.1-0.20260818092052-16e33673bc9e:
-	// OTel Logs 0.21 support (google/adk-go#1335) is merged upstream but not yet
-	// tagged. Replace with the first v2 tag that contains that commit.
 	"google.golang.org/adk/v2/runner"
 	adka2a "google.golang.org/adk/v2/server/adka2a/v2"
 	adksession "google.golang.org/adk/v2/session"
@@ -331,6 +328,10 @@ func newServer(ctx context.Context, t *team.Team, agentFilename, agentName strin
 		a2asrv.NewStaticAgentCardHandler(agentCard),
 		"a2a.agent_card",
 	)
+	enforcer, err := a2asrv.NewAgentCardEnforcer(agentCard)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create agent card enforcer: %w", err)
+	}
 	// Push notifications let clients register a webhook (via
 	// tasks/pushNotificationConfig/set or the message config) that receives
 	// task status/artifact updates as the agent runs.
@@ -338,8 +339,7 @@ func newServer(ctx context.Context, t *team.Team, agentFilename, agentName strin
 		a2asrv.NewJSONRPCHandler(a2asrv.NewHandler(executor,
 			a2asrv.WithTaskStore(deps.tasks),
 			a2asrv.WithPushNotifications(deps.pushConfigs, deps.pushSender),
-			a2asrv.WithCapabilityChecks(&agentCard.Capabilities),
-			a2asrv.WithCallInterceptors(&approvalInterceptor{approvals: approvals}),
+			a2asrv.WithCallInterceptors(enforcer, &approvalInterceptor{approvals: approvals}),
 		)),
 		"a2a.message",
 	)
@@ -356,8 +356,8 @@ func corsMiddlewareConfig(spec string) (middleware.CORSConfig, error) {
 	}
 	cfg := middleware.CORSConfig{
 		AllowOrigins: origins.Literals(),
-		AllowMethods: []string{http.MethodPost, http.MethodOptions},
-		AllowHeaders: []string{"Authorization", "Content-Type", "Accept", a2a.SvcParamExtensions},
+		AllowMethods: []string{http.MethodGet, http.MethodPost, http.MethodOptions},
+		AllowHeaders: []string{"Authorization", "Content-Type", "Accept", a2a.SvcParamVersion, a2a.SvcParamExtensions},
 		MaxAge:       86400,
 	}
 	if origins.HasPatterns() {

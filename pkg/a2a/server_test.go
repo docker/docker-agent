@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -193,12 +194,22 @@ func TestServerSecurity(t *testing.T) {
 
 	response = request(http.MethodOptions, "/invoke", map[string]string{
 		"Origin": "https://app.example.com", "Access-Control-Request-Method": http.MethodPost,
-		"Access-Control-Request-Headers": "authorization,content-type,a2a-extensions",
+		"Access-Control-Request-Headers": "authorization,content-type,a2a-version,a2a-extensions",
 	})
 	require.Equal(t, http.StatusNoContent, response.Code)
 	require.Equal(t, "https://app.example.com", response.Header().Get("Access-Control-Allow-Origin"))
 	require.Contains(t, response.Header().Get("Access-Control-Allow-Headers"), "Authorization")
-	require.Contains(t, response.Header().Get("Access-Control-Allow-Headers"), "A2A-Extensions")
+	require.Contains(t, response.Header().Get("Access-Control-Allow-Headers"), a2a.SvcParamVersion)
+	require.Contains(t, response.Header().Get("Access-Control-Allow-Headers"), a2a.SvcParamExtensions)
+
+	response = request(http.MethodOptions, a2asrv.WellKnownAgentCardPath, map[string]string{
+		"Origin": "https://app.example.com", "Access-Control-Request-Method": http.MethodGet,
+		"Access-Control-Request-Headers": "authorization",
+	})
+	require.Equal(t, http.StatusNoContent, response.Code)
+	require.Equal(t, "https://app.example.com", response.Header().Get("Access-Control-Allow-Origin"))
+	require.Contains(t, response.Header().Get("Access-Control-Allow-Methods"), http.MethodGet)
+	require.Contains(t, response.Header().Get("Access-Control-Allow-Headers"), "Authorization")
 }
 
 func TestCorsMiddlewareConfigRejectsInvalidOrigin(t *testing.T) {
