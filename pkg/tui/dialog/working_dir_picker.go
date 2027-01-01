@@ -31,24 +31,8 @@ const (
 	sectionBrowse dirSection = iota
 	sectionRecent
 	sectionPinned
+	sectionCount
 )
-
-// dirEntryKind distinguishes the different types of entries in the picker.
-type dirEntryKind int
-
-const (
-	entryPinnedDir dirEntryKind = iota
-	entryRecentDir
-	entryUseThisDir
-	entryParentDir
-	entryDir
-)
-
-type dirEntry struct {
-	name string
-	path string
-	kind dirEntryKind
-}
 
 // truncatePath shortens a path to fit within maxWidth display columns, prefixing with "…" when truncated.
 func truncatePath(path string, maxWidth int) string {
@@ -56,20 +40,8 @@ func truncatePath(path string, maxWidth int) string {
 }
 
 const (
-	// Dialog sizing
-	dirPickerWidthPercent  = 80
-	dirPickerMinWidth      = 50
-	dirPickerMaxWidth      = 120
-	dirPickerHeightPercent = 70
-	dirPickerMaxHeight     = 150
-
-	// Dialog chrome dimensions (from styles.DialogStyle: Border + Padding(1,2))
-	dirPickerBorderWidth    = 1 // lipgloss.RoundedBorder() is 1 cell per side
-	dirPickerHorizPadding   = 2 // DialogStyle Padding(1, 2) horizontal
-	dirPickerVertPadding    = 1 // DialogStyle Padding(1, 2) vertical
-	dirPickerHorizChrome    = (dirPickerBorderWidth + dirPickerHorizPadding) * 2
-	dirPickerContentOffsetX = dirPickerBorderWidth + dirPickerHorizPadding
-	dirPickerContentOffsetY = dirPickerBorderWidth + dirPickerVertPadding
+	// Dialog chrome vertical offset (border 1 + vertical padding 1)
+	dirPickerContentOffsetY = 2
 
 	// Content rows above the list (pinned/recent sections):
 	// title(1) + titleGap(1) + tabs(1) + space(1) = 4
@@ -89,8 +61,6 @@ const (
 	// Y offset from dialog top to the list area
 	dirPickerListStartSimple = dirPickerContentOffsetY + dirPickerHeaderRows
 	dirPickerListStartBrowse = dirPickerListStartSimple + dirPickerBrowseFilterRows
-
-	dirPickerMaxRecentDirs = 5
 
 	// Entry rendering
 	dirPickerStarPrefixWidth   = 2 // "★ " or "☆ " — star + space
@@ -114,31 +84,16 @@ type workingDirPickerDialog struct {
 
 	textInput input.Text
 	section   dirSection
+	sections  [sectionCount]dirSectionList
 
-	// Pinned section state
-	pinnedEntries  []dirEntry
-	pinnedSelected int
-	pinnedScroll   *scrollview.Model
-
-	// Recent section state
-	recentEntries  []dirEntry
-	recentSelected int
-	recentScroll   *scrollview.Model
-
-	// Browse section state
-	currentDir     string
-	browseEntries  []dirEntry
-	browseFiltered []dirEntry
-	browseSelected int
-	browseScroll   *scrollview.Model
-	browseErr      error
+	// Browse directory state
+	currentDir    string
+	browseEntries []dirEntry
+	browseErr     error
 
 	// Shared state
-	recentDirs   []string
-	favoriteDirs []string
-	favoriteSet  map[string]bool
-	tuiStore     *tuistate.Store
-	keyMap       pickerKeyMap
+	favorites *dirFavorites
+	keyMap    pickerKeyMap
 
 	// Tab click regions (recomputed each render)
 	tabRegions []tabRegion
@@ -159,7 +114,7 @@ func NewWorkingDirPickerDialog(ctx context.Context, recentDirs, favoriteDirs []s
 	ti.Placeholder = "Type to filter directories…"
 	ti.Focus()
 	ti.CharLimit = dirPickerFilterCharLimit
-	ti.SetWidth(dirPickerMinWidth)
+	ti.SetWidth(pickerMinWidth)
 
 	cwd := sessionWorkingDir
 	if cwd == "" {
@@ -170,84 +125,33 @@ func NewWorkingDirPickerDialog(ctx context.Context, recentDirs, favoriteDirs []s
 		}
 	}
 
-	favSet := make(map[string]bool, len(favoriteDirs))
-	for _, d := range favoriteDirs {
-		favSet[d] = true
-	}
-
-	// Remove favorites, current dir, and empty paths from recent dirs
-	var filteredRecent []string
-	for _, d := range recentDirs {
-		if d != "" && !favSet[d] && d != cwd {
-			filteredRecent = append(filteredRecent, d)
-		}
+	var favStore dirFavoriteStore
+	if store != nil {
+		favStore = store
 	}
 
 	d := &workingDirPickerDialog{
-		ctx:          func() context.Context { return context.WithoutCancel(ctx) },
-		textInput:    ti,
-		section:      sectionBrowse,
-		currentDir:   cwd,
-		recentDirs:   filteredRecent,
-		favoriteDirs: favoriteDirs,
-		favoriteSet:  favSet,
-		tuiStore:     store,
-		keyMap:       defaultPickerKeyMap(),
-		pinnedScroll: scrollview.New(scrollview.WithReserveScrollbarSpace(true)),
-		recentScroll: scrollview.New(scrollview.WithReserveScrollbarSpace(true)),
-		browseScroll: scrollview.New(scrollview.WithReserveScrollbarSpace(true)),
+		ctx:        func() context.Context { return context.WithoutCancel(ctx) },
+		textInput:  ti,
+		section:    sectionBrowse,
+		currentDir: cwd,
+		favorites:  newDirFavorites(recentDirs, favoriteDirs, cwd, favStore),
+		keyMap:     defaultPickerKeyMap(),
+	}
+	for i := range d.sections {
+		d.sections[i] = newDirSectionList()
 	}
 
-	d.rebuildPinnedEntries()
-	d.rebuildRecentEntries()
+	d.sections[sectionPinned].SetEntries(d.favorites.PinnedEntries())
+	d.sections[sectionRecent].SetEntries(d.favorites.RecentEntries(d.currentDir))
 	d.loadBrowseDirectory()
 
 	return d
 }
 
-func (d *workingDirPickerDialog) rebuildPinnedEntries() {
-	d.pinnedEntries = nil
-
-	for _, dir := range d.favoriteDirs {
-		if dir == "" {
-			continue
-		}
-		d.pinnedEntries = append(d.pinnedEntries, dirEntry{name: dir, path: dir, kind: entryPinnedDir})
-	}
-
-	if d.pinnedSelected >= len(d.pinnedEntries) {
-		d.pinnedSelected = max(0, len(d.pinnedEntries)-1)
-	}
-}
-
-func (d *workingDirPickerDialog) rebuildRecentEntries() {
-	d.recentEntries = nil
-
-	for i, dir := range d.recentDirs {
-		if i >= dirPickerMaxRecentDirs {
-			break
-		}
-		if dir == "" || dir == d.currentDir {
-			continue
-		}
-		d.recentEntries = append(d.recentEntries, dirEntry{name: dir, path: dir, kind: entryRecentDir})
-	}
-
-	slices.SortFunc(d.recentEntries, func(a, b dirEntry) int {
-		return strings.Compare(a.path, b.path)
-	})
-
-	if d.recentSelected >= len(d.recentEntries) {
-		d.recentSelected = max(0, len(d.recentEntries)-1)
-	}
-}
-
 func (d *workingDirPickerDialog) loadBrowseDirectory() {
 	d.browseEntries = nil
-	d.browseFiltered = nil
-	d.browseSelected = 0
 	d.browseErr = nil
-	d.browseScroll.SetScrollOffset(0)
 
 	// Current directory entry (select to use)
 	d.browseEntries = append(d.browseEntries, dirEntry{
@@ -272,7 +176,7 @@ func (d *workingDirPickerDialog) loadBrowseDirectory() {
 	dirEntries, err := os.ReadDir(d.currentDir)
 	if err != nil {
 		d.browseErr = err
-		d.browseFiltered = d.browseEntries
+		d.sections[sectionBrowse].ResetEntries(d.browseEntries)
 		return
 	}
 
@@ -294,7 +198,7 @@ func (d *workingDirPickerDialog) loadBrowseDirectory() {
 		})
 	}
 
-	d.browseFiltered = d.browseEntries
+	d.sections[sectionBrowse].ResetEntries(d.browseEntries)
 }
 
 func (d *workingDirPickerDialog) Init() tea.Cmd {
@@ -306,8 +210,7 @@ func (d *workingDirPickerDialog) CursorInput() input.Cursor {
 }
 
 func (d *workingDirPickerDialog) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
-	activeScroll := d.activeScrollview()
-	if handled, cmd := activeScroll.Update(msg); handled {
+	if handled, cmd := d.activeSection().Update(msg); handled {
 		return d, cmd
 	}
 
@@ -346,23 +249,11 @@ func (d *workingDirPickerDialog) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 			return d, nil
 
 		case key.Matches(msg, d.keyMap.Up):
-			d.moveUp()
+			d.activeSection().MoveUp()
 			return d, nil
 
 		case key.Matches(msg, d.keyMap.Down):
-			d.moveDown()
-			return d, nil
-
-		case key.Matches(msg, key.NewBinding(key.WithKeys("pgup"))):
-			for range d.pageSize() {
-				d.moveUp()
-			}
-			return d, nil
-
-		case key.Matches(msg, key.NewBinding(key.WithKeys("pgdown"))):
-			for range d.pageSize() {
-				d.moveDown()
-			}
+			d.activeSection().MoveDown()
 			return d, nil
 
 		case key.Matches(msg, d.keyMap.Enter):
@@ -390,28 +281,11 @@ func (d *workingDirPickerDialog) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 }
 
 func (d *workingDirPickerDialog) activeScrollview() *scrollview.Model {
-	return d.activeSection().scroll
+	return d.activeSection().Scrollview()
 }
 
-// dirSectionState bundles the entries, selection, and scrollview of one
-// section of the working-directory picker. activeSection returns a snapshot
-// referencing the active section's state so navigation helpers don't have
-// to repeat a switch on d.section.
-type dirSectionState struct {
-	entries  []dirEntry
-	selected *int
-	scroll   *scrollview.Model
-}
-
-func (d *workingDirPickerDialog) activeSection() dirSectionState {
-	switch d.section {
-	case sectionPinned:
-		return dirSectionState{d.pinnedEntries, &d.pinnedSelected, d.pinnedScroll}
-	case sectionRecent:
-		return dirSectionState{d.recentEntries, &d.recentSelected, d.recentScroll}
-	default:
-		return dirSectionState{d.browseFiltered, &d.browseSelected, d.browseScroll}
-	}
+func (d *workingDirPickerDialog) activeSection() *dirSectionList {
+	return &d.sections[d.section]
 }
 
 // dirPickerSectionOrder is the cycle order used by tab and shift-tab.
@@ -436,28 +310,11 @@ func (d *workingDirPickerDialog) updateSectionFocus() {
 	}
 }
 
-func (d *workingDirPickerDialog) moveUp() {
-	s := d.activeSection()
-	if *s.selected > 0 {
-		*s.selected--
-		s.scroll.EnsureLineVisible(*s.selected)
-	}
-}
-
-func (d *workingDirPickerDialog) moveDown() {
-	s := d.activeSection()
-	if *s.selected < len(s.entries)-1 {
-		*s.selected++
-		s.scroll.EnsureLineVisible(*s.selected)
-	}
-}
-
 func (d *workingDirPickerDialog) handleSelection() tea.Cmd {
-	s := d.activeSection()
-	if *s.selected < 0 || *s.selected >= len(s.entries) {
+	entry, ok := d.activeSection().SelectedEntry()
+	if !ok {
 		return nil
 	}
-	entry := s.entries[*s.selected]
 
 	// Browsing into directories doesn't close the dialog.
 	if d.section == sectionBrowse {
@@ -477,70 +334,30 @@ func (d *workingDirPickerDialog) handleSelection() tea.Cmd {
 }
 
 func (d *workingDirPickerDialog) toggleFavorite() {
-	if d.tuiStore == nil {
-		return
-	}
 	togglePath, ok := d.selectedTogglePath()
 	if !ok {
 		return
 	}
 
-	isFav, err := d.tuiStore.ToggleFavoriteDir(d.ctx(), togglePath)
-	if err != nil {
+	if _, changed := d.favorites.Toggle(d.ctx(), togglePath); !changed {
 		return
 	}
 
-	if isFav {
-		d.favoriteSet[togglePath] = true
-		d.favoriteDirs = append(d.favoriteDirs, togglePath)
-		d.recentDirs = removeFromSlice(d.recentDirs, togglePath)
-	} else {
-		delete(d.favoriteSet, togglePath)
-		d.favoriteDirs = removeFromSlice(d.favoriteDirs, togglePath)
-	}
-
-	savedPinnedPath := ""
-	if d.pinnedSelected >= 0 && d.pinnedSelected < len(d.pinnedEntries) {
-		savedPinnedPath = d.pinnedEntries[d.pinnedSelected].path
-	}
-
-	d.rebuildPinnedEntries()
-	d.rebuildRecentEntries()
-
-	// Restore pinned selection to same path if possible.
-	if savedPinnedPath != "" {
-		for i, e := range d.pinnedEntries {
-			if e.path == savedPinnedPath {
-				d.pinnedSelected = i
-				break
-			}
-		}
-	}
+	d.sections[sectionPinned].SetEntriesPreservePath(d.favorites.PinnedEntries())
+	d.sections[sectionRecent].SetEntries(d.favorites.RecentEntries(d.currentDir))
 }
 
 // selectedTogglePath returns the currently selected entry's path if it can
 // be pinned/unpinned (false otherwise).
 func (d *workingDirPickerDialog) selectedTogglePath() (string, bool) {
-	s := d.activeSection()
-	if *s.selected < 0 || *s.selected >= len(s.entries) {
+	entry, ok := d.activeSection().SelectedEntry()
+	if !ok {
 		return "", false
 	}
-	entry := s.entries[*s.selected]
 	if d.section == sectionBrowse && entry.kind == entryParentDir {
 		return "", false
 	}
 	return entry.path, true
-}
-
-// removeFromSlice removes all occurrences of val from s.
-func removeFromSlice(s []string, val string) []string {
-	var result []string
-	for _, v := range s {
-		if v != val {
-			result = append(result, v)
-		}
-	}
-	return result
 }
 
 func (d *workingDirPickerDialog) handleMouseClick(msg tea.MouseClickMsg) (layout.Model, tea.Cmd) {
@@ -561,7 +378,7 @@ func (d *workingDirPickerDialog) handleMouseClick(msg tea.MouseClickMsg) (layout
 
 	// Check if the click lands on the star/pin column
 	if d.isStarClick(msg.X, entryIdx) {
-		d.setSelected(entryIdx)
+		d.activeSection().Select(entryIdx)
 		if d.pinHelpLabel() != "" {
 			d.toggleFavorite()
 		}
@@ -570,13 +387,13 @@ func (d *workingDirPickerDialog) handleMouseClick(msg tea.MouseClickMsg) (layout
 
 	now := time.Now()
 	if entryIdx == d.lastClickIndex && now.Sub(d.lastClickTime) < styles.DoubleClickThreshold {
-		d.setSelected(entryIdx)
+		d.activeSection().Select(entryIdx)
 		d.lastClickTime = time.Time{}
 		cmd := d.handleSelection()
 		return d, cmd
 	}
 
-	d.setSelected(entryIdx)
+	d.activeSection().Select(entryIdx)
 	d.lastClickTime = now
 	d.lastClickIndex = entryIdx
 
@@ -587,7 +404,7 @@ func (d *workingDirPickerDialog) handleMouseClick(msg tea.MouseClickMsg) (layout
 // column for the given entry index, and the entry supports pinning.
 func (d *workingDirPickerDialog) isStarClick(x, entryIdx int) bool {
 	_, dialogCol := d.Position()
-	starStartX := dialogCol + dirPickerContentOffsetX
+	starStartX := dialogCol + pickerContentStartX
 	starEndX := starStartX + dirPickerStarPrefixWidth
 
 	if x < starStartX || x >= starEndX {
@@ -598,9 +415,8 @@ func (d *workingDirPickerDialog) isStarClick(x, entryIdx int) bool {
 	case sectionPinned:
 		return true
 	case sectionBrowse:
-		if entryIdx >= 0 && entryIdx < len(d.browseFiltered) {
-			kind := d.browseFiltered[entryIdx].kind
-			return kind == entryUseThisDir || kind == entryDir
+		if entry, ok := d.sections[sectionBrowse].EntryAt(entryIdx); ok {
+			return entry.kind == entryUseThisDir || entry.kind == entryDir
 		}
 	}
 	return false
@@ -620,7 +436,7 @@ func (d *workingDirPickerDialog) tabClickTarget(x, y int) int {
 		return -1
 	}
 
-	contentX := x - (dialogCol + dirPickerContentOffsetX)
+	contentX := x - (dialogCol + pickerContentStartX)
 
 	for _, r := range d.tabRegions {
 		if contentX >= r.xStart && contentX < r.xEnd {
@@ -630,27 +446,13 @@ func (d *workingDirPickerDialog) tabClickTarget(x, y int) int {
 	return -1
 }
 
-func (d *workingDirPickerDialog) setSelected(idx int) {
-	*d.activeSection().selected = idx
-}
-
 func (d *workingDirPickerDialog) mouseYToEntryIndex(y int) int {
 	dialogRow, _ := d.Position()
 	_, maxHeight, _ := d.dialogSize()
 
 	listStartY := dialogRow + d.listStartOffset()
-	listEndY := listStartY + maxHeight - d.sectionOverhead()
-
-	if y < listStartY || y >= listEndY {
-		return -1
-	}
-
-	s := d.activeSection()
-	entryIdx := s.scroll.ScrollOffset() + (y - listStartY)
-	if entryIdx < 0 || entryIdx >= len(s.entries) {
-		return -1
-	}
-	return entryIdx
+	visibleHeight := maxHeight - d.sectionOverhead()
+	return d.activeSection().EntryAtY(y, listStartY, visibleHeight)
 }
 
 // listStartOffset is the Y offset (relative to the dialog's top) at which
@@ -674,42 +476,37 @@ func (d *workingDirPickerDialog) sectionOverhead() int {
 func (d *workingDirPickerDialog) filterBrowseEntries() {
 	query := strings.ToLower(strings.TrimSpace(d.textInput.Value()))
 	if query == "" {
-		d.browseFiltered = d.browseEntries
-		d.browseSelected = 0
-		d.browseScroll.SetScrollOffset(0)
+		d.sections[sectionBrowse].ResetEntries(d.browseEntries)
 		return
 	}
 
-	d.browseFiltered = nil
+	var filtered []dirEntry
 	for _, entry := range d.browseEntries {
 		// Always include current dir and parent
 		if entry.kind == entryUseThisDir || entry.kind == entryParentDir {
-			d.browseFiltered = append(d.browseFiltered, entry)
+			filtered = append(filtered, entry)
 			continue
 		}
 		if strings.Contains(strings.ToLower(entry.name), query) ||
 			strings.Contains(strings.ToLower(entry.path), query) {
-			d.browseFiltered = append(d.browseFiltered, entry)
+			filtered = append(filtered, entry)
 		}
 	}
 
-	if d.browseSelected >= len(d.browseFiltered) {
-		d.browseSelected = 0
-	}
-	d.browseScroll.SetScrollOffset(0)
+	d.sections[sectionBrowse].SetFilteredEntries(filtered)
 }
 
 func (d *workingDirPickerDialog) dialogSize() (dialogWidth, maxHeight, contentWidth int) {
-	dialogWidth = max(min(d.Width()*dirPickerWidthPercent/100, dirPickerMaxWidth), dirPickerMinWidth)
-	maxHeight = min(d.Height()*dirPickerHeightPercent/100, dirPickerMaxHeight)
-	contentWidth = dialogWidth - dirPickerHorizChrome - d.pinnedScroll.ReservedCols()
+	dialogWidth = max(min(d.Width()*pickerWidthPercent/100, pickerMaxWidth), pickerMinWidth)
+	maxHeight = min(d.Height()*pickerHeightPercent/100, pickerMaxHeight)
+	contentWidth = dialogWidth - pickerHorizontalChrome - d.sections[sectionPinned].ReservedCols()
 	return dialogWidth, maxHeight, contentWidth
 }
 
 func (d *workingDirPickerDialog) View() string {
 	dialogWidth, _, contentWidth := d.dialogSize()
 	d.textInput.SetWidth(contentWidth)
-	regionWidth := contentWidth + d.pinnedScroll.ReservedCols()
+	regionWidth := contentWidth + d.sections[sectionPinned].ReservedCols()
 
 	builder := NewContent(regionWidth).
 		AddTitle("New Session: Select Working Directory").
@@ -781,8 +578,8 @@ func (d *workingDirPickerDialog) renderTabs(width int) string {
 
 	tabs := []tabInfo{
 		renderTab("Browse", 0, d.section == sectionBrowse, sectionBrowse),
-		renderTab("Recent", len(d.recentEntries), d.section == sectionRecent, sectionRecent),
-		renderTab("Pinned", len(d.pinnedEntries), d.section == sectionPinned, sectionPinned),
+		renderTab("Recent", d.sections[sectionRecent].Len(), d.section == sectionRecent, sectionRecent),
+		renderTab("Pinned", d.sections[sectionPinned].Len(), d.section == sectionPinned, sectionPinned),
 	}
 
 	totalWidth := 0
@@ -822,45 +619,49 @@ func (d *workingDirPickerDialog) renderTabs(width int) string {
 }
 
 func (d *workingDirPickerDialog) renderPinnedList(contentWidth int) string {
-	lines := make([]string, 0, len(d.pinnedEntries))
-	for i, entry := range d.pinnedEntries {
-		lines = append(lines, d.renderPinnedEntry(entry, i == d.pinnedSelected, contentWidth))
+	sec := &d.sections[sectionPinned]
+	entries := sec.Entries()
+	lines := make([]string, 0, len(entries))
+	for i, entry := range entries {
+		lines = append(lines, d.renderPinnedEntry(entry, i == sec.SelectedIndex(), contentWidth))
 	}
-	d.placeScrollview(d.pinnedScroll, dirPickerListStartSimple)
-	d.pinnedScroll.SetContent(lines, len(lines))
+	d.placeSection(sec, dirPickerListStartSimple)
+	sec.SetContent(lines)
 
-	if len(d.pinnedEntries) == 0 {
-		return d.renderListPlaceholder(d.pinnedScroll, []string{
+	if len(entries) == 0 {
+		return sec.ViewPlaceholder([]string{
 			"",
 			centeredItalic("No pinned directories", contentWidth),
 			"",
 			centeredMuted("Use ctrl+p in Browse to pin directories", contentWidth),
 		})
 	}
-	return d.pinnedScroll.View()
+	return sec.View()
 }
 
 func (d *workingDirPickerDialog) renderBrowseList(contentWidth int) string {
-	lines := make([]string, 0, len(d.browseFiltered))
-	for i, entry := range d.browseFiltered {
-		lines = append(lines, d.renderBrowseEntry(entry, i == d.browseSelected, contentWidth))
+	sec := &d.sections[sectionBrowse]
+	entries := sec.Entries()
+	lines := make([]string, 0, len(entries))
+	for i, entry := range entries {
+		lines = append(lines, d.renderBrowseEntry(entry, i == sec.SelectedIndex(), contentWidth))
 	}
-	d.placeScrollview(d.browseScroll, dirPickerListStartBrowse)
-	d.browseScroll.SetContent(lines, len(lines))
+	d.placeSection(sec, dirPickerListStartBrowse)
+	sec.SetContent(lines)
 
 	switch {
 	case d.browseErr != nil:
-		return d.renderListPlaceholder(d.browseScroll, []string{
+		return sec.ViewPlaceholder([]string{
 			"",
 			centeredError(d.browseErr.Error(), contentWidth),
 		})
-	case len(d.browseFiltered) == 0:
-		return d.renderListPlaceholder(d.browseScroll, []string{
+	case len(entries) == 0:
+		return sec.ViewPlaceholder([]string{
 			"",
 			centeredItalic("No directories found", contentWidth),
 		})
 	default:
-		return d.browseScroll.View()
+		return sec.View()
 	}
 }
 
@@ -887,7 +688,7 @@ func (d *workingDirPickerDialog) renderBrowseEntry(entry dirEntry, selected bool
 
 	switch entry.kind {
 	case entryUseThisDir:
-		prefix := styles.StarIndicator(d.favoriteSet[entry.path])
+		prefix := styles.StarIndicator(d.favorites.IsFavorite(entry.path))
 		suffixText := "  (use this dir)"
 		suffix := styles.MutedStyle.Render(suffixText)
 		name := truncatePath(entry.path, availableWidth-len(suffixText))
@@ -898,7 +699,7 @@ func (d *workingDirPickerDialog) renderBrowseEntry(entry dirEntry, selected bool
 		return indent + nameStyle.Render("..")
 
 	case entryDir:
-		prefix := styles.StarIndicator(d.favoriteSet[entry.path])
+		prefix := styles.StarIndicator(d.favorites.IsFavorite(entry.path))
 		icon := "📁 "
 		name := entry.name
 		nameLimit := availableWidth - dirPickerFolderIconWidth
@@ -912,40 +713,30 @@ func (d *workingDirPickerDialog) renderBrowseEntry(entry dirEntry, selected bool
 }
 
 func (d *workingDirPickerDialog) renderRecentList(contentWidth int) string {
-	lines := make([]string, 0, len(d.recentEntries))
-	for i, entry := range d.recentEntries {
-		lines = append(lines, d.renderRecentEntry(entry, i == d.recentSelected, contentWidth))
+	sec := &d.sections[sectionRecent]
+	entries := sec.Entries()
+	lines := make([]string, 0, len(entries))
+	for i, entry := range entries {
+		lines = append(lines, d.renderRecentEntry(entry, i == sec.SelectedIndex(), contentWidth))
 	}
-	d.placeScrollview(d.recentScroll, dirPickerListStartSimple)
-	d.recentScroll.SetContent(lines, len(lines))
+	d.placeSection(sec, dirPickerListStartSimple)
+	sec.SetContent(lines)
 
-	if len(d.recentEntries) == 0 {
-		return d.renderListPlaceholder(d.recentScroll, []string{
+	if len(entries) == 0 {
+		return sec.ViewPlaceholder([]string{
 			"",
 			centeredItalic("No recent directories", contentWidth),
 		})
 	}
-	return d.recentScroll.View()
+	return sec.View()
 }
 
-// placeScrollview anchors sv to the dialog's content rectangle for accurate
-// mouse hit-testing. listStartY is the Y offset from the dialog's top to
-// the first row of the list area.
-func (d *workingDirPickerDialog) placeScrollview(sv *scrollview.Model, listStartY int) {
+// placeSection anchors sec's scrollview to the dialog's content rectangle for
+// accurate mouse hit-testing. listStartY is the Y offset from the dialog's top
+// to the first row of the list area.
+func (d *workingDirPickerDialog) placeSection(sec *dirSectionList, listStartY int) {
 	dialogRow, dialogCol := d.Position()
-	sv.SetPosition(dialogCol+dirPickerContentOffsetX, dialogRow+listStartY)
-}
-
-// renderListPlaceholder fills sv's visible area with the supplied lines plus
-// blank padding so the dialog doesn't shrink while a list is empty.
-func (d *workingDirPickerDialog) renderListPlaceholder(sv *scrollview.Model, lines []string) string {
-	visLines := sv.VisibleHeight()
-	out := make([]string, 0, max(visLines, len(lines)))
-	out = append(out, lines...)
-	for len(out) < visLines {
-		out = append(out, "")
-	}
-	return sv.ViewWithLines(out)
+	sec.SetPosition(dialogCol+pickerContentStartX, dialogRow+listStartY)
 }
 
 // centeredItalic formats msg as a centred italic placeholder of the given width.
@@ -981,12 +772,11 @@ func (d *workingDirPickerDialog) pinHelpLabel() string {
 	case sectionPinned:
 		return "unpin"
 	case sectionBrowse:
-		if d.browseSelected >= 0 && d.browseSelected < len(d.browseFiltered) {
-			entry := d.browseFiltered[d.browseSelected]
+		if entry, ok := d.sections[sectionBrowse].SelectedEntry(); ok {
 			if entry.kind == entryParentDir {
 				return ""
 			}
-			if d.favoriteSet[entry.path] {
+			if d.favorites.IsFavorite(entry.path) {
 				return "unpin"
 			}
 		}
@@ -994,23 +784,18 @@ func (d *workingDirPickerDialog) pinHelpLabel() string {
 	return "pin"
 }
 
-func (d *workingDirPickerDialog) pageSize() int {
-	_, maxHeight, _ := d.dialogSize()
-	return max(1, maxHeight-d.sectionOverhead())
-}
-
-// SetSize sets the dialog dimensions and configures both scrollview regions.
+// SetSize sets the dialog dimensions and configures all section scrollview regions.
 func (d *workingDirPickerDialog) SetSize(width, height int) tea.Cmd {
 	cmd := d.BaseDialog.SetSize(width, height)
 	_, maxHeight, contentWidth := d.dialogSize()
-	regionWidth := contentWidth + d.pinnedScroll.ReservedCols()
+	regionWidth := contentWidth + d.sections[sectionPinned].ReservedCols()
 
 	pinnedVis := max(1, maxHeight-dirPickerOverheadSimple)
-	d.pinnedScroll.SetSize(regionWidth, pinnedVis)
-	d.recentScroll.SetSize(regionWidth, pinnedVis)
+	d.sections[sectionPinned].SetSize(regionWidth, pinnedVis)
+	d.sections[sectionRecent].SetSize(regionWidth, pinnedVis)
 
 	browseVis := max(1, maxHeight-dirPickerOverheadBrowse)
-	d.browseScroll.SetSize(regionWidth, browseVis)
+	d.sections[sectionBrowse].SetSize(regionWidth, browseVis)
 
 	return cmd
 }
