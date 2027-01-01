@@ -128,9 +128,9 @@ func runInSandbox(ctx context.Context, cmd *cobra.Command, args []string, runCon
 	if err != nil {
 		return fmt.Errorf("loading user config: %w", err)
 	}
-	configDir, err := sandbox.CanonicalPath(paths.GetConfigDir())
+	configDir, err := sandboxConfigMountDir()
 	if err != nil {
-		return fmt.Errorf("resolving config directory: %w", err)
+		return err
 	}
 
 	// When the gateway is a Docker one, authenticate its requests via the
@@ -683,6 +683,23 @@ func sandboxTTY(cmd *cobra.Command) bool {
 	headless, _ := cmd.Flags().GetBool("exec")
 	jsonOutput, _ := cmd.Flags().GetBool("json")
 	return !headless && !jsonOutput && isatty.IsTerminal(os.Stdin.Fd()) && isatty.IsTerminal(os.Stdout.Fd())
+}
+
+// sandboxConfigMountDir returns the config directory to mount into the sandbox.
+// It refuses a config root that would expose the data root.
+func sandboxConfigMountDir() (string, error) {
+	configDir, err := sandbox.CanonicalPath(paths.GetConfigDir())
+	if err != nil {
+		return "", fmt.Errorf("resolving config directory: %w", err)
+	}
+	dataDir, err := sandbox.CanonicalPath(paths.GetDataDir())
+	if err != nil {
+		return "", fmt.Errorf("resolving data directory: %w", err)
+	}
+	if rel, err := filepath.Rel(configDir, dataDir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+		return "", fmt.Errorf("sandbox config directory %s would expose the data directory %s; set --config-dir and --data-dir to separate directories", configDir, dataDir)
+	}
+	return configDir, nil
 }
 
 // State outside the writable workspace must not silently select a different DB.

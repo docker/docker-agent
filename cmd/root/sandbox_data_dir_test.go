@@ -24,8 +24,7 @@ func TestSandboxStateDirs_DataDirEnvironment(t *testing.T) {
 	require.NoError(t, err)
 	outside, err := sandbox.CanonicalPath(t.TempDir())
 	require.NoError(t, err)
-	t.Setenv("HOME", wd)
-	t.Setenv("USERPROFILE", wd)
+	testutil.SetHome(t, wd)
 
 	for _, tt := range []struct {
 		name    string
@@ -111,8 +110,7 @@ func TestSandboxStateDirs_ImplicitRun(t *testing.T) {
 	wd, err := sandbox.CanonicalPath(t.TempDir())
 	require.NoError(t, err)
 	t.Chdir(wd)
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("USERPROFILE", t.TempDir())
+	testutil.SetHome(t, t.TempDir())
 	t.Setenv("SANDBOX_VM_ID", "")
 	t.Setenv(envModelsGateway, "")
 	t.Setenv(cagentEnvModelsGateway, "")
@@ -180,6 +178,61 @@ esac
 			assert.Contains(t, string(data), "--data-dir "+tt.env)
 		})
 	}
+}
+
+func TestSandboxConfigMountRejectsLegacyConfigOverlappingData(t *testing.T) {
+	home := t.TempDir()
+	testutil.SetHome(t, home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".config"))
+	paths.SetRoot("")
+	paths.ResetRootsForTesting()
+	t.Cleanup(func() {
+		paths.SetRoot("")
+		paths.ResetRootsForTesting()
+	})
+
+	legacyConfig := filepath.Join(home, ".config", "cagent")
+	require.NoError(t, os.MkdirAll(legacyConfig, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(legacyConfig, "config.yaml"), []byte("settings: {}\n"), 0o600))
+
+	_, err := paths.EnsureRoots()
+	require.NoError(t, err)
+	assert.Equal(t, legacyConfig, paths.GetConfigDir())
+	assert.Equal(t, legacyConfig, paths.GetDataDir())
+	_, err = sandboxConfigMountDir()
+	require.ErrorContains(t, err, "would expose the data directory")
+	require.ErrorContains(t, err, "--config-dir and --data-dir")
+}
+
+func TestSandboxConfigMountRejectsSymlinkedConfigRoot(t *testing.T) {
+	home := t.TempDir()
+	testutil.SetHome(t, home)
+	dataBase := filepath.Join(home, "data")
+	t.Setenv("XDG_DATA_HOME", dataBase)
+	paths.SetRoot("")
+	paths.ResetRootsForTesting()
+	t.Cleanup(func() {
+		paths.SetRoot("")
+		paths.ResetRootsForTesting()
+	})
+
+	dataDir := filepath.Join(dataBase, "cagent")
+	require.NoError(t, os.MkdirAll(dataDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "session.db"), nil, 0o600))
+	configLink := filepath.Join(home, ".config", "cagent")
+	require.NoError(t, os.MkdirAll(filepath.Dir(configLink), 0o700))
+	if err := os.Symlink(dataDir, configLink); err != nil {
+		t.Skipf("cannot create symlink: %v", err)
+	}
+
+	_, err := paths.EnsureRoots()
+	require.NoError(t, err)
+	require.Equal(t, configLink, paths.GetConfigDir())
+	require.Equal(t, dataDir, paths.GetDataDir())
+	_, err = sandboxConfigMountDir()
+	require.ErrorContains(t, err, "would expose the data directory")
+	require.ErrorContains(t, err, "--config-dir and --data-dir")
 }
 
 func TestSandboxConfigMountExcludesDataRoot(t *testing.T) {
