@@ -1,3 +1,5 @@
+//go:build !docker_agent_wasm_small
+
 package paths_test
 
 import (
