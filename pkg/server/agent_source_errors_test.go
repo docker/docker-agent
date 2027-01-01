@@ -34,9 +34,9 @@ func TestAgentSourceErrorsAreTyped(t *testing.T) {
 	require.NotErrorIs(t, err, ErrAgentSourceUnavailable)
 	_, err = sm.GetAgentToolCount(t.Context(), "broken", "")
 	require.ErrorIs(t, err, ErrAgentSourceUnavailable)
-	err = sm.sourceLoadError("broken", context.Canceled)
+	err = sm.factory.sourceLoadError("broken", context.Canceled)
 	require.ErrorIs(t, err, context.Canceled)
-	err = sm.sourceLoadError("broken", context.DeadlineExceeded)
+	err = sm.factory.sourceLoadError("broken", context.DeadlineExceeded)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
