@@ -1,3 +1,5 @@
+//go:build !docker_agent_wasm_small
+
 // Package paths resolves the config, data and cache directories.
 //
 // Each root is, in order: an explicit override, an adopted XDG/native root, a
