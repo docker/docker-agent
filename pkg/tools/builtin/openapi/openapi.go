@@ -425,7 +425,7 @@ func (h *openAPIHandler) callTool(ctx context.Context, params openAPICallArgs) (
 
 	fullURL := h.baseURL + resolvedPath
 	if len(queryParams) > 0 {
-		fullURL += "?" + queryParams.Encode()
+		fullURL += "?" + h.encodeQuery(queryParams)
 	}
 
 	var reqBody io.Reader = http.NoBody
@@ -514,7 +514,9 @@ func (h *openAPIHandler) classifyParams(params openAPICallArgs) (string, url.Val
 			continue
 		}
 		if items, ok := value.([]any); ok {
-			h.addQueryArray(queryParams, key, items)
+			if values := arrayItems(items); len(values) > 0 {
+				queryParams[key] = values
+			}
 			continue
 		}
 		queryParams.Set(key, fmt.Sprint(value))
@@ -525,31 +527,52 @@ func (h *openAPIHandler) classifyParams(params openAPICallArgs) (string, url.Val
 
 func pathParam(value any) string {
 	if items, ok := value.([]any); ok {
-		parts := make([]string, len(items))
-		for i, item := range items {
-			parts[i] = url.PathEscape(fmt.Sprint(item))
-		}
 		// An empty segment would address the parent collection.
-		if joined := strings.Join(parts, ","); joined != "" {
+		if joined := joinEscaped(arrayItems(items), url.PathEscape); joined != "" {
 			return joined
 		}
 	}
 	return url.PathEscape(fmt.Sprint(value))
 }
 
-func (h *openAPIHandler) addQueryArray(query url.Values, key string, items []any) {
-	if len(items) == 0 {
-		return
-	}
-	values := make([]string, len(items))
-	for i, item := range items {
-		values[i] = fmt.Sprint(item)
-	}
-	for _, p := range h.parameters {
-		if p.In == "query" && p.Name == key && !p.Explode {
-			query.Set(key, strings.Join(values, ","))
-			return
+// arrayItems formats the items of an array parameter. Null items are left out,
+// like null parameters.
+func arrayItems(items []any) []string {
+	values := make([]string, 0, len(items))
+	for _, item := range items {
+		if item != nil {
+			values = append(values, fmt.Sprint(item))
 		}
 	}
-	query[key] = values
+	return values
+}
+
+// joinEscaped separates values with literal commas: an escaped comma is part of
+// a value.
+func joinEscaped(values []string, escape func(string) string) string {
+	parts := make([]string, len(values))
+	for i, value := range values {
+		parts[i] = escape(value)
+	}
+	return strings.Join(parts, ",")
+}
+
+// encodeQuery encodes query sorted by key, as [url.Values.Encode] does, but
+// joins the values of the parameters that disable explode.
+func (h *openAPIHandler) encodeQuery(query url.Values) string {
+	var parts []string
+	for _, key := range slices.Sorted(maps.Keys(query)) {
+		if h.explodes(key) {
+			parts = append(parts, url.Values{key: query[key]}.Encode())
+		} else {
+			parts = append(parts, url.QueryEscape(key)+"="+joinEscaped(query[key], url.QueryEscape))
+		}
+	}
+	return strings.Join(parts, "&")
+}
+
+func (h *openAPIHandler) explodes(key string) bool {
+	return !slices.ContainsFunc(h.parameters, func(p openAPIParameter) bool {
+		return p.In == "query" && p.Name == key && !p.Explode
+	})
 }

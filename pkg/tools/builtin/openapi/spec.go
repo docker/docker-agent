@@ -340,21 +340,36 @@ func (r *specResolver) schemaToProperty(raw any) map[string]any {
 	prop := schemaProperty(s)
 	if items, ok := mapLookup(s, "items"); ok && prop["type"] == "array" {
 		item := r.resolveMapping(items, map[string]bool{}, refSiblingsSchema)
-		if hasScalarType(item) {
-			prop["items"] = schemaProperty(item)
+		if typ := scalarItemType(item); typ != nil {
+			itemProp := schemaProperty(item)
+			itemProp["type"] = typ
+			prop["items"] = itemProp
 		}
 	}
 	return prop
 }
 
-// hasScalarType reports whether s declares a type that schemaProperty fully
-// describes. It drops the fields of objects and the items of nested arrays.
-func hasScalarType(s yaml.MapSlice) bool {
-	if _, ok := mapLookup(s, "type"); !ok {
-		return false
+// scalarItemType returns the type of array items, including "null" when they
+// are nullable. It returns nil for items that schemaProperty does not fully
+// describe: it drops the fields of objects and the items of nested arrays.
+func scalarItemType(s yaml.MapSlice) any {
+	raw, _ := mapLookup(s, "type")
+	types := schemaTypeList(raw)
+	if len(types) == 0 || slices.Contains(types, "array") || slices.Contains(types, "object") {
+		return nil
 	}
-	typ := schemaTypeFromMap(s)
-	return typ != "array" && typ != "object"
+	// OpenAPI 3.0 has no "null" type.
+	if nullable, _ := mapLookupBool(s, "nullable"); nullable && !slices.Contains(types, "null") {
+		types = append(types, "null")
+	}
+	if len(types) == 1 {
+		return types[0]
+	}
+	union := make([]any, len(types))
+	for i, typ := range types {
+		union[i] = typ
+	}
+	return union
 }
 
 func schemaProperty(s yaml.MapSlice) map[string]any {
