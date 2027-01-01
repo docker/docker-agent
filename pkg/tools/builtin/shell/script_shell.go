@@ -1,14 +1,17 @@
 package shell
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -218,8 +221,33 @@ func (t *ScriptToolSet) Tools(context.Context) ([]tools.Tool, error) {
 	return toolsList, nil
 }
 
+type scriptArgs map[string]any
+
+// UnmarshalJSON keeps numbers as written: float64 rounds integers above 2^53
+// and prints large ones in scientific notation.
+func (a *scriptArgs) UnmarshalJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return dec.Decode((*map[string]any)(a))
+}
+
+// formatArg returns the text a script sees for an argument. Numbers never use
+// an exponent, and a whole number written as 3.0 is still passed as 3.
+func formatArg(value any) string {
+	n, ok := value.(json.Number)
+	if !ok {
+		return fmt.Sprintf("%v", value)
+	}
+	if strings.ContainsAny(n.String(), ".eE") {
+		if f, err := n.Float64(); err == nil {
+			return strconv.FormatFloat(f, 'f', -1, 64)
+		}
+	}
+	return n.String()
+}
+
 func (t *ScriptToolSet) execute(ctx context.Context, rt tools.Runtime, toolConfig *latest.ScriptShellToolConfig, toolCall tools.ToolCall) (*tools.ToolCallResult, error) {
-	var params map[string]any
+	var params scriptArgs
 	if toolCall.Function.Arguments != "" {
 		if err := tools.UnmarshalToolArguments(ctx, toolCall, &params); err != nil {
 			return nil, fmt.Errorf("invalid arguments: %w", err)
@@ -277,7 +305,7 @@ func (t *ScriptToolSet) execute(ctx context.Context, rt tools.Runtime, toolConfi
 		if _, declared := toolConfig.Args[key]; !declared {
 			continue
 		}
-		valueStr := fmt.Sprintf("%v", value)
+		valueStr := formatArg(value)
 		// Go's os/exec rejects NUL bytes with generic errors. We check here
 		// to provide a clearer error message.
 		if strings.ContainsRune(valueStr, 0) {
