@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -129,10 +130,18 @@ func TestValidatedSkill(t *testing.T) {
 	require.Error(t, err)
 }
 
+type mockSkillListPage struct {
+	skillURIs  []string
+	ttlMs      *int64
+	cacheScope string
+	onRequest  func()
+}
+
 type mockSkillsServer struct {
 	mu        sync.Mutex
 	skills    map[string]skillEntry
 	listOrder []string
+	listPages []mockSkillListPage
 	files     map[string][]byte
 	dirs      map[string][]map[string]any
 	readCount atomic.Int64
@@ -185,6 +194,36 @@ func (m *mockSkillsServer) handler() http.Handler {
 				Cursor string `json:"cursor"`
 			}
 			_ = json.Unmarshal(req.Params, &p)
+			if len(m.listPages) > 0 {
+				idx := 0
+				if p.Cursor != "" {
+					if _, err := fmt.Sscanf(p.Cursor, "page-%d", &idx); err != nil || idx < 0 || idx >= len(m.listPages) {
+						replyErr(-32602, "invalid cursor")
+						return
+					}
+				}
+				page := m.listPages[idx]
+				if page.onRequest != nil {
+					page.onRequest()
+				}
+				pageSkills := make([]skillEntry, 0, len(page.skillURIs))
+				for _, uri := range page.skillURIs {
+					pageSkills = append(pageSkills, m.skills[uri])
+				}
+				res := map[string]any{
+					"resultType": "complete",
+					"skills":     pageSkills,
+					"cacheScope": page.cacheScope,
+				}
+				if page.ttlMs != nil {
+					res["ttlMs"] = *page.ttlMs
+				}
+				if idx+1 < len(m.listPages) {
+					res["nextCursor"] = fmt.Sprintf("page-%d", idx+1)
+				}
+				reply(res)
+				return
+			}
 			idx := 0
 			if p.Cursor == "page2" {
 				idx = 1
@@ -454,4 +493,315 @@ func TestMCPSkillsStdioDemoEndToEnd(t *testing.T) {
 	fileOut, err := ts.ReadMCPSkillFile(t.Context(), "skill://code-review/SKILL.md", "references/checklist.md")
 	require.NoError(t, err)
 	assert.Contains(t, fileOut, "Check correctness, tests, and compatibility.")
+}
+
+type fakeSkillClock struct {
+	mu  sync.Mutex
+	cur time.Time
+}
+
+func newFakeSkillClock(start time.Time) *fakeSkillClock {
+	return &fakeSkillClock{cur: start}
+}
+
+func (c *fakeSkillClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cur
+}
+
+func (c *fakeSkillClock) set(ts time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cur = ts
+}
+
+func (c *fakeSkillClock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cur = c.cur.Add(d)
+}
+
+func newTestSkillsFixture(t *testing.T, pages []mockSkillListPage, clock *fakeSkillClock) (*Toolset, *mockSkillsServer) {
+	t.Helper()
+
+	alphaMD := []byte("---\nname: alpha\ndescription: Alpha skill\n---\n# Alpha\n")
+	betaMD := []byte("---\nname: beta\ndescription: Beta skill\n---\n# Beta\n")
+
+	mock := &mockSkillsServer{
+		listPages: pages,
+		skills: map[string]skillEntry{
+			"skill://alpha/SKILL.md": {
+				URI:         "skill://alpha/SKILL.md",
+				Frontmatter: map[string]any{"name": "alpha", "description": "Alpha skill"},
+				Resources: skillResources{
+					Present:  true,
+					Manifest: []skillResource{{URI: "skill://alpha/SKILL.md", Digest: sha256Digest(alphaMD), Size: int64(len(alphaMD))}},
+				},
+			},
+			"skill://beta/SKILL.md": {
+				URI:         "skill://beta/SKILL.md",
+				Frontmatter: map[string]any{"name": "beta", "description": "Beta skill"},
+				Resources: skillResources{
+					Present:  true,
+					Manifest: []skillResource{{URI: "skill://beta/SKILL.md", Digest: sha256Digest(betaMD), Size: int64(len(betaMD))}},
+				},
+			},
+		},
+		files: map[string][]byte{
+			"skill://alpha/SKILL.md": alphaMD,
+			"skill://beta/SKILL.md":  betaMD,
+		},
+	}
+
+	srv := httptest.NewServer(mock.handler())
+	t.Cleanup(srv.Close)
+
+	ts := NewRemoteToolsetWithAllowPrivateIPs("docs", srv.URL, "streamable", nil, nil, true, lifecycle.Policy{})
+	ts.SetExperimentalSkills(true)
+	require.NoError(t, ts.Start(t.Context()))
+	t.Cleanup(func() { require.NoError(t, ts.Stop(t.Context())) })
+
+	sc := ts.mcpClient.(*remoteMCPClient).skills
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	sc.now = clock.now
+
+	return ts, mock
+}
+
+func TestClampSkillListTTL(t *testing.T) {
+	t.Parallel()
+
+	maxMs := maxSkillListCacheTTL.Milliseconds()
+	for _, tc := range []struct {
+		name  string
+		ttlMs int64
+		want  time.Duration
+	}{
+		{name: "zero", ttlMs: 0, want: 0},
+		{name: "negative", ttlMs: -1, want: 0},
+		{name: "min int64", ttlMs: math.MinInt64, want: 0},
+		{name: "one millisecond", ttlMs: 1, want: time.Millisecond},
+		{name: "normal positive", ttlMs: 30_000, want: 30 * time.Second},
+		{name: "exact cap", ttlMs: maxMs, want: maxSkillListCacheTTL},
+		{name: "cap plus one", ttlMs: maxMs + 1, want: maxSkillListCacheTTL},
+		{name: "overflow boundary", ttlMs: math.MaxInt64/int64(time.Millisecond) + 1, want: maxSkillListCacheTTL},
+		{name: "max int64", ttlMs: math.MaxInt64, want: maxSkillListCacheTTL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, clampSkillListTTL(tc.ttlMs))
+		})
+	}
+}
+
+func TestMCPSkillsListPaginationFreshness(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 7, 28, 12, 0, 0, 0, time.UTC)
+
+	t.Run("early page expires before slow later page deadline", func(t *testing.T) {
+		t.Parallel()
+		clock := newFakeSkillClock(base)
+		ts, mock := newTestSkillsFixture(t, []mockSkillListPage{
+			{
+				skillURIs:  []string{"skill://alpha/SKILL.md"},
+				ttlMs:      new(int64(10_000)),
+				cacheScope: "public",
+			},
+			{
+				skillURIs:  []string{"skill://beta/SKILL.md"},
+				ttlMs:      new(int64(60_000)),
+				cacheScope: "public",
+				onRequest:  func() { clock.advance(7 * time.Second) },
+			},
+		}, clock)
+
+		listed, err := ts.ListMCPSkills(t.Context())
+		require.NoError(t, err)
+		require.Len(t, listed, 2)
+		assert.Zero(t, mock.readCount.Load())
+		assert.Equal(t, int64(2), mock.listCount.Load())
+
+		clock.set(base.Add(10*time.Second - time.Millisecond))
+		listed2, err := ts.ListMCPSkills(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, listed, listed2)
+		assert.Equal(t, int64(2), mock.listCount.Load())
+
+		clock.set(base.Add(10 * time.Second))
+		listed3, err := ts.ListMCPSkills(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, listed, listed3)
+		assert.Equal(t, int64(4), mock.listCount.Load())
+	})
+
+	t.Run("early page expires before later page arrives", func(t *testing.T) {
+		t.Parallel()
+		clock := newFakeSkillClock(base)
+		ts, mock := newTestSkillsFixture(t, []mockSkillListPage{
+			{
+				skillURIs:  []string{"skill://alpha/SKILL.md"},
+				ttlMs:      new(int64(5_000)),
+				cacheScope: "public",
+			},
+			{
+				skillURIs:  []string{"skill://beta/SKILL.md"},
+				ttlMs:      new(int64(60_000)),
+				cacheScope: "public",
+				onRequest:  func() { clock.advance(8 * time.Second) },
+			},
+		}, clock)
+
+		listed, err := ts.ListMCPSkills(t.Context())
+		require.NoError(t, err)
+		require.Len(t, listed, 2)
+		assert.Zero(t, mock.readCount.Load())
+		assert.Equal(t, int64(2), mock.listCount.Load())
+
+		// Next call refetches immediately without advancing the clock.
+		listed2, err := ts.ListMCPSkills(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, listed, listed2)
+		assert.Equal(t, int64(4), mock.listCount.Load())
+	})
+
+	t.Run("later page has earlier absolute deadline", func(t *testing.T) {
+		t.Parallel()
+		clock := newFakeSkillClock(base)
+		ts, mock := newTestSkillsFixture(t, []mockSkillListPage{
+			{
+				skillURIs:  []string{"skill://alpha/SKILL.md"},
+				ttlMs:      new(int64(60_000)),
+				cacheScope: "public",
+			},
+			{
+				skillURIs:  []string{"skill://beta/SKILL.md"},
+				ttlMs:      new(int64(5_000)),
+				cacheScope: "public",
+				onRequest:  func() { clock.advance(2 * time.Second) },
+			},
+		}, clock)
+
+		listed, err := ts.ListMCPSkills(t.Context())
+		require.NoError(t, err)
+		require.Len(t, listed, 2)
+		assert.Equal(t, int64(2), mock.listCount.Load())
+
+		clock.set(base.Add(7*time.Second - time.Millisecond))
+		listed2, err := ts.ListMCPSkills(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, listed, listed2)
+		assert.Equal(t, int64(2), mock.listCount.Load())
+
+		clock.set(base.Add(7 * time.Second))
+		listed3, err := ts.ListMCPSkills(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, listed, listed3)
+		assert.Equal(t, int64(4), mock.listCount.Load())
+	})
+}
+
+func TestMCPSkillsListCacheTTLBoundsAndNoCache(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 7, 28, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name  string
+		ttlMs int64
+	}{
+		{name: "max int64", ttlMs: math.MaxInt64},
+		{name: "duration overflow boundary", ttlMs: math.MaxInt64/int64(time.Millisecond) + 1},
+	} {
+		t.Run("clamps "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			clock := newFakeSkillClock(base)
+			ts, mock := newTestSkillsFixture(t, []mockSkillListPage{
+				{
+					skillURIs:  []string{"skill://alpha/SKILL.md"},
+					ttlMs:      new(tc.ttlMs),
+					cacheScope: "public",
+				},
+			}, clock)
+
+			listed, err := ts.ListMCPSkills(t.Context())
+			require.NoError(t, err)
+			require.Len(t, listed, 1)
+			assert.Equal(t, int64(1), mock.listCount.Load())
+
+			clock.set(base.Add(maxSkillListCacheTTL - time.Millisecond))
+			listed2, err := ts.ListMCPSkills(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, listed, listed2)
+			assert.Equal(t, int64(1), mock.listCount.Load())
+
+			clock.set(base.Add(maxSkillListCacheTTL))
+			listed3, err := ts.ListMCPSkills(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, listed, listed3)
+			assert.Equal(t, int64(2), mock.listCount.Load())
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		pages []mockSkillListPage
+	}{
+		{
+			name: "zero ttl",
+			pages: []mockSkillListPage{
+				{skillURIs: []string{"skill://alpha/SKILL.md"}, ttlMs: new(int64(0)), cacheScope: "public"},
+			},
+		},
+		{
+			name: "omitted ttl",
+			pages: []mockSkillListPage{
+				{skillURIs: []string{"skill://alpha/SKILL.md"}, ttlMs: nil, cacheScope: "public"},
+			},
+		},
+		{
+			name: "negative ttl",
+			pages: []mockSkillListPage{
+				{skillURIs: []string{"skill://alpha/SKILL.md"}, ttlMs: new(int64(-1)), cacheScope: "public"},
+			},
+		},
+		{
+			name: "min int64 ttl",
+			pages: []mockSkillListPage{
+				{skillURIs: []string{"skill://alpha/SKILL.md"}, ttlMs: new(int64(math.MinInt64)), cacheScope: "public"},
+			},
+		},
+		{
+			name: "private page with public page",
+			pages: []mockSkillListPage{
+				{skillURIs: []string{"skill://alpha/SKILL.md"}, ttlMs: new(int64(60_000)), cacheScope: "public"},
+				{skillURIs: []string{"skill://beta/SKILL.md"}, ttlMs: new(int64(60_000)), cacheScope: "private"},
+			},
+		},
+		{
+			name: "empty cacheScope page with public page",
+			pages: []mockSkillListPage{
+				{skillURIs: []string{"skill://alpha/SKILL.md"}, ttlMs: new(int64(60_000)), cacheScope: ""},
+				{skillURIs: []string{"skill://beta/SKILL.md"}, ttlMs: new(int64(60_000)), cacheScope: "public"},
+			},
+		},
+	} {
+		t.Run("no cache "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			clock := newFakeSkillClock(base)
+			ts, mock := newTestSkillsFixture(t, tc.pages, clock)
+
+			listed, err := ts.ListMCPSkills(t.Context())
+			require.NoError(t, err)
+			require.Len(t, listed, len(tc.pages))
+			assert.Equal(t, int64(len(tc.pages)), mock.listCount.Load())
+
+			listed2, err := ts.ListMCPSkills(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, listed, listed2)
+			assert.Equal(t, int64(2*len(tc.pages)), mock.listCount.Load())
+		})
+	}
 }
