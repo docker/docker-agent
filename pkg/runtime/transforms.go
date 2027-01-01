@@ -98,14 +98,14 @@ func (r *LocalRuntime) prepareMessages(
 	msgs []chat.Message,
 ) []chat.Message {
 	modelID := model.ID()
-	catalogModel, err := r.modelsStore.GetModel(ctx, modelID)
+	catalogModel, err := r.models.store.GetModel(ctx, modelID)
 	if err != nil {
 		slog.DebugContext(ctx, "Failed to resolve model capabilities for message transforms", "model", modelID.String(), "error", err)
 	}
 	cfg := model.BaseConfig()
 	caps := modelinfo.ResolveCapsFromModel(catalogModel, cfg.CapsOverride())
 	if catalogModel == nil && cfg.CapsOverride() == nil {
-		if aliased, ok := modelinfo.AliasedCatalogCaps(ctx, r.modelsStore, modelID); ok {
+		if aliased, ok := modelinfo.AliasedCatalogCaps(ctx, r.models.store, modelID); ok {
 			caps = aliased
 		} else {
 			caps = providerFallbackCaps(ctx, cfg.ModelConfig, modelID)

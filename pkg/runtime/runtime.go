@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"os"
 	"slices"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,12 +17,10 @@ import (
 	"github.com/docker/docker-agent/pkg/config/types"
 	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/model/provider"
-	"github.com/docker/docker-agent/pkg/model/provider/dmr/dmrmodels"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/permissions"
 	"github.com/docker/docker-agent/pkg/runtime/artifacts"
 	"github.com/docker/docker-agent/pkg/runtime/inspection"
-	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/sessiontitle"
@@ -150,8 +147,6 @@ type LocalRuntime struct {
 	// never held across hooks).
 	transferEmitMu     sync.Mutex
 	tracer             trace.Tracer
-	modelsDevFallback  func() *modelsdev.Database
-	modelsStore        ModelStore
 	nonInteractive     bool
 	startupInfoEmitted atomic.Bool // Track if startup info has been emitted to avoid unnecessary duplication
 	elicitation        elicitationCoordinator
@@ -188,15 +183,13 @@ type LocalRuntime struct {
 	// generatedFiles caches per-owner-session workspace roots and manifest
 	// records for [LocalRuntime.ResolveGeneratedFile]. Seeded by
 	// materialization, filled lazily for restored sessions.
-	artifactsOnce    sync.Once
-	artifactService  *artifacts.Service
-	workingDir       string // Working directory for hooks execution
-	modelSwitcherCfg *modelcatalog.Config
-	deferChatGPTAuth bool
-	providerRegistry *provider.Registry
-	catalogOnce      sync.Once
-	modelCatalog     *modelcatalog.Catalog
-	modelContexts    modelContextCache
+	artifactsOnce   sync.Once
+	artifactService *artifacts.Service
+	workingDir      string // Working directory for hooks execution
+
+	// models owns model catalog resolution, model switching, thinking-level
+	// resolution, and discovered model context caching.
+	models modelSwitcher
 
 	// hooks owns hook registry setup, auto-injectors, per-agent executors,
 	// and lifecycle hook dispatch.
@@ -269,12 +262,6 @@ type LocalRuntime struct {
 	// and per-turn tool listing/filtering.
 	toolsets toolsetCoordinator
 
-	// dmrModelLister lists the models pulled locally in Docker Model Runner,
-	// used to populate DMR entries in the model picker. Defaults to
-	// dmrmodels.ListModelsWithMetadata in NewLocalRuntime; left nil by runtimes built directly
-	// (e.g. tests) so DMR discovery stays opt-in. Tests inject a stub here.
-	dmrModelLister func(ctx context.Context) ([]dmrmodels.Model, error)
-
 	// now is the runtime's clock. Defaults to time.Now and can be replaced
 	// in tests via WithClock to make timestamps and cooldown windows
 	// deterministic. Runtime-recorded timestamps (assistant message
@@ -340,11 +327,11 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 		fallback:                     newFallbackExecutor(),
 		now:                          time.Now,
 		telemetry:                    defaultTelemetry{},
-		providerRegistry:             provider.EmptyRegistry(),
 		maxOverflowCompactions:       defaultMaxOverflowCompactions,
 		streamStoppedDeliveryTimeout: defaultStreamStoppedDeliveryTimeout,
-		dmrModelLister:               dmrmodels.ListModelsWithMetadata,
 	}
+	r.models.initDefaults()
+	r.models.init(r.modelSwitcherDeps())
 	r.delegation.init(r, opts)
 	r.toolsets.init(toolsetDeps{
 		team:                r.team,
@@ -420,7 +407,7 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 		emitError:              r.emitError,
 	}
 
-	if err := r.hooks.initRegistry(r.team, r.providerRegistry, r.routing.defaultAgent, r.cacheResponseBuiltin, r.skipsResponseCache); err != nil {
+	if err := r.hooks.initRegistry(r.team, r.models.providerRegistry, r.routing.defaultAgent, r.cacheResponseBuiltin, r.skipsResponseCache); err != nil {
 		return nil, err
 	}
 
@@ -439,17 +426,7 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 		}
 	}
 
-	if r.modelsStore == nil {
-		// Precedence: an explicit WithModelStore (already set above) wins; then a
-		// store carried on the modelcatalog.Config (the team loader shares the
-		// one it warmed so the first /model open skips the cold catalog parse);
-		// otherwise a lazy store constructed on first use.
-		if r.modelSwitcherCfg != nil && r.modelSwitcherCfg.ModelsStore != nil {
-			r.modelsStore = r.modelSwitcherCfg.ModelsStore
-		} else {
-			r.modelsStore = &lazyModelStore{fallback: r.modelsDevFallback}
-		}
-	}
+	r.models.initStore()
 
 	// Validate that the current agent exists and has a model
 	// (the router's current name might have been changed by WithCurrentAgent)
@@ -736,12 +713,12 @@ func (r *LocalRuntime) agentDetailsFromTeamWithPending(ctx context.Context) ([]A
 			}
 			if a.HasHarness() {
 				var pending bool
-				thinking, pending = r.harnessThinkingLabelWithPending(ctx, a.Harness())
+				thinking, pending = r.models.harnessThinkingLabelWithPending(ctx, a.Harness())
 				if pending {
 					pendingHarnesses = append(pendingHarnesses, a.Harness())
 				}
 			} else {
-				thinking = r.agentThinkingLabel(ctx, a)
+				thinking = r.models.agentThinkingLabel(ctx, a)
 			}
 		}
 
@@ -756,38 +733,6 @@ func (r *LocalRuntime) agentDetailsFromTeamWithPending(ctx context.Context) ([]A
 		}
 	}
 	return details, pendingHarnesses
-}
-
-// agentThinkingLabel returns a short, user-facing label for the effective
-// thinking-effort level of the agent's current model: the effort level (e.g.
-// "high"), "adaptive" for adaptive budgets, the decimal token count for
-// token-based budgets, "off" when thinking is disabled on a reasoning-capable
-// model, or "" when the model has no selectable thinking configuration to
-// display. A harness agent shows its effort, "adaptive" while its CLI picks it.
-func (r *LocalRuntime) agentThinkingLabel(ctx context.Context, a *agent.Agent) string {
-	if a.HasHarness() {
-		return r.harnessThinkingLabel(ctx, a.Harness())
-	}
-	models := a.EffectiveModels()
-	if len(models) == 0 {
-		return ""
-	}
-	cfg := models[0].BaseConfig().ModelConfig
-	// Only models that can actually reason get a thinking line.
-	if !r.modelSupportsThinking(ctx, &cfg) {
-		return ""
-	}
-	budget := cfg.ThinkingBudget
-	if budget == nil || budget.IsDisabled() {
-		return "off"
-	}
-	if l, ok := budget.EffortLevel(); ok {
-		return l.String()
-	}
-	if budget.IsAdaptive() {
-		return "adaptive"
-	}
-	return strconv.Itoa(budget.Tokens) // token-based budget
 }
 
 // SessionStore returns the session store for browsing/loading past sessions.

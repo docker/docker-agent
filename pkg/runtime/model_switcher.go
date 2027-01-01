@@ -6,18 +6,117 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/effort"
 	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/model/provider"
+	"github.com/docker/docker-agent/pkg/model/provider/dmr/dmrmodels"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/modelinfo"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
+	"github.com/docker/docker-agent/pkg/team"
 )
+
+type modelSwitcherDeps struct {
+	team               *team.Team
+	newHarnessProvider func(cfg *latest.HarnessConfig) (harness.Provider, error)
+	currentAgentName   func() string
+	now                func() time.Time
+}
+
+// modelSwitcher owns model catalog resolution, model switching, thinking-level
+// resolution, and discovered model context caching for a LocalRuntime.
+type modelSwitcher struct {
+	deps modelSwitcherDeps
+
+	modelsDevFallback func() *modelsdev.Database
+	store             ModelStore
+	cfg               *modelcatalog.Config
+	deferChatGPTAuth  bool
+	providerRegistry  *provider.Registry
+	catalogOnce       sync.Once
+	modelCatalog      *modelcatalog.Catalog
+	contexts          modelContextCache
+	// dmrModelLister lists the models pulled locally in Docker Model Runner,
+	// used to populate DMR entries in the model picker. Defaults to
+	// dmrmodels.ListModelsWithMetadata in NewLocalRuntime; left nil by runtimes
+	// built directly (e.g. tests) so DMR discovery stays opt-in.
+	dmrModelLister func(ctx context.Context) ([]dmrmodels.Model, error)
+}
+
+func (m *modelSwitcher) initDefaults() {
+	m.providerRegistry = provider.EmptyRegistry()
+	m.dmrModelLister = dmrmodels.ListModelsWithMetadata
+}
+
+func (m *modelSwitcher) init(deps modelSwitcherDeps) {
+	m.deps = deps
+}
+
+func (m *modelSwitcher) resolvedStore() ModelStore {
+	if m.store != nil {
+		return m.store
+	}
+	if m.cfg != nil && m.cfg.ModelsStore != nil {
+		return m.cfg.ModelsStore
+	}
+	return &lazyModelStore{fallback: m.modelsDevFallback}
+}
+
+func (m *modelSwitcher) initStore() {
+	if m.store == nil {
+		// Precedence: an explicit WithModelStore (already set above) wins; then a
+		// store carried on the modelcatalog.Config (the team loader shares the
+		// one it warmed so the first /model open skips the cold catalog parse);
+		// otherwise a lazy store constructed on first use.
+		m.store = m.resolvedStore()
+	}
+	if m.modelCatalog != nil {
+		m.modelCatalog.Store = m.store
+	}
+}
+
+func (m *modelSwitcher) setConfig(cfg *modelcatalog.Config) {
+	if cfg != nil && cfg.ProviderRegistry == nil {
+		cfgCopy := *cfg
+		cfgCopy.ProviderRegistry = m.providerRegistry
+		cfg = &cfgCopy
+	}
+	if cfg != nil && cfg.ProviderRegistry != nil {
+		m.providerRegistry = cfg.ProviderRegistry
+	}
+	m.cfg = cfg
+}
+
+func (m *modelSwitcher) agent(name string) (*agent.Agent, error) {
+	if m.deps.team == nil {
+		return nil, errors.New("team not configured")
+	}
+	return m.deps.team.Agent(name)
+}
+
+func (m *modelSwitcher) currentAgentName() string {
+	if m.deps.currentAgentName == nil {
+		return ""
+	}
+	return m.deps.currentAgentName()
+}
+
+func (r *LocalRuntime) modelSwitcherDeps() modelSwitcherDeps {
+	return modelSwitcherDeps{
+		team:               r.team,
+		newHarnessProvider: r.newHarnessProvider,
+		currentAgentName:   r.currentAgentName,
+		now:                r.now,
+	}
+}
 
 // SetAgentModel implements [ModelSwitcher.SetAgentModel] for LocalRuntime.
 func (r *LocalRuntime) SetAgentModel(ctx context.Context, agentName, modelRef string) error {
@@ -25,7 +124,7 @@ func (r *LocalRuntime) SetAgentModel(ctx context.Context, agentName, modelRef st
 	owner.modelSwitchMu.Lock()
 	defer owner.modelSwitchMu.Unlock()
 
-	snap, err := r.setAgentModelInternal(ctx, agentName, modelRef)
+	snap, err := r.models.setAgentModel(ctx, agentName, modelRef)
 	if err != nil {
 		return err
 	}
@@ -37,7 +136,11 @@ func (r *LocalRuntime) SetAgentModel(ctx context.Context, agentName, modelRef st
 // [modelcatalog.Config], i.e. whether [LocalRuntime.SetAgentModel] / [LocalRuntime.AvailableModels]
 // will return real data instead of the no-config empty path.
 func (r *LocalRuntime) SupportsModelSwitching() bool {
-	return r.modelSwitcherCfg != nil
+	return r.models.supportsSwitching()
+}
+
+func (m *modelSwitcher) supportsSwitching() bool {
+	return m.cfg != nil
 }
 
 // RefreshModelsCatalog forces a refetch of the models.dev catalog backing
@@ -45,7 +148,11 @@ func (r *LocalRuntime) SupportsModelSwitching() bool {
 // [ErrUnsupported] when the runtime's model store cannot refresh (e.g. an
 // in-memory test store).
 func (r *LocalRuntime) RefreshModelsCatalog(ctx context.Context) error {
-	refresher, ok := r.modelsStore.(interface {
+	return r.models.refreshCatalog(ctx)
+}
+
+func (m *modelSwitcher) refreshCatalog(ctx context.Context) error {
+	refresher, ok := m.store.(interface {
 		Refresh(ctx context.Context) error
 	})
 	if !ok {
@@ -60,7 +167,11 @@ func (r *LocalRuntime) RefreshModelsCatalog(ctx context.Context) error {
 // supports (see [modelinfo.SupportedThinkingLevels]), re-creates the
 // provider(s) with the new level, and installs them as a runtime override.
 func (r *LocalRuntime) CycleAgentThinkingLevel(ctx context.Context, agentName string) (effort.Level, error) {
-	return r.applyAgentThinkingLevel(ctx, agentName, func(supported []effort.Level, current effort.Level) (effort.Level, error) {
+	return r.models.cycleAgentThinkingLevel(ctx, agentName)
+}
+
+func (m *modelSwitcher) cycleAgentThinkingLevel(ctx context.Context, agentName string) (effort.Level, error) {
+	return m.applyAgentThinkingLevel(ctx, agentName, func(supported []effort.Level, current effort.Level) (effort.Level, error) {
 		// Clamp first so a configured level the model does not support re-enters
 		// the cycle at the nearest supported tier instead of resetting it. An
 		// unset level (a harness on its CLI default) starts the cycle instead.
@@ -75,7 +186,11 @@ func (r *LocalRuntime) CycleAgentThinkingLevel(ctx context.Context, agentName st
 // LocalRuntime. The requested level must be one the agent's current model
 // supports; otherwise an error listing the supported levels is returned.
 func (r *LocalRuntime) SetAgentThinkingLevel(ctx context.Context, agentName string, level effort.Level) (effort.Level, error) {
-	return r.applyAgentThinkingLevel(ctx, agentName, func(supported []effort.Level, _ effort.Level) (effort.Level, error) {
+	return r.models.setAgentThinkingLevel(ctx, agentName, level)
+}
+
+func (m *modelSwitcher) setAgentThinkingLevel(ctx context.Context, agentName string, level effort.Level) (effort.Level, error) {
+	return m.applyAgentThinkingLevel(ctx, agentName, func(supported []effort.Level, _ effort.Level) (effort.Level, error) {
 		if !slices.Contains(supported, level) {
 			return "", fmt.Errorf("thinking level %q is not supported by this model (supported: %s)", level, levelNames(supported))
 		}
@@ -99,13 +214,13 @@ func levelNames(levels []effort.Level) string {
 // EffectiveModels itself) and applyAgentThinkingLevel (the setter path,
 // which must reuse the exact same snapshot it later re-creates providers
 // from — see resolveAgentThinkingLevels for why that sharing matters).
-func (r *LocalRuntime) resolveThinkingLevelsForModels(ctx context.Context, models []provider.Provider) ([]effort.Level, effort.Level, error) {
+func (m *modelSwitcher) resolveThinkingLevelsForModels(ctx context.Context, models []provider.Provider) ([]effort.Level, effort.Level, error) {
 	if len(models) == 0 {
 		return nil, "", errors.New("agent has no model configured")
 	}
 
 	baseCfg := models[0].BaseConfig().ModelConfig
-	if !r.modelSupportsThinking(ctx, &baseCfg) {
+	if !m.modelSupportsThinking(ctx, &baseCfg) {
 		return nil, "", fmt.Errorf("model %q does not support thinking levels: %w", baseCfg.DisplayOrModel(), ErrUnsupported)
 	}
 
@@ -125,31 +240,35 @@ func (r *LocalRuntime) resolveThinkingLevelsForModels(ctx context.Context, model
 // for both resolution and provider recreation (a second, later
 // EffectiveModels() call could race a concurrent /model change or scoped
 // override and validate against one model while applying to another).
-func (r *LocalRuntime) resolveAgentThinkingLevels(ctx context.Context, agentName string) ([]effort.Level, effort.Level, error) {
-	if r.modelSwitcherCfg == nil {
+func (m *modelSwitcher) resolveAgentThinkingLevels(ctx context.Context, agentName string) ([]effort.Level, effort.Level, error) {
+	if m.cfg == nil {
 		return nil, "", ErrUnsupported
 	}
 
-	a, err := r.team.Agent(agentName)
+	a, err := m.agent(agentName)
 	if err != nil {
 		return nil, "", fmt.Errorf("agent not found: %w", err)
 	}
 	if a.HasHarness() {
-		caps, err := r.harnessThinkingLevels(harness.WithNonBlockingDiscovery(ctx), a.Harness())
+		caps, err := m.harnessThinkingLevels(harness.WithNonBlockingDiscovery(ctx), a.Harness())
 		if err != nil {
 			return nil, "", err
 		}
 		return caps.Levels, caps.Current, nil
 	}
 
-	return r.resolveThinkingLevelsForModels(ctx, a.EffectiveModels())
+	return m.resolveThinkingLevelsForModels(ctx, a.EffectiveModels())
 }
 
 // ResolveCurrentAgentThinkingLevels returns the thinking-effort levels the
 // current agent's active model supports, preserving lookup errors such as
 // [harness.ErrDiscoveryPending] and [ErrUnsupported].
 func (r *LocalRuntime) ResolveCurrentAgentThinkingLevels(ctx context.Context) ([]effort.Level, error) {
-	supported, _, err := r.resolveAgentThinkingLevels(ctx, r.currentAgentName())
+	return r.models.resolveCurrentAgentThinkingLevels(ctx)
+}
+
+func (m *modelSwitcher) resolveCurrentAgentThinkingLevels(ctx context.Context) ([]effort.Level, error) {
+	supported, _, err := m.resolveAgentThinkingLevels(ctx, m.currentAgentName())
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +283,11 @@ func (r *LocalRuntime) ResolveCurrentAgentThinkingLevels(ctx context.Context) ([
 // vocabulary, because SetAgentThinkingLevel hard-rejects any level outside
 // it.
 func (r *LocalRuntime) CurrentAgentThinkingLevels(ctx context.Context) []effort.Level {
-	supported, err := r.ResolveCurrentAgentThinkingLevels(ctx)
+	return r.models.currentAgentThinkingLevels(ctx)
+}
+
+func (m *modelSwitcher) currentAgentThinkingLevels(ctx context.Context) []effort.Level {
+	supported, err := m.resolveCurrentAgentThinkingLevels(ctx)
 	if err != nil {
 		return nil
 	}
@@ -182,21 +305,21 @@ func (r *LocalRuntime) CurrentAgentThinkingLevels(ctx context.Context) []effort.
 // land in between: the level would be validated against one model but
 // applied to another, and — if the second snapshot came back empty — the
 // override could be silently cleared while still reporting success.
-func (r *LocalRuntime) applyAgentThinkingLevel(ctx context.Context, agentName string, pick func(supported []effort.Level, current effort.Level) (effort.Level, error)) (effort.Level, error) {
-	if r.modelSwitcherCfg == nil {
+func (m *modelSwitcher) applyAgentThinkingLevel(ctx context.Context, agentName string, pick func(supported []effort.Level, current effort.Level) (effort.Level, error)) (effort.Level, error) {
+	if m.cfg == nil {
 		return "", ErrUnsupported
 	}
 
-	a, err := r.team.Agent(agentName)
+	a, err := m.agent(agentName)
 	if err != nil {
 		return "", fmt.Errorf("agent not found: %w", err)
 	}
 	if a.HasHarness() {
-		return r.applyHarnessThinkingLevel(ctx, a, pick)
+		return m.applyHarnessThinkingLevel(ctx, a, pick)
 	}
 
 	models := a.EffectiveModels()
-	supported, current, err := r.resolveThinkingLevelsForModels(ctx, models)
+	supported, current, err := m.resolveThinkingLevelsForModels(ctx, models)
 	if err != nil {
 		return "", err
 	}
@@ -209,11 +332,11 @@ func (r *LocalRuntime) applyAgentThinkingLevel(ctx context.Context, agentName st
 	// Re-create each effective provider (alloy models can have several) with
 	// the new thinking level so the override preserves the existing pool.
 	newProviders := make([]provider.Provider, 0, len(models))
-	for _, m := range models {
-		mc := m.BaseConfig().ModelConfig
+	for _, mdl := range models {
+		mc := mdl.BaseConfig().ModelConfig
 		cfg := mc.Clone()
 		cfg.ThinkingBudget = &latest.ThinkingBudget{Effort: string(next)}
-		prov, err := r.createProviderFromConfig(ctx, cfg)
+		prov, err := m.createProviderFromConfig(ctx, cfg)
 		if err != nil {
 			return "", fmt.Errorf("failed to apply thinking level: %w", err)
 		}
@@ -227,17 +350,19 @@ func (r *LocalRuntime) applyAgentThinkingLevel(ctx context.Context, agentName st
 
 // harnessThinkingLevels resolves a harness agent's supported effort levels and
 // current active level via its [harness.EffortResolver] provider.
-func (r *LocalRuntime) harnessThinkingLevels(ctx context.Context, cfg *latest.HarnessConfig) (harness.EffortCapabilities, error) {
-	if p, err := r.newHarnessProvider(cfg); err == nil {
-		if resolver, ok := p.(harness.EffortResolver); ok {
-			caps, err := resolver.SupportedEffortLevels(ctx)
-			if errors.Is(err, harness.ErrDiscoveryPending) {
-				return harness.EffortCapabilities{}, err
+func (m *modelSwitcher) harnessThinkingLevels(ctx context.Context, cfg *latest.HarnessConfig) (harness.EffortCapabilities, error) {
+	if m.deps.newHarnessProvider != nil {
+		if p, err := m.deps.newHarnessProvider(cfg); err == nil {
+			if resolver, ok := p.(harness.EffortResolver); ok {
+				caps, err := resolver.SupportedEffortLevels(ctx)
+				if errors.Is(err, harness.ErrDiscoveryPending) {
+					return harness.EffortCapabilities{}, err
+				}
+				if err != nil || len(caps.Levels) == 0 {
+					return harness.EffortCapabilities{}, fmt.Errorf("harness %q does not support thinking levels: %w", cfg.Type, ErrUnsupported)
+				}
+				return caps, nil
 			}
-			if err != nil || len(caps.Levels) == 0 {
-				return harness.EffortCapabilities{}, fmt.Errorf("harness %q does not support thinking levels: %w", cfg.Type, ErrUnsupported)
-			}
-			return caps, nil
 		}
 	}
 	return harness.EffortCapabilities{}, fmt.Errorf("harness %q does not support thinking levels: %w", cfg.Type, ErrUnsupported)
@@ -246,13 +371,13 @@ func (r *LocalRuntime) harnessThinkingLevels(ctx context.Context, cfg *latest.Ha
 // harnessThinkingLabel is agentThinkingLabel for a harness agent. It requests
 // non-blocking discovery so display-only team snapshots never block on an
 // external CLI catalog lookup.
-func (r *LocalRuntime) harnessThinkingLabel(ctx context.Context, cfg *latest.HarnessConfig) string {
-	label, _ := r.harnessThinkingLabelWithPending(ctx, cfg)
+func (m *modelSwitcher) harnessThinkingLabel(ctx context.Context, cfg *latest.HarnessConfig) string {
+	label, _ := m.harnessThinkingLabelWithPending(ctx, cfg)
 	return label
 }
 
-func (r *LocalRuntime) harnessThinkingLabelWithPending(ctx context.Context, cfg *latest.HarnessConfig) (string, bool) {
-	caps, err := r.harnessThinkingLevels(harness.WithNonBlockingDiscovery(ctx), cfg)
+func (m *modelSwitcher) harnessThinkingLabelWithPending(ctx context.Context, cfg *latest.HarnessConfig) (string, bool) {
+	caps, err := m.harnessThinkingLevels(harness.WithNonBlockingDiscovery(ctx), cfg)
 	switch {
 	case errors.Is(err, harness.ErrDiscoveryPending):
 		return "", true
@@ -269,8 +394,8 @@ func (r *LocalRuntime) harnessThinkingLabelWithPending(ctx context.Context, cfg 
 
 // applyHarnessThinkingLevel is applyAgentThinkingLevel for a harness agent:
 // its next turns pass the picked level to the CLI.
-func (r *LocalRuntime) applyHarnessThinkingLevel(ctx context.Context, a *agent.Agent, pick func(supported []effort.Level, current effort.Level) (effort.Level, error)) (effort.Level, error) {
-	caps, err := r.harnessThinkingLevels(ctx, a.Harness())
+func (m *modelSwitcher) applyHarnessThinkingLevel(ctx context.Context, a *agent.Agent, pick func(supported []effort.Level, current effort.Level) (effort.Level, error)) (effort.Level, error) {
+	caps, err := m.harnessThinkingLevels(ctx, a.Harness())
 	if err != nil {
 		return "", err
 	}
@@ -285,17 +410,49 @@ func (r *LocalRuntime) applyHarnessThinkingLevel(ctx context.Context, a *agent.A
 	return next, nil
 }
 
+// agentThinkingLabel returns a short, user-facing label for the effective
+// thinking-effort level of the agent's current model: the effort level (e.g.
+// "high"), "adaptive" for adaptive budgets, the decimal token count for
+// token-based budgets, "off" when thinking is disabled on a reasoning-capable
+// model, or "" when the model has no selectable thinking configuration to
+// display. A harness agent shows its effort, "adaptive" while its CLI picks it.
+func (m *modelSwitcher) agentThinkingLabel(ctx context.Context, a *agent.Agent) string {
+	if a.HasHarness() {
+		return m.harnessThinkingLabel(ctx, a.Harness())
+	}
+	models := a.EffectiveModels()
+	if len(models) == 0 {
+		return ""
+	}
+	cfg := models[0].BaseConfig().ModelConfig
+	// Only models that can actually reason get a thinking line.
+	if !m.modelSupportsThinking(ctx, &cfg) {
+		return ""
+	}
+	budget := cfg.ThinkingBudget
+	if budget == nil || budget.IsDisabled() {
+		return "off"
+	}
+	if l, ok := budget.EffortLevel(); ok {
+		return l.String()
+	}
+	if budget.IsAdaptive() {
+		return "adaptive"
+	}
+	return strconv.Itoa(budget.Tokens) // token-based budget
+}
+
 // modelSupportsThinking reports whether cfg names a model that accepts a
 // user-selectable thinking-effort level. It first trusts an explicit,
 // enabled thinking_budget (covers reasoning models the heuristics below
 // don't recognise), then falls back to per-provider model heuristics.
-func (r *LocalRuntime) modelSupportsThinking(ctx context.Context, cfg *latest.ModelConfig) bool {
+func (m *modelSwitcher) modelSupportsThinking(ctx context.Context, cfg *latest.ModelConfig) bool {
 	if modelSupportsThinkingLocally(cfg) {
 		return true
 	}
-	if r.modelsStore != nil {
-		if m, err := r.modelsStore.GetModel(ctx, modelsdev.NewID(cfg.Provider, cfg.Model)); err == nil && m != nil {
-			return modelinfo.IsClaudeFamily(m.Family)
+	if m.store != nil {
+		if mdl, err := m.store.GetModel(ctx, modelsdev.NewID(cfg.Provider, cfg.Model)); err == nil && mdl != nil {
+			return modelinfo.IsClaudeFamily(mdl.Family)
 		}
 	}
 	return false
@@ -319,10 +476,14 @@ func modelSupportsThinkingLocally(cfg *latest.ModelConfig) bool {
 // AgentThinkingConfiguration reports a conservative, network-free single-model selector.
 // A blank current level means an unset, adaptive, or token-based budget, not "none".
 func (r *LocalRuntime) AgentThinkingConfiguration(agentName string) ([]effort.Level, effort.Level) {
-	if r.modelSwitcherCfg == nil {
+	return r.models.agentThinkingConfiguration(agentName)
+}
+
+func (m *modelSwitcher) agentThinkingConfiguration(agentName string) ([]effort.Level, effort.Level) {
+	if m.cfg == nil {
 		return nil, ""
 	}
-	a, err := r.team.Agent(agentName)
+	a, err := m.agent(agentName)
 	if err != nil || a.HasHarness() {
 		return nil, ""
 	}
@@ -352,7 +513,7 @@ func currentThinkingLevel(cfg *latest.ModelConfig) effort.Level {
 	return effort.None
 }
 
-// setAgentModelInternal applies modelRef as the agent's model override and
+// setAgentModel applies modelRef as the agent's model override and
 // returns a snapshot of the value that was just stored. The snapshot is
 // captured atomically with the store (it is the pointer returned by
 // SetModelOverride itself), so there is no window where another caller
@@ -361,17 +522,17 @@ func currentThinkingLevel(cfg *latest.ModelConfig) effort.Level {
 // SetAgentModel is a thin wrapper that discards the snapshot; callers that
 // want to do a CAS-based restore (see WithAgentModel) use this method
 // directly to keep the snapshot.
-func (r *LocalRuntime) setAgentModelInternal(ctx context.Context, agentName, modelRef string) (agent.ModelOverrideSnapshot, error) {
-	if r.modelSwitcherCfg == nil {
+func (m *modelSwitcher) setAgentModel(ctx context.Context, agentName, modelRef string) (agent.ModelOverrideSnapshot, error) {
+	if m.cfg == nil {
 		return agent.ModelOverrideSnapshot{}, errors.New("model switching not configured for this runtime")
 	}
 
-	a, err := r.team.Agent(agentName)
+	a, err := m.agent(agentName)
 	if err != nil {
 		return agent.ModelOverrideSnapshot{}, fmt.Errorf("agent not found: %w", err)
 	}
 
-	providers, err := r.resolveModelOverrideProviders(ctx, modelRef)
+	providers, err := m.resolveOverrideProviders(ctx, modelRef)
 	if err != nil {
 		return agent.ModelOverrideSnapshot{}, err
 	}
@@ -388,11 +549,11 @@ func (r *LocalRuntime) setAgentModelInternal(ctx context.Context, agentName, mod
 	return snap, nil
 }
 
-// resolveModelOverrideProviders resolves modelRef to the provider slice to
+// resolveOverrideProviders resolves modelRef to the provider slice to
 // install on an agent without mutating the agent. An empty modelRef resolves
 // to a nil slice (clear override / use default).
-func (r *LocalRuntime) resolveModelOverrideProviders(ctx context.Context, modelRef string) ([]provider.Provider, error) {
-	if r.modelSwitcherCfg == nil {
+func (m *modelSwitcher) resolveOverrideProviders(ctx context.Context, modelRef string) ([]provider.Provider, error) {
+	if m.cfg == nil {
 		return nil, errors.New("model switching not configured for this runtime")
 	}
 
@@ -401,18 +562,18 @@ func (r *LocalRuntime) resolveModelOverrideProviders(ctx context.Context, modelR
 	}
 
 	// Check if modelRef is a named model from config
-	if modelConfig, exists := r.modelSwitcherCfg.Models[modelRef]; exists {
+	if modelConfig, exists := m.cfg.Models[modelRef]; exists {
 		modelConfig.Name = modelRef
 		// Check if this is an alloy model (no provider, comma-separated models)
 		if isAlloyModelConfig(modelConfig) {
-			providers, err := r.resolveModelRefs(ctx, modelConfig.Model)
+			providers, err := m.resolveModelRefs(ctx, modelConfig.Model)
 			if err != nil {
 				return nil, fmt.Errorf("failed to create alloy model from config: %w", err)
 			}
 			return providers, nil
 		}
 
-		prov, err := r.createProviderFromConfig(ctx, &modelConfig)
+		prov, err := m.createProviderFromConfig(ctx, &modelConfig)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create model from config: %w", err)
 		}
@@ -422,7 +583,7 @@ func (r *LocalRuntime) resolveModelOverrideProviders(ctx context.Context, modelR
 	// Check if this is an inline alloy spec (comma-separated provider/model specs)
 	// e.g., "openai/gpt-4o,anthropic/claude-sonnet-4-0"
 	if isInlineAlloySpec(modelRef) {
-		providers, err := r.resolveModelRefs(ctx, modelRef)
+		providers, err := m.resolveModelRefs(ctx, modelRef)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create inline alloy model: %w", err)
 		}
@@ -430,7 +591,7 @@ func (r *LocalRuntime) resolveModelOverrideProviders(ctx context.Context, modelR
 	}
 
 	// Try single inline spec (provider/model)
-	prov, err := r.resolveModelRef(ctx, modelRef)
+	prov, err := m.resolveModelRef(ctx, modelRef)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve model %q: %w", modelRef, err)
 	}
@@ -459,7 +620,7 @@ func (r *LocalRuntime) WithAgentModel(ctx context.Context, agentName, modelRef s
 		return noop, fmt.Errorf("agent not found: %w", err)
 	}
 	prev := a.SnapshotModelOverride()
-	ours, err := r.setAgentModelInternal(ctx, agentName, modelRef)
+	ours, err := r.models.setAgentModel(ctx, agentName, modelRef)
 	if err != nil {
 		owner.modelSwitchMu.Unlock()
 		return noop, err
@@ -503,7 +664,7 @@ func (r *LocalRuntime) WithAgentModel(ctx context.Context, agentName, modelRef s
 		if r.ctx != nil {
 			restoreCtx = r.ctx()
 		}
-		providers, err := r.resolveModelOverrideProviders(restoreCtx, replacementModel)
+		providers, err := r.models.resolveOverrideProviders(restoreCtx, replacementModel)
 
 		owner.modelSwitchMu.Lock()
 		defer owner.modelSwitchMu.Unlock()
@@ -523,18 +684,18 @@ func (r *LocalRuntime) WithAgentModel(ctx context.Context, agentName, modelRef s
 // resolveModelRef resolves a model reference to a single provider.
 // The reference can be a named model from the config or an inline
 // "provider/model" spec (e.g. "openai/gpt-4o-mini").
-func (r *LocalRuntime) resolveModelRef(ctx context.Context, modelRef string) (provider.Provider, error) {
-	if r.modelSwitcherCfg == nil {
+func (m *modelSwitcher) resolveModelRef(ctx context.Context, modelRef string) (provider.Provider, error) {
+	if m.cfg == nil {
 		return nil, errors.New("model switching not configured for this runtime")
 	}
 
 	// Try named model from config first.
-	if modelCfg, exists := r.modelSwitcherCfg.Models[modelRef]; exists {
+	if modelCfg, exists := m.cfg.Models[modelRef]; exists {
 		if isAlloyModelConfig(modelCfg) {
 			return nil, fmt.Errorf("model reference %q is an alloy (multi-model) config and cannot be used as a single model override", modelRef)
 		}
 		modelCfg.Name = modelRef
-		return r.createProviderFromConfig(ctx, &modelCfg)
+		return m.createProviderFromConfig(ctx, &modelCfg)
 	}
 
 	// Try inline "provider/model" format.
@@ -543,7 +704,7 @@ func (r *LocalRuntime) resolveModelRef(ctx context.Context, modelRef string) (pr
 		return nil, fmt.Errorf("invalid model reference %q: expected a model name from config or 'provider/model' format", modelRef)
 	}
 
-	return r.createProviderFromConfig(ctx, &inlineCfg)
+	return m.createProviderFromConfig(ctx, &inlineCfg)
 }
 
 // isAlloyModelConfig checks if a model config is an alloy model (multiple models).
@@ -576,7 +737,7 @@ func isInlineAlloySpec(modelRef string) bool {
 // resolveModelRefs resolves a comma-separated list of model references into
 // providers. Each reference is first looked up in the config by name; if not
 // found it is parsed as an inline "provider/model" spec.
-func (r *LocalRuntime) resolveModelRefs(ctx context.Context, commaSeparatedRefs string) ([]provider.Provider, error) {
+func (m *modelSwitcher) resolveModelRefs(ctx context.Context, commaSeparatedRefs string) ([]provider.Provider, error) {
 	var providers []provider.Provider
 
 	for ref := range strings.SplitSeq(commaSeparatedRefs, ",") {
@@ -586,9 +747,9 @@ func (r *LocalRuntime) resolveModelRefs(ctx context.Context, commaSeparatedRefs 
 		}
 
 		// Check if this ref exists as a named model in config
-		if modelCfg, exists := r.modelSwitcherCfg.Models[ref]; exists {
+		if modelCfg, exists := m.cfg.Models[ref]; exists {
 			modelCfg.Name = ref
-			prov, err := r.createProviderFromConfig(ctx, &modelCfg)
+			prov, err := m.createProviderFromConfig(ctx, &modelCfg)
 			if err != nil {
 				return nil, fmt.Errorf("failed to create provider for %q: %w", ref, err)
 			}
@@ -602,7 +763,7 @@ func (r *LocalRuntime) resolveModelRefs(ctx context.Context, commaSeparatedRefs 
 			return nil, fmt.Errorf("invalid model reference %q: expected 'provider/model' format or a named model from config", ref)
 		}
 
-		prov, err := r.createProviderFromConfig(ctx, &inlineCfg)
+		prov, err := m.createProviderFromConfig(ctx, &inlineCfg)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create provider for %q: %w", ref, err)
 		}
@@ -618,61 +779,65 @@ func (r *LocalRuntime) resolveModelRefs(ctx context.Context, commaSeparatedRefs 
 
 // AvailableModels returns configured and discovered choices for the active agent.
 func (r *LocalRuntime) AvailableModels(ctx context.Context) []modelcatalog.ModelChoice {
-	if r.modelSwitcherCfg == nil {
-		return nil
-	}
-	return r.catalog().AvailableModels(ctx, r.currentAgentName())
+	return r.models.availableModels(ctx)
 }
 
-func (r *LocalRuntime) catalog() *modelcatalog.Catalog {
-	r.catalogOnce.Do(func() {
-		r.modelCatalog = &modelcatalog.Catalog{
-			Config:  r.modelSwitcherCfg,
-			Store:   r.modelsStore,
-			Now:     r.now,
-			ListDMR: r.dmrModelLister,
+func (m *modelSwitcher) availableModels(ctx context.Context) []modelcatalog.ModelChoice {
+	if m.cfg == nil {
+		return nil
+	}
+	return m.catalog().AvailableModels(ctx, m.currentAgentName())
+}
+
+func (m *modelSwitcher) catalog() *modelcatalog.Catalog {
+	m.catalogOnce.Do(func() {
+		m.modelCatalog = &modelcatalog.Catalog{
+			Config:  m.cfg,
+			Store:   m.resolvedStore(),
+			Now:     m.deps.now,
+			ListDMR: m.dmrModelLister,
 		}
 	})
-	return r.modelCatalog
+	return m.modelCatalog
 }
 
 // createProviderFromConfig creates a provider from a ModelConfig using the runtime's configuration.
-func (r *LocalRuntime) createProviderFromConfig(ctx context.Context, cfg *latest.ModelConfig) (provider.Provider, error) {
+func (m *modelSwitcher) createProviderFromConfig(ctx context.Context, cfg *latest.ModelConfig) (provider.Provider, error) {
 	opts := []options.Opt{
-		options.WithGateway(r.modelSwitcherCfg.ModelsGateway),
-		options.WithEncryptedConfig(r.modelSwitcherCfg.EncryptedConfig),
-		options.WithProviders(r.modelSwitcherCfg.Providers),
+		options.WithGateway(m.cfg.ModelsGateway),
+		options.WithEncryptedConfig(m.cfg.EncryptedConfig),
+		options.WithProviders(m.cfg.Providers),
 	}
 
-	if r.deferChatGPTAuth {
+	if m.deferChatGPTAuth {
 		opts = append(opts, options.WithDeferredChatGPTAuth())
 	}
 
 	// Use max_tokens from config if specified, otherwise look up from models.dev
 	if cfg.MaxTokens != nil {
 		opts = append(opts, options.WithMaxTokens(*cfg.MaxTokens))
-	} else if r.modelsStore != nil {
-		m, err := r.modelsStore.GetModel(ctx, modelsdev.NewID(cfg.Provider, cfg.Model))
-		if err == nil && m != nil {
-			opts = append(opts, options.WithMaxTokens(m.Limit.Output))
+	} else if m.store != nil {
+		mdl, err := m.store.GetModel(ctx, modelsdev.NewID(cfg.Provider, cfg.Model))
+		if err == nil && mdl != nil {
+			opts = append(opts, options.WithMaxTokens(mdl.Limit.Output))
 		}
 	}
 
-	if store, ok := r.modelsStore.(*modelsdev.Store); ok && store != nil {
+	if store, ok := m.store.(*modelsdev.Store); ok && store != nil {
 		opts = append(opts, options.WithModelsDevStore(store))
 	}
 
-	registry := r.modelSwitcherCfg.ProviderRegistry
+	registry := m.cfg.ProviderRegistry
 	if registry == nil {
-		registry = r.providerRegistry
+		registry = m.providerRegistry
 	}
 	if registry == nil {
 		registry = provider.EmptyRegistry()
 	}
 	return registry.NewWithModels(ctx,
 		cfg,
-		r.modelSwitcherCfg.Models,
-		r.modelSwitcherCfg.EnvProvider,
+		m.cfg.Models,
+		m.cfg.EnvProvider,
 		opts...,
 	)
 }
@@ -681,21 +846,13 @@ func (r *LocalRuntime) createProviderFromConfig(ctx context.Context, cfg *latest
 // before the interactive user has signed in.
 func WithDeferredChatGPTAuth() Opt {
 	return func(r *LocalRuntime) {
-		r.deferChatGPTAuth = true
+		r.models.deferChatGPTAuth = true
 	}
 }
 
 // WithModelSwitcherConfig sets the model switcher configuration for the runtime.
 func WithModelSwitcherConfig(cfg *modelcatalog.Config) Opt {
 	return func(r *LocalRuntime) {
-		if cfg != nil && cfg.ProviderRegistry == nil {
-			cfgCopy := *cfg
-			cfgCopy.ProviderRegistry = r.providerRegistry
-			cfg = &cfgCopy
-		}
-		if cfg != nil && cfg.ProviderRegistry != nil {
-			r.providerRegistry = cfg.ProviderRegistry
-		}
-		r.modelSwitcherCfg = cfg
+		r.models.setConfig(cfg)
 	}
 }

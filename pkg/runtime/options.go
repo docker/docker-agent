@@ -110,7 +110,7 @@ func WithSessionCompaction(sessionCompaction bool) Opt {
 func WithProviderRegistry(registry *provider.Registry) Opt {
 	return func(r *LocalRuntime) {
 		if registry != nil {
-			r.providerRegistry = registry
+			r.models.providerRegistry = registry
 		}
 	}
 }
@@ -118,12 +118,12 @@ func WithProviderRegistry(registry *provider.Registry) Opt {
 // WithModelsDevFallback supplies data for the default lazy catalog only.
 // Explicit stores, including the model-switcher store, retain precedence.
 func WithModelsDevFallback(load func() *modelsdev.Database) Opt {
-	return func(r *LocalRuntime) { r.modelsDevFallback = load }
+	return func(r *LocalRuntime) { r.models.modelsDevFallback = load }
 }
 
 func WithModelStore(store ModelStore) Opt {
 	return func(r *LocalRuntime) {
-		r.modelsStore = store
+		r.models.store = store
 	}
 }
 
@@ -156,6 +156,7 @@ func WithClock(now func() time.Time) Opt {
 	return func(r *LocalRuntime) {
 		if now != nil {
 			r.now = now
+			r.models.deps.now = now
 		}
 	}
 }

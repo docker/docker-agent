@@ -502,7 +502,7 @@ func (sr *streamRun) resolveTurnModel(ctx context.Context) (provider.Provider, m
 	// Per-tool model routing: use a cheaper model for this turn if the previous
 	// tool calls specified one.
 	if sr.ls.ToolModelOverride != "" {
-		if overrideModel, err := sr.r.resolveModelRef(ctx, sr.ls.ToolModelOverride); err != nil {
+		if overrideModel, err := sr.r.models.resolveModelRef(ctx, sr.ls.ToolModelOverride); err != nil {
 			slog.WarnContext(ctx, "Failed to resolve per-tool model override; using agent default",
 				"model_override", sr.ls.ToolModelOverride, "error", err)
 		} else {
@@ -520,7 +520,7 @@ func (sr *streamRun) resolveTurnModel(ctx context.Context) (provider.Provider, m
 
 	slog.DebugContext(ctx, "Using agent", "agent", sr.agent.Name(), "model", modelID.String())
 	slog.DebugContext(ctx, "Getting model definition", "model_id", modelID.String())
-	m, err := sr.r.modelsStore.GetModel(ctx, modelID)
+	m, err := sr.r.models.store.GetModel(ctx, modelID)
 	if err != nil {
 		slog.DebugContext(ctx, "Failed to get model definition", "error", err)
 	}

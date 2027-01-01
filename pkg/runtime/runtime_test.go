@@ -1407,7 +1407,7 @@ func TestNewRuntime_ModelStorePrecedence(t *testing.T) {
 			WithModelSwitcherConfig(&modelcatalog.Config{ModelsStore: cfgStore}),
 		)
 		require.NoError(t, err)
-		assert.Same(t, explicit, rt.modelsStore)
+		assert.Same(t, explicit, rt.models.store)
 	})
 
 	t.Run("ModelSwitcherConfig store is adopted when no explicit store", func(t *testing.T) {
@@ -1417,7 +1417,7 @@ func TestNewRuntime_ModelStorePrecedence(t *testing.T) {
 			WithModelSwitcherConfig(&modelcatalog.Config{ModelsStore: cfgStore}),
 		)
 		require.NoError(t, err)
-		assert.Same(t, cfgStore, rt.modelsStore)
+		assert.Same(t, cfgStore, rt.models.store)
 	})
 
 	t.Run("falls back to lazy store when neither is set", func(t *testing.T) {
@@ -1426,7 +1426,7 @@ func TestNewRuntime_ModelStorePrecedence(t *testing.T) {
 			WithModelSwitcherConfig(&modelcatalog.Config{}),
 		)
 		require.NoError(t, err)
-		assert.IsType(t, &lazyModelStore{}, rt.modelsStore)
+		assert.IsType(t, &lazyModelStore{}, rt.models.store)
 	})
 }
 

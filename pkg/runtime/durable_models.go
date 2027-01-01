@@ -729,7 +729,7 @@ func (r *LocalRuntime) discardPendingModelSwitchesLocked(ctx context.Context, ro
 				case !r.liveOverrideOwnedByAnother(name, rootSession.ID):
 					if prevRef == "" {
 						r.clearOwnModelOverride(name, rootSession.ID)
-					} else if snap, err := r.setAgentModelInternal(ctx, name, prevRef); err == nil {
+					} else if snap, err := r.models.setAgentModel(ctx, name, prevRef); err == nil {
 						r.recordLiveModelSwitch(name, rootSession.ID, snap)
 					} else {
 						r.clearOwnModelOverride(name, rootSession.ID)

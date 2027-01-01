@@ -135,10 +135,10 @@ func (r *LocalRuntime) PrepareSideQuery(ctx context.Context, sess *session.Sessi
 		if served, ok := provider.ServedBy(stream); ok {
 			cfg, id = served.Config, served.ID
 		}
-		catalog, _ := r.modelsStore.GetModel(context.WithoutCancel(ctx), id)
+		catalog, _ := r.models.store.GetModel(context.WithoutCancel(ctx), id)
 		cost := pricing.ComputeMessageCost(usage, pricing.ApplyModelCost(catalog, id, usage, cfg))
 		if len(attempts) > 0 {
-			cost = attemptsCost(context.WithoutCancel(ctx), attempts, cloned.BaseConfig(), r.modelsStore)
+			cost = attemptsCost(context.WithoutCancel(ctx), attempts, cloned.BaseConfig(), r.models.store)
 			usage = &chat.Usage{}
 			for _, attempt := range attempts {
 				if attempt.Billed {

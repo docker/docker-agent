@@ -545,7 +545,7 @@ func (r *DurableRuntime) restoreModels(ctx context.Context, sess *session.Sessio
 			r.replaceHiddenModelOverride(name, sess.ID, wanted[name])
 			continue
 		}
-		snap, err := r.setAgentModelInternal(ctx, name, wanted[name])
+		snap, err := r.models.setAgentModel(ctx, name, wanted[name])
 		if err != nil {
 			r.clearOwnModelOverride(name, sess.ID)
 			useConfigured(name, false)

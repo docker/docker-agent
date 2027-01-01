@@ -33,8 +33,8 @@ func TestNewLocalRuntime_DefaultsToLazyModelStore(t *testing.T) {
 	rt, err := NewLocalRuntime(t.Context(), tm)
 	require.NoError(t, err)
 
-	_, ok := rt.modelsStore.(*lazyModelStore)
-	assert.True(t, ok, "default modelsStore should be *lazyModelStore, got %T", rt.modelsStore)
+	_, ok := rt.models.store.(*lazyModelStore)
+	assert.True(t, ok, "default modelsStore should be *lazyModelStore, got %T", rt.models.store)
 }
 
 // TestNewLocalRuntime_WithModelStoreSkipsLazyDefault verifies that callers
@@ -51,7 +51,7 @@ func TestNewLocalRuntime_WithModelStoreSkipsLazyDefault(t *testing.T) {
 	rt, err := NewLocalRuntime(t.Context(), tm, WithModelStore(stub))
 	require.NoError(t, err)
 
-	assert.Equal(t, stub, rt.modelsStore)
+	assert.Equal(t, stub, rt.models.store)
 }
 
 // TestLazyModelStore_DefersError verifies that lazyModelStore caches the

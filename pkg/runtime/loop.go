@@ -659,7 +659,7 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 				slog.InfoContext(ctx, "Used fallback model", "agent", a.Name(), "primary", modelID.String(), "used", servingID.String())
 			}
 			modelID = servingID
-			m, err = r.modelsStore.GetModel(ctx, modelID)
+			m, err = r.models.store.GetModel(ctx, modelID)
 			if err != nil {
 				slog.DebugContext(ctx, "Failed to get fallback model definition", "model_id", modelID.String(), "error", err)
 				m = nil
@@ -680,7 +680,7 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 	// table); see pricing.ComputeMessageCost.
 	msgCost := pricing.ComputeMessageCost(res.Usage, m)
 	if len(res.UsageAttempts) > 0 && usedModel != nil {
-		msgCost = attemptsCost(ctx, res.UsageAttempts, dispatchedConfig(res, usedModel.BaseConfig()), r.modelsStore)
+		msgCost = attemptsCost(ctx, res.UsageAttempts, dispatchedConfig(res, usedModel.BaseConfig()), r.models.store)
 	}
 	if res.Usage != nil {
 		modelName := "unknown"
