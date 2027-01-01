@@ -445,9 +445,10 @@ func TestMetricsOf_AssertionsFlag(t *testing.T) {
 func TestMetricsOf_RepeatMetricsPopulated(t *testing.T) {
 	t.Parallel()
 
-	run := newRun(sizeResult("a", true), sizeResult("a", true))
+	run := &EvalRun{Results: []Result{sizeResult("a", true), sizeResult("a", true)}}
 	run.Summary.RepeatMetrics = &RepeatMetrics{K: 2, PassK: 1.0, HatK: 1.0, Total: 1}
-	got := metricsOfSummary(run.Summary)
+	got := MetricsOf(run)
+	assert.Equal(t, 2, got.TotalEvals)
 	assert.True(t, got.HasRepeat)
 	assert.Equal(t, 2, got.RepeatK)
 	assert.InDelta(t, 1.0, got.PassK, 1e-9)
@@ -457,18 +458,36 @@ func TestCompare_PassKIsInformational(t *testing.T) {
 	t.Parallel()
 
 	baseRun := newRun(sizeResult("a", true), sizeResult("a", true))
-	baseRun.Summary.RepeatMetrics = &RepeatMetrics{K: 2, PassK: 1.0, HatK: 1.0, Total: 1}
+	baseRun.Summary.RepeatMetrics = computeRepeatMetrics(baseRun.Results, 2)
 	baseline := saveAndLoad(t, baseRun)
 
 	curRun := newRun(sizeResult("a", true), sizeResult("a", false))
-	curRun.Summary.RepeatMetrics = &RepeatMetrics{K: 2, PassK: 1.0, HatK: 0.0, Total: 1}
+	curRun.Summary.RepeatMetrics = computeRepeatMetrics(curRun.Results, 2)
 
-	got, err := Compare(baseline, curRun, 0)
+	got, err := Compare(baseline, curRun, 0.5)
 	require.NoError(t, err)
+	require.Contains(t, got.Deltas, MetricDelta{Name: "pass@2", Baseline: 1, Current: 1, Informational: true})
+	require.Contains(t, got.Deltas, MetricDelta{Name: "pass^2", Baseline: 1, Current: 0, Delta: -1, Informational: true})
+	assert.True(t, got.Regressed, "the per-eval failure still gates")
 
+	baseline.Passed = nil
+	got, err = Compare(baseline, curRun, 0.5)
+	require.NoError(t, err)
+	assert.False(t, got.Regressed, "the pass^2 drop alone must not gate")
+}
+
+func TestCompare_SkipsDifferentRepeatCounts(t *testing.T) {
+	t.Parallel()
+
+	base := newRun(sizeResult("a", true), sizeResult("a", true))
+	base.Summary.RepeatMetrics = computeRepeatMetrics(base.Results, 2)
+	cur := newRun(sizeResult("a", true), sizeResult("a", true), sizeResult("a", true))
+	cur.Summary.RepeatMetrics = computeRepeatMetrics(cur.Results, 3)
+
+	got, err := Compare(saveAndLoad(t, base), cur, 0)
+	require.NoError(t, err)
 	for _, d := range got.Deltas {
-		if d.Name == "pass@2" || d.Name == "pass^2" {
-			assert.True(t, d.Informational, "%s must be informational", d.Name)
-		}
+		assert.NotContains(t, d.Name, "pass@")
+		assert.NotContains(t, d.Name, "pass^")
 	}
 }

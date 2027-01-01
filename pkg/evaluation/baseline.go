@@ -83,7 +83,9 @@ func MetricsOf(run *EvalRun) Metrics {
 	if run == nil {
 		return Metrics{}
 	}
-	return metricsOfSummary(computeSummary(run.Results))
+	summary := computeSummary(run.Results)
+	summary.RepeatMetrics = run.Summary.RepeatMetrics
+	return metricsOfSummary(summary)
 }
 
 // Baseline is a previously saved run, reduced to what a regression gate needs.
@@ -276,7 +278,7 @@ func Compare(baseline *Baseline, current *EvalRun, tolerance float64) (Compariso
 	// pass@k and pass^k are informational: they measure consistency across
 	// repetitions but derive from the same per-eval pass/fail that the
 	// individual changes already gate on.
-	if c.Baseline.HasRepeat && c.Current.HasRepeat {
+	if c.Baseline.HasRepeat && c.Current.HasRepeat && c.Baseline.RepeatK == c.Current.RepeatK {
 		c.Deltas = append(c.Deltas, MetricDelta{
 			Name:          fmt.Sprintf("pass@%d", c.Current.RepeatK),
 			Baseline:      c.Baseline.PassK,

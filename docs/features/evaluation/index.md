@@ -307,8 +307,9 @@ Per-eval diagnostics are included in the JSON results under
 pass/fail rules or the regression gate. Individual timing distributions are
 not reported; `Total Time` remains the run's wall-clock duration.
 
-Repeat metrics are also included in the JSON results (`repeat_metrics`) and,
-when comparing against a `--baseline`, are reported as informational deltas
+The JSON results include repeat metrics under `summary.repeat_metrics`.
+With `--baseline`, Docker Agent reports informational deltas for `pass@k`
+and `pass^k` only when both runs use the same repeat count
 (see [Regression gate](#regression-gate)).
 
 ## Serve-safety verification and rollback
@@ -364,10 +365,12 @@ The baseline is the run JSON written by a previous invocation —
 
 The comparison covers every aggregate quality rate that both runs have data
 for: size pass rate, tool F1 mean, relevance rate, and — since
-docker/docker-agent#4103 — assertion rate. When both runs used `--repeat`,
-`pass@k` and `pass^k` are also reported as deltas, but purely
-**informationally**: they never gate, since they derive from the same
-per-eval pass/fail that the other metrics already gate on.
+docker/docker-agent#4103 — assertion rate.
+
+Docker Agent reports `pass@k` and `pass^k` deltas only when both runs use
+the same `--repeat` value greater than 1. For example, comparing a
+`--repeat 2` baseline with a `--repeat 3` run omits both deltas.
+These deltas are **informational** and never trigger a regression.
 
 Four rules decide the verdict, and they are worth knowing before wiring this
 into CI:
