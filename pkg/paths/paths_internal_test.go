@@ -482,6 +482,22 @@ func TestConfigOnlyChangeKeepsDataRoot(t *testing.T) {
 	assert.False(t, configContainsData(GetConfigDir(), dataRootDir))
 }
 
+func TestIgnoredConfigYAMLAfterDisambiguationWarns(t *testing.T) {
+	freshInstall(t, runtime.GOOS)
+	base := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", base)
+	t.Setenv("XDG_DATA_HOME", base)
+
+	ignored := filepath.Join(base, "cagent", "config.yaml")
+	require.NoError(t, os.MkdirAll(filepath.Dir(ignored), 0o700))
+	require.NoError(t, os.WriteFile(ignored, []byte("settings: {}\n"), 0o600))
+
+	warnings := ensureRoots(t)
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0], ignored)
+	assert.Contains(t, warnings[0], filepath.Join(base, "cagent", "config"))
+}
+
 func TestXDGConfigCannotContainNativeData(t *testing.T) {
 	home := freshInstall(t, "darwin")
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "Library", "Application Support"))
