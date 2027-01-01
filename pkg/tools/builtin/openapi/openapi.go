@@ -264,6 +264,7 @@ func (t *ToolSet) operationToTool(baseURL, path, method string, op *openAPIOpera
 			baseURL:         baseURL,
 			path:            path,
 			method:          method,
+			parameters:      op.Parameters,
 			headers:         t.headers,
 			timeout:         t.timeout,
 			maxOutputBytes:  t.maxOutputBytes,
@@ -395,10 +396,11 @@ func callerHeaders(ctx context.Context, logger *slog.Logger, headers map[string]
 
 // openAPIHandler executes HTTP requests for an OpenAPI operation.
 type openAPIHandler struct {
-	baseURL string
-	path    string
-	method  string
-	headers map[string]string
+	baseURL    string
+	path       string
+	method     string
+	parameters []openAPIParameter
+	headers    map[string]string
 
 	timeout         time.Duration
 	maxOutputBytes  int
@@ -496,7 +498,7 @@ func (h *openAPIHandler) classifyParams(params openAPICallArgs) (string, url.Val
 		// Path parameter?
 		placeholder := "{" + key + "}"
 		if strings.Contains(h.path, placeholder) {
-			resolvedPath = strings.ReplaceAll(resolvedPath, placeholder, url.PathEscape(fmt.Sprintf("%v", value)))
+			resolvedPath = strings.ReplaceAll(resolvedPath, placeholder, pathParam(value))
 			continue
 		}
 
@@ -511,8 +513,43 @@ func (h *openAPIHandler) classifyParams(params openAPICallArgs) (string, url.Val
 		if value == nil {
 			continue
 		}
-		queryParams.Set(key, fmt.Sprintf("%v", value))
+		if items, ok := value.([]any); ok {
+			h.addQueryArray(queryParams, key, items)
+			continue
+		}
+		queryParams.Set(key, fmt.Sprint(value))
 	}
 
 	return resolvedPath, queryParams, bodyParams
+}
+
+func pathParam(value any) string {
+	if items, ok := value.([]any); ok {
+		parts := make([]string, len(items))
+		for i, item := range items {
+			parts[i] = url.PathEscape(fmt.Sprint(item))
+		}
+		// An empty segment would address the parent collection.
+		if joined := strings.Join(parts, ","); joined != "" {
+			return joined
+		}
+	}
+	return url.PathEscape(fmt.Sprint(value))
+}
+
+func (h *openAPIHandler) addQueryArray(query url.Values, key string, items []any) {
+	if len(items) == 0 {
+		return
+	}
+	values := make([]string, len(items))
+	for i, item := range items {
+		values[i] = fmt.Sprint(item)
+	}
+	for _, p := range h.parameters {
+		if p.In == "query" && p.Name == key && !p.Explode {
+			query.Set(key, strings.Join(values, ","))
+			return
+		}
+	}
+	query[key] = values
 }

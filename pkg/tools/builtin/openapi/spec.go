@@ -46,6 +46,7 @@ type openAPIParameter struct {
 	In          string
 	Description string
 	Required    bool
+	Explode     bool
 	Schema      map[string]any
 }
 
@@ -236,6 +237,10 @@ func (r *specResolver) parseParameters(container yaml.MapSlice) []openAPIParamet
 		}
 		desc, _ := mapLookupString(pm, "description")
 		req, _ := mapLookupBool(pm, "required")
+		explode, specified := mapLookupBool(pm, "explode")
+		if !specified {
+			explode = in == "query" // Query parameters default to form with explode enabled.
+		}
 		var schema map[string]any
 		if sRaw, ok := mapLookup(pm, "schema"); ok {
 			schema = r.schemaToProperty(sRaw)
@@ -247,6 +252,7 @@ func (r *specResolver) parseParameters(container yaml.MapSlice) []openAPIParamet
 			In:          in,
 			Description: desc,
 			Required:    req,
+			Explode:     explode,
 			Schema:      schema,
 		})
 	}
@@ -331,6 +337,27 @@ func (r *specResolver) parseRequestBody(opMap yaml.MapSlice) *openAPIRequestBody
 
 func (r *specResolver) schemaToProperty(raw any) map[string]any {
 	s := r.resolveMapping(raw, map[string]bool{}, refSiblingsSchema)
+	prop := schemaProperty(s)
+	if items, ok := mapLookup(s, "items"); ok && prop["type"] == "array" {
+		item := r.resolveMapping(items, map[string]bool{}, refSiblingsSchema)
+		if hasScalarType(item) {
+			prop["items"] = schemaProperty(item)
+		}
+	}
+	return prop
+}
+
+// hasScalarType reports whether s declares a type that schemaProperty fully
+// describes. It drops the fields of objects and the items of nested arrays.
+func hasScalarType(s yaml.MapSlice) bool {
+	if _, ok := mapLookup(s, "type"); !ok {
+		return false
+	}
+	typ := schemaTypeFromMap(s)
+	return typ != "array" && typ != "object"
+}
+
+func schemaProperty(s yaml.MapSlice) map[string]any {
 	if s == nil {
 		return map[string]any{"type": "string"}
 	}

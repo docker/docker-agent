@@ -2277,3 +2277,60 @@ func TestCallerHeaders_WarnsAboutWithheldHeaders(t *testing.T) {
 	assert.Equal(t, headers, kept)
 	assert.Empty(t, logs.String())
 }
+
+func TestOpenAPITool_ArrayParameters(t *testing.T) {
+	t.Parallel()
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_, _ = fmt.Fprintf(w, "%s %s", r.RequestURI, body)
+	}))
+	t.Cleanup(api.Close)
+
+	spec := `{
+		"openapi":"3.0.0",
+		"info":{"title":"Pets","version":"1"},
+		"servers":[{"url":"` + api.URL + `"}],
+		"components":{"schemas":{
+			"ID":{"type":"integer"},
+			"Tag":{"type":"object","properties":{"name":{"type":"string"}}}
+		}},
+		"paths":{"/pets/{ids}":{"post":{
+			"operationId":"updatePets",
+			"parameters":[
+				{"name":"ids","in":"path","required":true,"schema":{"type":"array","items":{"$ref":"#/components/schemas/ID"}}},
+				{"name":"tags","in":"query","schema":{"type":"array","items":{"type":"string"}}},
+				{"name":"colors","in":"query","explode":true,"schema":{"type":"array","items":{"type":"string"}}},
+				{"name":"ages","in":"query","explode":false,"schema":{"type":"array","items":{"type":"integer"}}}
+			],
+			"requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{
+				"names":{"type":"array","items":{"type":"string"}},
+				"labels":{"type":"array","items":{"$ref":"#/components/schemas/Tag"}},
+				"coordinates":{"type":"array","items":{"type":"array","items":{"type":"number"}}},
+				"variants":{"type":"array","items":{"allOf":[{"$ref":"#/components/schemas/Tag"}]}}
+			}}}}},
+			"responses":{"200":{"description":"OK"}}
+		}}}
+	}`
+	server := serveSpec(t, spec)
+	list, err := newOpenAPIToolForTest(server.URL, nil).Tools(t.Context())
+	require.NoError(t, err)
+	tool := toolByName(t, list, "updatePets")
+	props := tool.Parameters.(map[string]any)["properties"].(map[string]any)
+	for name, typ := range map[string]string{"ids": "integer", "tags": "string", "body_names": "string"} {
+		assert.Equal(t, map[string]any{"type": typ}, props[name].(map[string]any)["items"], name)
+	}
+	// Providers fill in missing items; a partial object or array schema would be worse.
+	for _, name := range []string{"body_labels", "body_coordinates", "body_variants"} {
+		assert.Equal(t, map[string]any{"type": "array"}, props[name], name)
+	}
+
+	result := callTool(t, tool, `{"ids":[1,9007199254740993],"tags":["a&b","new pet"],"colors":["red","blue"],"ages":[2,3],"body_names":["Max"]}`)
+	assert.Equal(t, `/pets/1,9007199254740993?ages=2%2C3&colors=red&colors=blue&tags=a%26b&tags=new+pet {"names":["Max"]}`, result.Output)
+
+	result = callTool(t, tool, `{"ids":[],"tags":[],"colors":null,"ages":[],"body_names":[]}`)
+	assert.Equal(t, `/pets/%5B%5D {"names":[]}`, result.Output)
+
+	result = callTool(t, tool, `{"ids":[""]}`)
+	assert.Equal(t, "/pets/%5B%5D ", result.Output)
+}
