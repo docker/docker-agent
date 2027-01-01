@@ -32,14 +32,15 @@ import (
 )
 
 type rootFlags struct {
-	enableOtel  bool
-	otelFlushes []func()
-	debugMode   bool
-	logFilePath string
-	logFile     io.Closer
-	cacheDir    string
-	configDir   string
-	dataDir     string
+	enableOtel      bool
+	otelFlushes     []func()
+	debugMode       bool
+	logFilePath     string
+	logFile         io.Closer
+	cacheDir        string
+	configDir       string
+	dataDir         string
+	readOnlyCleanup func()
 }
 
 const (
@@ -58,6 +59,18 @@ func resolveConfigDir(flagValue string) string {
 
 func resolveDataDir(flagValue string) (string, error) {
 	return pathx.ExpandHomeDir(cmp.Or(flagValue, os.Getenv(envDataDir)))
+}
+
+// allowsUnsettledState reports whether cmd can run without a usable state
+// directory and must not create or adopt roots.
+func allowsUnsettledState(cmd *cobra.Command) bool {
+	for c := cmd; c != nil; c = c.Parent() {
+		switch c.Name() {
+		case "version", "help", "completion", "__complete", "__completeNoDesc", shell.AskpassCommandName, "doctor":
+			return true
+		}
+	}
+	return false
 }
 
 func NewRootCmd() *cobra.Command {
@@ -93,11 +106,27 @@ New to docker agent? Take the hands-on tour: docker agent getting-started`,
 				paths.SetDataDir(dataDir)
 			}
 
+			// Settle where state lives before anything writes it. Commands
+			// that must never write state skip this, and are given scratch
+			// data/cache directories so they cannot seed an unmarked root.
+			readOnly := allowsUnsettledState(cmd)
+			if readOnly {
+				flags.prepareReadOnlyRoots()
+			} else {
+				rootWarnings, rootsErr := paths.EnsureRoots()
+				for _, warning := range rootWarnings {
+					fmt.Fprintln(cmd.ErrOrStderr(), "Warning:", warning)
+				}
+				if rootsErr != nil {
+					return fmt.Errorf("initializing state directories: %w; set --data-dir, --config-dir or --cache-dir to a writable location", rootsErr)
+				}
+			}
+
 			// Set the version for automatic telemetry initialization
 			telemetry.SetGlobalTelemetryVersion(version.Version)
 
 			// Print startup message only on first installation/setup
-			if isFirstRun() && os.Getenv("CAGENT_HIDE_TELEMETRY_BANNER") != "1" && os.Getenv("DOCKER_AGENT_HIDE_TELEMETRY_BANNER") != "1" {
+			if !readOnly && isFirstRun() && os.Getenv("CAGENT_HIDE_TELEMETRY_BANNER") != "1" && os.Getenv("DOCKER_AGENT_HIDE_TELEMETRY_BANNER") != "1" {
 				welcomeMsg := fmt.Sprintf(`
 Welcome to docker agent! 🚀
 
@@ -117,7 +146,9 @@ We collect anonymous usage data to help improve docker agent. To disable:
 				fmt.Fprintln(cmd.ErrOrStderr())
 			}
 
-			if err := flags.setupLogging(); err != nil {
+			if readOnly {
+				slog.SetDefault(slog.New(slog.DiscardHandler))
+			} else if err := flags.setupLogging(); err != nil {
 				// Streaming debug records to stderr would overwrite the TUI.
 				slog.SetDefault(slog.New(slog.DiscardHandler))
 				fmt.Fprintf(cmd.ErrOrStderr(), "Warning: debug logging disabled: %v\n", err)
@@ -142,6 +173,7 @@ We collect anonymous usage data to help improve docker agent. To disable:
 					slog.Error("Failed to close log file", "error", err)
 				}
 			}
+			flags.cleanup()
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -215,6 +247,39 @@ func (f *rootFlags) flushOTel() {
 	f.otelFlushes = nil
 }
 
+func (f *rootFlags) cleanup() {
+	f.flushOTel()
+	if f.readOnlyCleanup != nil {
+		f.readOnlyCleanup()
+		f.readOnlyCleanup = nil
+	}
+}
+
+// prepareReadOnlyRoots points data and cache at a scratch directory and
+// disables telemetry so exempt commands can run without writing to a root
+// that was never marked or adopted.
+func (f *rootFlags) prepareReadOnlyRoots() {
+	tempDir, err := os.MkdirTemp("", "docker-agent-readonly-*")
+	if err == nil {
+		paths.SetDataDir(filepath.Join(tempDir, "data"))
+		paths.SetCacheDir(filepath.Join(tempDir, "cache"))
+	}
+	previous, had := os.LookupEnv("TELEMETRY_ENABLED")
+	_ = os.Setenv("TELEMETRY_ENABLED", "false")
+	f.readOnlyCleanup = func() {
+		paths.SetDataDir("")
+		paths.SetCacheDir("")
+		if tempDir != "" {
+			_ = os.RemoveAll(tempDir)
+		}
+		if had {
+			_ = os.Setenv("TELEMETRY_ENABLED", previous)
+		} else {
+			_ = os.Unsetenv("TELEMETRY_ENABLED")
+		}
+	}
+}
+
 func Execute(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, args ...string) error {
 	// Remove the capability before startup can spawn any child, including the updater.
 	token := os.Getenv(programresume.TokenEnv)
@@ -274,7 +339,7 @@ func Execute(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, arg
 	// sudo reads. Force the standalone cobra path so the subcommand dispatches.
 	if runningStandalone || isAskpassInvocation(args) {
 		// main calls os.Exit right after, so flush telemetry before returning.
-		defer flags.flushOTel()
+		defer flags.cleanup()
 		return rootCmd.Execute()
 	}
 
@@ -284,7 +349,7 @@ func Execute(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, arg
 		// recorded its metric, and also when a pre-run hook or the command
 		// fails. Registered before the plugin's own finalizer, which gives
 		// the providers a much shorter shutdown deadline.
-		cobra.OnFinalize(flags.flushOTel)
+		cobra.OnFinalize(flags.cleanup)
 
 		// Force to the name of the docker command
 		rootCmd.Use = "agent"
