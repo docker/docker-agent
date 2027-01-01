@@ -134,12 +134,13 @@ type (
 
 	// SendMsg contains the content sent to the agent.
 	SendMsg struct {
-		Content     string       // Full content sent to the agent (with file contents expanded)
-		Attachments []Attachment // Attached files or inline content (e.g. pastes)
-		BypassQueue bool         // Process immediately even while the agent is working.
-		Queue       bool         // Force local end-of-turn queueing regardless of the configured send mode.
-		FollowUp    bool         // Enqueue as a runtime follow-up when the agent is working.
-		Recall      bool         // Tool-produced message; UIs propagate it via runtime.WithRecall.
+		Content       string       // Full content sent to the agent (with file contents expanded)
+		Attachments   []Attachment // Attached files or inline content (e.g. pastes)
+		BypassQueue   bool         // Process immediately even while the agent is working.
+		Queue         bool         // Force local end-of-turn queueing regardless of the configured send mode.
+		FollowUp      bool         // Enqueue as a runtime follow-up when the agent is working.
+		Recall        bool         // Tool-produced message; UIs propagate it via runtime.WithRecall.
+		ReleaseRecall func()       // Optional idempotent callback releasing a bounded recall slot.
 	}
 
 	// SendAttachmentMsg is a message for the first message with an attachment.

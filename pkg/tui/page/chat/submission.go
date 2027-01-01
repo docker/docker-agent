@@ -147,17 +147,29 @@ func (p *chatPage) handleSendMsg(msg msgtypes.SendMsg) (layout.Model, tea.Cmd) {
 	if !msg.BypassQueue {
 		switch strings.TrimSpace(msg.Content) {
 		case "exit", "quit", ":q":
+			if msg.ReleaseRecall != nil {
+				msg.ReleaseRecall()
+			}
 			return p.immediate(msgtypes.ExitSessionMsg{})
 		}
 
 		if cmd, messageOnly := p.parseImmediateCommand(msg.Content); cmd != nil {
 			if !messageOnly || p.effects == nil {
+				if msg.ReleaseRecall != nil {
+					msg.ReleaseRecall()
+				}
 				return p, cmd
 			}
 			action := cmd()
 			// Skills submit to this page even when its tab is hidden.
 			if resolved, ok := action.(msgtypes.SendMsg); ok && resolved.BypassQueue {
+				if resolved.ReleaseRecall == nil {
+					resolved.ReleaseRecall = msg.ReleaseRecall
+				}
 				return p.handleSendMsg(resolved)
+			}
+			if msg.ReleaseRecall != nil {
+				msg.ReleaseRecall()
 			}
 			return p.immediate(action)
 		}
@@ -167,11 +179,21 @@ func (p *chatPage) handleSendMsg(msg msgtypes.SendMsg) (layout.Model, tea.Cmd) {
 	// reject: normal input, bang commands, and resolved agent/skill commands
 	// flagged BypassQueue.
 	if p.app != nil && p.app.IsReadOnly() {
+		if msg.ReleaseRecall != nil {
+			msg.ReleaseRecall()
+		}
 		return p, notification.WarningCmd("Session is read-only. No new messages can be sent.")
 	}
 
 	// A shell command or a pending dialog can hold the startup queue while idle.
 	if !msg.BypassQueue && p.queue.hasStartupPending() {
+		cmd := p.enqueueMessage(msg)
+		return p, cmd
+	}
+	// A budget/iteration/elicitation stop clears working before StreamStopped
+	// arrives. Queue recalls while the page still owns an unfinished stream so
+	// they do not cancel and replace the stream before its completion runs.
+	if !msg.BypassQueue && msg.Recall && !p.run.isWorking() && (p.run.hasCancel() || p.stream.isActive()) {
 		cmd := p.enqueueMessage(msg)
 		return p, cmd
 	}
@@ -184,6 +206,16 @@ func (p *chatPage) handleSendMsg(msg msgtypes.SendMsg) (layout.Model, tea.Cmd) {
 	// agent is idle there is no active turn to follow, so process it normally.
 	if msg.FollowUp && p.run.isWorking() && p.app != nil {
 		cmd := p.tabLocal(p.followUpMessage(msg))
+		return p, cmd
+	}
+
+	// The runtime steers a recall itself while its loop runs, so one that gets
+	// here found the loop over, even if StreamStopped is still on its way to
+	// this page. Steering it now could leave it stranded (e.g. if queued
+	// prompts are served from the response cache or run in a fork), so always
+	// queue it for a root turn even when the user queue cap is reached.
+	if msg.Recall {
+		cmd := p.enqueueMessage(msg)
 		return p, cmd
 	}
 
@@ -336,6 +368,9 @@ func (p *chatPage) extractAttachmentsFromSession(position int) []msgtypes.Attach
 
 // processMessage processes a message with the runtime
 func (p *chatPage) processMessage(msg msgtypes.SendMsg) tea.Cmd {
+	if msg.ReleaseRecall != nil {
+		defer msg.ReleaseRecall()
+	}
 	// Handle slash commands (e.g., /eval, /compact, /exit) BEFORE cancelling any ongoing stream.
 	// These are UI commands that shouldn't interrupt the running agent.
 	if !msg.BypassQueue {

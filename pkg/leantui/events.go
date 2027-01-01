@@ -42,9 +42,12 @@ func (m *model) handleEvent(ctx context.Context, ev any) {
 	case msgtypes.SendMsg:
 		ctx := runtime.WithRecall(ctx, e.Recall)
 		if e.BypassQueue {
+			if e.ReleaseRecall != nil {
+				defer e.ReleaseRecall()
+			}
 			m.submit(ctx, e.Content, submitOptions{busyMode: busySubmitSteer})
 		} else {
-			m.submitFollowUp(ctx, e.Content)
+			m.submitFollowUp(ctx, e.Content, e.ReleaseRecall)
 		}
 	case *runtime.StreamStartedEvent:
 		m.contentIdentity.FinishReply(m.contentSession(e.SessionID), e.StreamID)
@@ -291,6 +294,15 @@ func (m *model) finishBusy(ctx context.Context) bool {
 		next := m.queue[0]
 		m.queue[0] = ui.PendingUserMessage{}
 		m.queue = m.queue[1:]
+		var release func()
+		if len(m.queueReleases) > 0 {
+			release = m.queueReleases[0]
+			m.queueReleases[0] = nil
+			m.queueReleases = m.queueReleases[1:]
+		}
+		if release != nil {
+			release()
+		}
 		if i := slices.Index(m.pendingUsers, next); i >= 0 {
 			m.pendingUsers = slices.Delete(m.pendingUsers, i, i+1)
 		}

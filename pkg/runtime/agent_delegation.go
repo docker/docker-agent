@@ -37,6 +37,7 @@ type delegationRunner struct {
 	// sessions, background tasks, questions to the user and /pause are
 	// its parent's.
 	parent           *LocalRuntime
+	parentRecallGen  uint64
 	isolatedWorktree bool
 	worktreePrompt   worktreePrompt
 	worktreeRoot     string

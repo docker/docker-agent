@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net/http/httptest"
 	"testing"
 	"testing/synctest"
@@ -79,7 +80,7 @@ func TestRecallSession_KeepsRecallProvenance(t *testing.T) {
 
 	recall := runtime.QueuedMessage{Content: "job finished", Recall: true}
 
-	t.Run("headless session stores a flagged message", func(t *testing.T) {
+	t.Run("headless session appends a flagged message", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {
 			sess := session.New()
@@ -87,9 +88,7 @@ func TestRecallSession_KeepsRecallProvenance(t *testing.T) {
 			require.NoError(t, sm.recallSession(t.Context(), sess.ID, recall))
 			waitSessionIdle(t, sm, sess.ID)
 
-			stored, err := sm.sessionStore.GetSession(t.Context(), sess.ID)
-			require.NoError(t, err)
-			msgs := stored.GetAllMessages()
+			msgs := sess.GetAllMessages()
 			require.NotEmpty(t, msgs)
 			assert.True(t, msgs[len(msgs)-1].Message.Recall)
 		})
@@ -108,5 +107,91 @@ func TestRecallSession_KeepsRecallProvenance(t *testing.T) {
 		require.NoError(t, sm.recallSession(t.Context(), sess.ID, recall))
 		assert.Equal(t, "job finished", gotContent)
 		assert.True(t, gotRecall)
+	})
+
+	t.Run("attached session propagates recall injector error", func(t *testing.T) {
+		t.Parallel()
+		sess := session.New()
+		sm := newTestSessionManager(t, sess, &fakeRuntime{})
+		wantErr := errors.New("recall queue is full")
+		sm.RegisterFollowUpInjector(sess.ID, func(context.Context, string) {
+			t.Fatal("follow-up injector must not be called when recall injector is registered")
+		})
+		sm.RegisterRecallInjector(sess.ID, func(ctx context.Context, content string) error {
+			assert.Equal(t, "job finished", content)
+			assert.True(t, runtime.IsRecall(ctx))
+			return wantErr
+		})
+		require.ErrorIs(t, sm.recallSession(t.Context(), sess.ID, recall), wantErr)
+	})
+}
+
+type failOnceUpdateStore struct {
+	session.Store
+
+	failErr     error
+	failed      bool
+	duringWrite func() // called while the failing write is in flight
+}
+
+func (s *failOnceUpdateStore) UpdateSession(ctx context.Context, sess *session.Session) error {
+	if !s.failed {
+		s.failed = true
+		if s.duringWrite != nil {
+			s.duringWrite()
+		}
+		return s.failErr
+	}
+	return s.Store.UpdateSession(ctx, sess)
+}
+
+func TestRecallSession_MetadataWriteFailureAndRecoveryHasSingleCopy(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		sess := session.New()
+		sm := newTestSessionManager(t, sess, &scriptedStreamRuntime{})
+		writeErr := errors.New("metadata write failed")
+		sm.sessionStore = &failOnceUpdateStore{Store: sm.sessionStore, failErr: writeErr}
+
+		recall := runtime.QueuedMessage{Content: "job finished", Recall: true}
+		require.ErrorIs(t, sm.recallSession(t.Context(), sess.ID, recall), writeErr)
+		require.NoError(t, sm.recallSession(t.Context(), sess.ID, recall))
+		waitSessionIdle(t, sm, sess.ID)
+
+		var recallCount int
+		for _, m := range sess.GetAllMessages() {
+			if m.Message.Content == "job finished" {
+				recallCount++
+			}
+		}
+		assert.Equal(t, 1, recallCount, "retried recall after metadata write failure must appear once in transcript")
+	})
+}
+
+func TestRecallSession_MetadataWriteFailureKeepsConcurrentBackgroundResult(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		sess := session.New()
+		sm := newTestSessionManager(t, sess, &scriptedStreamRuntime{})
+		background := session.New()
+		writeErr := errors.New("metadata write failed")
+		sm.sessionStore = &failOnceUpdateStore{
+			Store:       sm.sessionStore,
+			failErr:     writeErr,
+			duringWrite: func() { sess.AddLiveSubSession(background) },
+		}
+
+		recall := runtime.QueuedMessage{Content: "job finished", Recall: true}
+		require.ErrorIs(t, sm.recallSession(t.Context(), sess.ID, recall), writeErr)
+		require.NoError(t, sm.recallSession(t.Context(), sess.ID, recall))
+		waitSessionIdle(t, sm, sess.ID)
+
+		items := sess.MessagesSnapshotFrom(0)
+		require.Len(t, items, 2)
+		assert.Same(t, background, items[0].SubSession, "the background result must survive the failed write")
+		require.NotNil(t, items[1].Message)
+		assert.Equal(t, "job finished", items[1].Message.Message.Content)
 	})
 }

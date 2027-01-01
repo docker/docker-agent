@@ -52,9 +52,10 @@ const (
 	// so the agent can continue its turn. If a user needs a permanently-running job
 	// that survives indefinitely while logging, they should redirect its output
 	// (e.g. `myserver > log.txt 2>&1 &`).
-	waitDelayAfterJobExit = 1 * time.Second
-	gracefulStopTimeout   = 500 * time.Millisecond
-	forcedStopTimeout     = 2 * time.Second
+	waitDelayAfterJobExit      = 1 * time.Second
+	gracefulStopTimeout        = 500 * time.Millisecond
+	forcedStopTimeout          = 2 * time.Second
+	defaultRecallRetryInterval = 200 * time.Millisecond
 )
 
 // ToolSet manages long-running shell commands.
@@ -77,6 +78,9 @@ type backgroundJobsHandler struct {
 	jobs                *concurrent.Map[string, *backgroundJob]
 	jobCounter          atomic.Int64
 	recall              bool
+	recallRetryInterval time.Duration
+	stopCh              chan struct{}
+	stopOnce            sync.Once
 	waitDelay           time.Duration
 	gracefulStopTimeout time.Duration
 }
@@ -305,8 +309,6 @@ func (h *backgroundJobsHandler) runBackgroundJob(ctx context.Context, rt tools.R
 }
 
 func (h *backgroundJobsHandler) monitorJob(ctx context.Context, job *backgroundJob, cmd *exec.Cmd) {
-	defer close(job.done)
-
 	err := cmd.Wait()
 
 	job.outputMu.Lock()
@@ -341,10 +343,47 @@ func (h *backgroundJobsHandler) monitorJob(ctx context.Context, job *backgroundJ
 	rt := job.rt
 	job.outputMu.Unlock()
 
+	close(job.done)
+
 	if rt != nil {
 		message := formatBackgroundJobRecall(job, status, exitCode, output)
-		if err := rt.Recall(ctx, message); err != nil {
-			slog.WarnContext(ctx, "Failed to enqueue background job recall", "job_id", job.id, "error", err)
+		h.deliverRecall(ctx, job.id, rt, message)
+	}
+}
+
+func (h *backgroundJobsHandler) deliverRecall(ctx context.Context, jobID string, rt tools.Runtime, message string) {
+	err := rt.Recall(ctx, message)
+	if err == nil {
+		return
+	}
+	slog.WarnContext(ctx, "Failed to enqueue background job recall", "job_id", jobID, "error", err)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		return
+	}
+
+	interval := h.recallRetryInterval
+	if interval <= 0 {
+		interval = defaultRecallRetryInterval
+	}
+
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-h.stopCh:
+			return
+		case <-timer.C:
+			err := rt.Recall(ctx, message)
+			if err == nil {
+				return
+			}
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+				return
+			}
+			timer.Reset(interval)
 		}
 	}
 }
@@ -547,6 +586,7 @@ func New(env []string, runConfig *config.RuntimeConfig) *ToolSet {
 		env:             env,
 		jobs:            concurrent.NewMap[string, *backgroundJob](),
 		workingDir:      runConfig.WorkingDir,
+		stopCh:          make(chan struct{}),
 	}
 
 	return &ToolSet{handler: handler}
@@ -657,6 +697,12 @@ func (t *ToolSet) Start(context.Context) error {
 }
 
 func (t *ToolSet) Stop(context.Context) error {
+	t.handler.stopOnce.Do(func() {
+		if t.handler.stopCh != nil {
+			close(t.handler.stopCh)
+		}
+	})
+
 	graceTimeout := cmp.Or(t.handler.gracefulStopTimeout, gracefulStopTimeout)
 	var wg sync.WaitGroup
 	errs := make(chan error)

@@ -82,13 +82,20 @@ func (h *eventHub) isClosed() bool {
 
 // send publishes an event onto the bus, respecting context cancellation and bus shutdown.
 func (h *eventHub) send(ctx context.Context, event tea.Msg) {
+	_ = h.sendErr(ctx, event)
+}
+
+func (h *eventHub) sendErr(ctx context.Context, event tea.Msg) error {
 	if h.isClosed() {
-		return
+		return context.Canceled
 	}
 	select {
 	case h.events <- h.stampEvent(ctx, operationEvent(ctx, event)):
+		return nil
 	case <-ctx.Done():
+		return ctx.Err()
 	case <-h.eventsDone:
+		return context.Canceled
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
@@ -170,4 +171,130 @@ func TestDelegationRunner_ZeroValueAndEventHandlers(t *testing.T) {
 	d.emitEvent(t.Context(), BackgroundAgentStatus("s1", "worker", false))
 	assert.Equal(t, 1, plain)
 	assert.Equal(t, 1, contextual)
+}
+
+func TestBackgroundTaskRecallsDroppedWhenParentRetiresBeforeHandOver(t *testing.T) {
+	t.Parallel()
+
+	parent, err := NewLocalRuntime(t.Context(), newTestTeam(t), WithModelStore(mockModelStore{}))
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, parent.Close()) }()
+
+	var (
+		mu       sync.Mutex
+		recalled []string
+	)
+	parent.SetRecallHandler(func(_ context.Context, msg QueuedMessage) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		recalled = append(recalled, msg.Content)
+		return true
+	})
+
+	child, err := parent.delegation.deriveBackground(t.Context(), parent.team, "root")
+	require.NoError(t, err)
+
+	require.NoError(t, child.recall(t.Context(), QueuedMessage{Content: "queued-before-retire"}))
+
+	// /new retires the parent's conversation while the background task is still running.
+	parent.RetireRecalls()
+
+	// Closing the background task hands over its recalls to parent, which must drop them.
+	closeBackgroundRuntime(t.Context(), child, false)
+	require.NoError(t, child.recall(t.Context(), QueuedMessage{Content: "late-after-handover"}))
+
+	mu.Lock()
+	got := slices.Clone(recalled)
+	mu.Unlock()
+	assert.Empty(t, got, "recalls from a background task started before RetireRecalls must not reach the replacement conversation")
+	assert.Zero(t, parent.QueueStatus().SteerDepth)
+}
+
+func TestBackgroundTaskRecallsBelongToDispatchingConversation(t *testing.T) {
+	t.Parallel()
+
+	const runWorker = `{"agent":"worker","task":"start the job"}`
+
+	tests := []struct {
+		name string
+		// rootCall is the background task the root agent dispatches.
+		rootCall string
+		// retireDuringSetup retires the conversation once the task is
+		// dispatched but before its runtime exists.
+		retireDuringSetup bool
+		want              []QueuedMessage
+	}{
+		{
+			name:              "retired during setup",
+			rootCall:          runWorker,
+			retireDuringSetup: true,
+		},
+		{
+			name:     "current conversation",
+			rootCall: runWorker,
+			want:     []QueuedMessage{{Content: "job finished", Recall: true}},
+		},
+		{
+			name:     "nested task of the current conversation",
+			rootCall: `{"agent":"lead","task":"delegate the job"}`,
+			want:     []QueuedMessage{{Content: "job finished", Recall: true}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var job tools.Runtime
+			startJob := tools.Tool{
+				Name:       "start_job",
+				Parameters: map[string]any{},
+				Handler: func(_ context.Context, _ tools.ToolCall, rt tools.Runtime) (*tools.ToolCallResult, error) {
+					job = rt
+					return tools.ResultSuccess("started"), nil
+				},
+			}
+			callThenStop := func(tool, args string) *queueProvider {
+				return &queueProvider{id: "test/mock-model", streams: []chat.MessageStream{
+					newStreamBuilder().AddToolCallName("call", tool).AddToolCallArguments("call", args).AddToolCallStopWithUsage(1, 1).Build(),
+					newStreamBuilder().AddContent("done").AddStopWithUsage(1, 1).Build(),
+				}}
+			}
+			worker := agent.New("worker", "", agent.WithModel(callThenStop("start_job", "{}")),
+				agent.WithToolSets(newStubToolSet(nil, []tools.Tool{startJob}, nil)))
+			lead := agent.New("lead", "", agent.WithModel(callThenStop(agenttool.ToolNameRunBackgroundAgent, runWorker)),
+				agent.WithSubAgents(worker), agent.WithToolSets(agenttool.New()))
+			root := agent.New("root", "", agent.WithModel(callThenStop(agenttool.ToolNameRunBackgroundAgent, tt.rootCall)),
+				agent.WithSubAgents(lead, worker), agent.WithToolSets(agenttool.New()))
+
+			// Tasks inherit the parent's options, so this one runs during their setup.
+			var duringSetup func()
+			parent, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root, lead, worker)),
+				WithSessionCompaction(false), WithModelStore(mockModelStore{}),
+				func(*LocalRuntime) {
+					if duringSetup != nil {
+						duringSetup()
+					}
+				})
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, parent.Close()) })
+
+			// The parent's generation differs from a new task runtime's.
+			parent.RetireRecalls()
+			if tt.retireDuringSetup {
+				duringSetup = parent.RetireRecalls
+			}
+
+			sess := session.New(session.WithUserMessage("go"), session.WithToolsApproved(true))
+			_, err = parent.Run(t.Context(), sess)
+			require.NoError(t, err)
+			require.Eventually(t, func() bool { return !parent.delegation.bgAgents.HasActiveTasks() }, 10*time.Second, 5*time.Millisecond)
+			require.NotNil(t, job, "the worker must have started its job")
+
+			// The job outlives its task and finishes during a later turn.
+			parent.activeRootStreams.Add(1)
+			defer parent.activeRootStreams.Add(-1)
+			require.NoError(t, job.Recall(t.Context(), "job finished"))
+			assert.Equal(t, tt.want, parent.control.drainSteer(t.Context()))
+		})
+	}
 }

@@ -140,6 +140,12 @@ func (m *model) cancelPendingMessages(ctx context.Context) bool {
 		} else if i := slices.Index(m.queue, pending); i >= 0 && !pending.Recall {
 			// Queued here, not in the runtime. Messages of a tool stay queued.
 			m.queue = slices.Delete(m.queue, i, i+1)
+			if i < len(m.queueReleases) {
+				if m.queueReleases[i] != nil {
+					m.queueReleases[i]()
+				}
+				m.queueReleases = slices.Delete(m.queueReleases, i, i+1)
+			}
 			ok = true
 		}
 		if !ok {
@@ -164,7 +170,7 @@ func (m *model) handleInterrupt() {
 		if m.runCancel != nil {
 			m.runCancel()
 		}
-		m.queue = nil
+		m.clearQueue()
 		m.pendingUsers = nil
 		m.ignoredUsers = nil
 		m.screen.Confirm = nil
@@ -289,8 +295,9 @@ const (
 )
 
 type submitOptions struct {
-	fromEditor bool
-	busyMode   busySubmitMode
+	fromEditor    bool
+	busyMode      busySubmitMode
+	releaseRecall func()
 }
 
 func (m *model) submitEditor(ctx context.Context, text string) {
@@ -305,11 +312,19 @@ func (m *model) submitEditorMode(ctx context.Context, text string, mode busySubm
 	m.submit(ctx, text, submitOptions{fromEditor: true, busyMode: mode})
 }
 
-func (m *model) submitFollowUp(ctx context.Context, text string) {
-	m.submit(ctx, text, submitOptions{busyMode: busySubmitQueue})
+func (m *model) submitFollowUp(ctx context.Context, text string, releaseRecall func()) {
+	m.submit(ctx, text, submitOptions{busyMode: busySubmitQueue, releaseRecall: releaseRecall})
 }
 
 func (m *model) submit(ctx context.Context, text string, opts submitOptions) {
+	handedOff := false
+	if opts.releaseRecall != nil {
+		defer func() {
+			if !handedOff {
+				opts.releaseRecall()
+			}
+		}()
+	}
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
 		return
@@ -331,7 +346,7 @@ func (m *model) submit(ctx context.Context, text string, opts submitOptions) {
 		return
 	}
 
-	m.dispatchUserMessage(ctx, trimmed, trimmed, opts.busyMode)
+	handedOff = m.dispatchUserMessageWithRelease(ctx, trimmed, trimmed, opts.busyMode, opts.releaseRecall)
 }
 
 func (m *model) runBangCommand(ctx context.Context, command string) {
@@ -673,10 +688,14 @@ func (m *model) handleModelCommand(ctx context.Context, modelRef string) {
 }
 
 func (m *model) dispatchUserMessage(ctx context.Context, display, content string, mode busySubmitMode) {
+	m.dispatchUserMessageWithRelease(ctx, display, content, mode, nil)
+}
+
+func (m *model) dispatchUserMessageWithRelease(ctx context.Context, display, content string, mode busySubmitMode, releaseRecall func()) bool {
 	if m.app.IsReadOnly() {
 		m.addUserEcho(display)
 		m.addNotice("⚠ ", "This session is read-only.", ui.StWarning())
-		return
+		return false
 	}
 	if m.busy {
 		switch mode {
@@ -684,32 +703,51 @@ func (m *model) dispatchUserMessage(ctx context.Context, display, content string
 			msg := runtime.QueuedMessage{ID: uuid.NewV4().String(), Content: content}
 			if err := m.app.Steer(ctx, msg); err != nil {
 				m.addNotice("⚠ ", "Could not steer current response: "+err.Error(), ui.StWarning())
-				return
+				return false
 			}
 			m.addPendingUser(msg.ID, display, content, ui.PendingUserSteer)
-			return
+			return false
 		case busySubmitFollowUp:
 			msg := runtime.QueuedMessage{ID: uuid.NewV4().String(), Content: content}
 			if err := m.app.FollowUp(ctx, msg); err != nil {
 				m.addNotice("⚠ ", "Could not enqueue follow-up: "+err.Error(), ui.StWarning())
-				return
+				return false
 			}
 			m.addPendingUser(msg.ID, display, content, ui.PendingUserFollowUp)
-			return
+			return false
 		default:
-			m.enqueueFollowUp(ctx, display, content)
-			return
+			m.enqueueFollowUpWithRelease(ctx, display, content, releaseRecall)
+			return true
 		}
 	}
 	m.addUserEcho(display)
 	m.ignoreUserEcho(content)
 	m.startRun(ctx, content, nil)
+	return false
 }
 
 func (m *model) enqueueFollowUp(ctx context.Context, display, content string) {
+	m.enqueueFollowUpWithRelease(ctx, display, content, nil)
+}
+
+func (m *model) enqueueFollowUpWithRelease(ctx context.Context, display, content string, releaseRecall func()) {
 	msg := ui.PendingUserMessage{Display: display, Content: content, Kind: ui.PendingUserFollowUp, Recall: runtime.IsRecall(ctx)}
 	m.queue = append(m.queue, msg)
+	for len(m.queueReleases) < len(m.queue)-1 {
+		m.queueReleases = append(m.queueReleases, nil)
+	}
+	m.queueReleases = append(m.queueReleases, releaseRecall)
 	m.pendingUsers = append(m.pendingUsers, msg)
+}
+
+func (m *model) clearQueue() {
+	for _, release := range m.queueReleases {
+		if release != nil {
+			release()
+		}
+	}
+	m.queue = nil
+	m.queueReleases = nil
 }
 
 func (m *model) handleLeanUnsupportedAuthSlash(text string) bool {
@@ -895,7 +933,7 @@ func (m *model) resetConversation() {
 		m.runCancel = nil
 	}
 	m.screen.Transcript.ClearActive()
-	m.queue = nil
+	m.clearQueue()
 	m.pendingUsers = nil
 	m.ignoredUsers = nil
 	m.busy = false

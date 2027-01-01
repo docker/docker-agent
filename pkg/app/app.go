@@ -46,10 +46,22 @@ type App struct {
 	titleJobs              sessiontitle.Coordinator                      // Active local title generation/refinement jobs by session ID
 	snapshotController     builtins.SnapshotController                   // Drives /undo, /snapshots, /reset; nil for runtimes that don't capture snapshots
 	onSessionChange        func(context.Context, *App, *session.Session) // Invoked when NewSession/ReplaceSession switches a.session so an attached SessionManager can rebind its RuntimeAttachment
+	recallMu               sync.Mutex
+	pendingRecalls         int
+	recallGeneration       uint64
 }
 
 // Opt is an option for creating a new App.
 type Opt func(*App)
+
+// MaxQueuedRecalls bounds the number of in-flight recalls accepted by
+// InjectRecall before backpressure is returned to the caller.
+const MaxQueuedRecalls = 5
+
+// ErrRecallQueueFull is returned by InjectRecall when the bounded in-flight
+// recall backlog is full so the caller can retry later instead of dropping
+// the recall.
+var ErrRecallQueueFull = errors.New("recall queue is full")
 
 // WithFirstMessage sets the first message to send.
 func WithFirstMessage(msg string) Opt {
@@ -360,6 +372,77 @@ func (a *App) ResumeElicitation(ctx context.Context, action tools.ElicitationAct
 // forward only runtime.Events) ignore it; it reaches the TUI program alone.
 func (a *App) InjectUserMessage(ctx context.Context, content string) {
 	a.sendEvent(ctx, messages.SendMsg{Content: content, Recall: runtime.IsRecall(ctx)})
+}
+
+// InjectRecall feeds a background recall into the app like InjectUserMessage,
+// but reserves a slot from a bounded non-blocking capacity and returns
+// ErrRecallQueueFull when full so callers (e.g. the background job scheduler)
+// can retry later instead of losing the recall.
+//
+// Recalls carrying a retired event generation are discarded without consuming
+// a slot in the current generation.
+func (a *App) InjectRecall(ctx context.Context, content string) error {
+	gen, ok, retired := a.tryReserveRecallSlot(ctx)
+	if retired {
+		return nil
+	}
+	if !ok {
+		return ErrRecallQueueFull
+	}
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			a.releaseRecallSlot(gen)
+		})
+	}
+	msg := messages.SendMsg{
+		Content:       content,
+		Recall:        runtime.IsRecall(ctx),
+		ReleaseRecall: release,
+	}
+	// Pin the event to the exact generation that owns the reserved slot so a
+	// concurrent RetireEvents cannot deliver it under the new generation.
+	sendCtx := context.WithValue(ctx, eventGenerationKey{}, gen)
+	if err := a.sendEventErr(sendCtx, msg); err != nil {
+		release()
+		return err
+	}
+	return nil
+}
+
+func (a *App) tryReserveRecallSlot(ctx context.Context) (gen uint64, ok, retired bool) {
+	a.recallMu.Lock()
+	defer a.recallMu.Unlock()
+	curGen := a.events.eventGeneration.Load()
+	if a.events.generationOf(ctx) != curGen {
+		return 0, false, true
+	}
+	if a.recallGeneration != curGen {
+		a.recallGeneration = curGen
+		a.pendingRecalls = 0
+	}
+	if a.pendingRecalls >= MaxQueuedRecalls {
+		return 0, false, false
+	}
+	a.pendingRecalls++
+	return curGen, true, false
+}
+
+func (a *App) releaseRecallSlot(gen uint64) {
+	a.recallMu.Lock()
+	defer a.recallMu.Unlock()
+	if gen == a.recallGeneration && gen == a.events.eventGeneration.Load() && a.pendingRecalls > 0 {
+		a.pendingRecalls--
+	}
+}
+
+func (a *App) resetRecallSlots(gen uint64) {
+	a.recallMu.Lock()
+	defer a.recallMu.Unlock()
+	if gen > a.recallGeneration {
+		a.recallGeneration = gen
+		a.pendingRecalls = 0
+	}
 }
 
 // CurrentAgentTools returns the tools available to the current agent.

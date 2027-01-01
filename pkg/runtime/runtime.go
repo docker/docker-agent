@@ -250,6 +250,11 @@ type LocalRuntime struct {
 	// stream has gone idle.
 	activeRootStreams atomic.Int32
 
+	// recallGeneration increments whenever the embedder retires a conversation
+	// (e.g. /new). Tool recall handles capture the generation at dispatch time
+	// so delayed or retried recalls cannot be steered into or wake a new conversation.
+	recallGeneration atomic.Uint64
+
 	// liveSessions owns the registry of sessions with an active RunStream.
 	liveSessions liveSessionRegistry
 

@@ -960,3 +960,11 @@ func (a *RuntimeAttachment) RegisterFollowUpInjector(fn FollowUpInjector) {
 		a.sm.RegisterFollowUpInjector(a.sessionID, fn)
 	})
 }
+
+// RegisterRecallInjector is [SessionManager.RegisterRecallInjector] scoped
+// to this attachment, like [RuntimeAttachment.RegisterFollowUpInjector].
+func (a *RuntimeAttachment) RegisterRecallInjector(fn RecallInjector) {
+	a.coord.ifLiveOwner(a.sessionID, a.rs, func() {
+		a.sm.RegisterRecallInjector(a.sessionID, fn)
+	})
+}

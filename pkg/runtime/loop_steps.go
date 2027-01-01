@@ -143,6 +143,9 @@ func (sr *streamRun) teardown(ctx context.Context, crash any) {
 	if crash != nil {
 		spanReason = turnEndReasonError
 	}
+	if sr.releaseRootStream != nil {
+		sr.releaseRootStream()
+	}
 	sr.ar.finish(spanReason, sr.finishReason)
 	sr.r.finalizeEventChannel(
 		trace.ContextWithSpan(ctx, sr.sessionSpan),

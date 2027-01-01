@@ -191,3 +191,21 @@ func TestRetiredConversationElicitationIsCancelledNotDelivered(t *testing.T) {
 	require.Len(t, events, 1)
 	require.Equal(t, []string{"old"}, rt.resumedIDs)
 }
+
+type retiringRecallRuntime struct {
+	mockRuntime
+
+	retired int
+}
+
+func (m *retiringRecallRuntime) RetireRecalls() { m.retired++ }
+
+func TestApp_RetireEvents_RetiresRuntimeRecalls(t *testing.T) {
+	t.Parallel()
+	rt := &retiringRecallRuntime{}
+	a := &App{runtime: rt, events: eventHub{events: make(chan tea.Msg, 16)}}
+
+	a.RetireEvents()
+
+	require.Equal(t, 1, rt.retired)
+}

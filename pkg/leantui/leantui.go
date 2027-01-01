@@ -335,6 +335,7 @@ type model struct {
 	runCancel           context.CancelFunc
 	cancelMarkerPending bool
 	queue               []ui.PendingUserMessage
+	queueReleases       []func()
 	pendingUsers        []ui.PendingUserMessage
 	ignoredUsers        []string
 

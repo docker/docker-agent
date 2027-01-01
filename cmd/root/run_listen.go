@@ -54,6 +54,7 @@ func bindCoordinator(ctx context.Context, sm *server.SessionManager, rt runtime.
 			registerAppEventSource(attachment, a)
 		}
 		attachment.RegisterFollowUpInjector(a.InjectUserMessage)
+		attachment.RegisterRecallInjector(a.InjectRecall)
 	}
 
 	opt := func(a *app.App) {

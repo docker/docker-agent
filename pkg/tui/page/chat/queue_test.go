@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/stretchr/testify/assert"
@@ -671,25 +672,275 @@ func TestRecallFlow_KeepsProvenance(t *testing.T) {
 		p.run.working = true
 		recall := messages.SendMsg{Content: "job finished", Recall: true}
 
-		_, cmd := p.handleSendMsg(recall)
-		require.IsType(t, steerSentMsg{}, cmd())
-		require.Len(t, rt.steered(), 1)
-		assert.True(t, rt.steered()[0].Recall)
-
 		followUp := recall
 		followUp.FollowUp = true
-		_, cmd = p.handleSendMsg(followUp)
+		_, cmd := p.handleSendMsg(followUp)
 		require.IsType(t, followUpSentMsg{}, cmd())
 		require.Len(t, rt.followedUp(), 1)
 		assert.True(t, rt.followedUp()[0].Recall)
 
-		p.enqueueMessage(recall)
+		_, _ = p.handleSendMsg(recall)
+		require.Len(t, p.queue.queued, 1)
 		p.run.working = false
 		require.NotNil(t, p.processNextQueuedMessage())
 		synctest.Wait()
 		msgs := sess.GetAllMessages()
 		require.Len(t, msgs, 1)
 		assert.True(t, msgs[0].Message.Recall)
+	})
+}
+
+// gatedStopRuntime ends its stream only when told to, like a run whose loop is
+// over while StreamStopped is still on its way to the TUI.
+type gatedStopRuntime struct {
+	steerRecordingRuntime
+
+	stop chan struct{}
+}
+
+func (r *gatedStopRuntime) RunStream(_ context.Context, sess *session.Session) <-chan runtime.Event {
+	events := make(chan runtime.Event)
+	go func() {
+		defer close(events)
+		events <- runtime.StreamStarted(sess.ID, "root")
+		<-r.stop
+		events <- runtime.StreamStopped(sess.ID, "root", "normal")
+	}()
+	return events
+}
+
+// A recall can overtake StreamStopped on its way to the page. It must start the
+// next turn, not go back to the steer queue of a loop that no longer reads it.
+func TestRecallFlow_BeforeStreamStopped_StartsNextTurn(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		rt := &gatedStopRuntime{stop: make(chan struct{})}
+		sess := session.New()
+		a := app.New(ctx, rt, sess)
+		p := New(animation.NewRuntime(), ctx, a, service.NewSessionState(sess)).(*chatPage)
+
+		received := make(chan tea.Msg, 64)
+		go a.SubscribeReliable(ctx, func(msg tea.Msg) { received <- msg })
+		// deliver hands the page what the app has sent so far.
+		deliver := func() {
+			time.Sleep(time.Second) //nolint:forbidigo // Lets the app's batching timers fire in fake time.
+			synctest.Wait()
+			for {
+				select {
+				case msg := <-received:
+					_, _ = p.Update(msg)
+				default:
+					return
+				}
+			}
+		}
+
+		_, _ = p.handleSendMsg(messages.SendMsg{Content: "hi"})
+		deliver()
+		require.Equal(t, 1, p.stream.depth)
+
+		a.InjectUserMessage(runtime.WithRecall(ctx, true), "job finished")
+		deliver()
+		assert.Len(t, p.queue.queued, 1, "the recall must wait for the next turn")
+
+		close(rt.stop)
+		deliver()
+		deliver()
+		msgs := sess.GetAllMessages()
+		require.Len(t, msgs, 2, "the recall must start a turn")
+		assert.Equal(t, "job finished", msgs[1].Message.Content)
+		assert.True(t, msgs[1].Message.Recall)
+	})
+}
+
+// With the local queue full, a recall must still be queued for a root turn
+// rather than steered: queued prompts may finish without draining steering
+// (for example, when served from the response cache), so steering would leave
+// the recall stranded until another user message arrives.
+func TestRecallFlow_QueueFull_QueuesForRootTurn(t *testing.T) {
+	t.Parallel()
+
+	for _, mode := range []messages.SendMode{messages.SendModeSteer, messages.SendModeQueue} {
+		t.Run(string(mode), func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				rt := &gatedStopRuntime{stop: make(chan struct{})}
+				defer func() {
+					select {
+					case <-rt.stop:
+					default:
+						close(rt.stop)
+					}
+				}()
+				sess := session.New()
+				a := app.New(ctx, rt, sess)
+				p := New(animation.NewRuntime(), ctx, a, service.NewSessionState(sess)).(*chatPage)
+				p.sendMode = mode
+
+				received := make(chan tea.Msg, 64)
+				go a.SubscribeReliable(ctx, func(msg tea.Msg) { received <- msg })
+				deliver := func() {
+					time.Sleep(time.Second) //nolint:forbidigo // Lets the app's batching timers fire in fake time.
+					synctest.Wait()
+					for {
+						select {
+						case msg := <-received:
+							_, _ = p.Update(msg)
+						default:
+							return
+						}
+					}
+				}
+
+				_, _ = p.handleSendMsg(messages.SendMsg{Content: "initial"})
+				deliver()
+				require.True(t, p.run.working)
+
+				for range maxQueuedMessages {
+					_, _ = p.handleSendMsg(messages.SendMsg{Content: "queued", Queue: true})
+				}
+
+				_, cmd := p.handleSendMsg(messages.SendMsg{Content: "job finished", Recall: true})
+				require.NotNil(t, cmd)
+				if show, ok := cmd().(notification.ShowMsg); ok {
+					assert.Equal(t, notification.TypeInfo, show.Type)
+				}
+				assert.Empty(t, rt.steered(), "overflow recall must not be steered into the runtime queue")
+				require.Len(t, p.queue.queued, maxQueuedMessages+1)
+
+				// Release the active turn and let every queued turn finish without
+				// draining steering or sending another user message.
+				close(rt.stop)
+				for range maxQueuedMessages + 2 {
+					deliver()
+				}
+
+				assert.Empty(t, p.queue.queued)
+				msgs := sess.GetAllMessages()
+				require.Len(t, msgs, 1+maxQueuedMessages+1, "the overflow recall must run as its own root turn")
+				last := msgs[len(msgs)-1].Message
+				assert.Equal(t, "job finished", last.Content)
+				assert.True(t, last.Recall)
+			})
+		})
+	}
+}
+
+func TestRecallFlow_QueueCap_BoundsBacklog(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		sess := session.New()
+		a := app.New(ctx, &gatedStopRuntime{stop: make(chan struct{})}, sess)
+		p := New(animation.NewRuntime(), ctx, a, service.NewSessionState(sess)).(*chatPage)
+		ReserveStartupPrompts(p, messages.StartupPromptsMsg{Prompts: []string{"startup"}})
+
+		received := make(chan tea.Msg, 32)
+		go a.SubscribeReliable(ctx, func(msg tea.Msg) { received <- msg })
+		deliver := func() {
+			time.Sleep(time.Second) //nolint:forbidigo // Lets the app's batching timers fire in fake time.
+			synctest.Wait()
+			for {
+				select {
+				case msg := <-received:
+					_, _ = p.Update(msg)
+				default:
+					return
+				}
+			}
+		}
+
+		recallCtx := runtime.WithRecall(ctx, true)
+		for range maxQueuedRecalls {
+			require.NoError(t, a.InjectRecall(recallCtx, "job finished"))
+		}
+		deliver()
+		require.Len(t, p.queue.queued, maxQueuedRecalls)
+
+		err := a.InjectRecall(recallCtx, "excess recall")
+		require.ErrorIs(t, err, app.ErrRecallQueueFull, "InjectRecall must return ErrRecallQueueFull when the recall backlog is full")
+
+		_, cmd := p.handleSendMsg(messages.SendMsg{Content: "excess recall", Recall: true})
+		require.NotNil(t, cmd)
+		show, ok := cmd().(notification.ShowMsg)
+		require.True(t, ok, "excess recall should produce a notification")
+		assert.Equal(t, notification.TypeWarning, show.Type)
+		assert.Len(t, p.queue.queued, maxQueuedRecalls, "excess recalls must not grow the queue beyond maxQueuedRecalls")
+
+		// Clearing the queue releases the reserved recall slots so subsequent
+		// recalls are accepted again.
+		p.resetQueue()
+		require.NoError(t, a.InjectRecall(recallCtx, "after drain"))
+	})
+}
+
+func TestRecallFlow_AfterBudgetExceeded_BeforeStreamStopped_QueuesForNextTurn(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		rt := &gatedStopRuntime{stop: make(chan struct{})}
+		defer func() {
+			select {
+			case <-rt.stop:
+			default:
+				close(rt.stop)
+			}
+		}()
+		sess := session.New()
+		a := app.New(ctx, rt, sess)
+		p := New(animation.NewRuntime(), ctx, a, service.NewSessionState(sess)).(*chatPage)
+
+		received := make(chan tea.Msg, 64)
+		go a.SubscribeReliable(ctx, func(msg tea.Msg) { received <- msg })
+		deliver := func() {
+			time.Sleep(time.Second) //nolint:forbidigo // Lets the app's batching timers fire in fake time.
+			synctest.Wait()
+			for {
+				select {
+				case msg := <-received:
+					_, _ = p.Update(msg)
+				default:
+					return
+				}
+			}
+		}
+
+		_, _ = p.handleSendMsg(messages.SendMsg{Content: "initial"})
+		deliver()
+		require.True(t, p.run.isWorking())
+		require.True(t, p.stream.isActive())
+
+		_, _ = p.Update(&runtime.BudgetExceededEvent{
+			ConfigPath: "budget.max_cost",
+			Used:       "$1.00",
+			Max:        "$1.00",
+		})
+		require.False(t, p.run.isWorking())
+		require.True(t, p.run.hasCancel())
+		require.True(t, p.stream.isActive())
+
+		_, _ = p.handleSendMsg(messages.SendMsg{Content: "job finished", Recall: true})
+		assert.Len(t, p.queue.queued, 1, "recall must queue while the stream is still unfinished")
+		assert.Equal(t, 1, p.stream.depth, "recall must not cancel or reset the unfinished stream")
+		assert.Len(t, sess.GetAllMessages(), 1)
+
+		close(rt.stop)
+		deliver()
+		deliver()
+		msgs := sess.GetAllMessages()
+		require.Len(t, msgs, 2, "recall must start its own turn after StreamStopped")
+		assert.Equal(t, "job finished", msgs[1].Message.Content)
+		assert.True(t, msgs[1].Message.Recall)
 	})
 }
 

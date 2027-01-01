@@ -26,7 +26,8 @@ func (d *delegationRunner) deriveBackground(ctx context.Context, agents *team.Te
 		WithSessionStore(r.sessionStore),
 		WithModelStore(r.models.store),
 		withSharedBudget(r.currentBudget()),
-		withParent(r),
+		// Setup may have outlasted the conversation that dispatched the task.
+		withParent(r, r.recallGenerationFrom(ctx)),
 	)
 	child, err := NewLocalRuntime(ctx, agents, append(derived, opts...)...)
 	if err != nil {
@@ -36,11 +37,13 @@ func (d *delegationRunner) deriveBackground(ctx context.Context, agents *team.Te
 	return child, nil
 }
 
-// withParent makes r a background runtime of parent. Rate limits are the
-// provider's, so the task keeps to its parent's fallback cooldowns.
-func withParent(parent *LocalRuntime) Opt {
+// withParent makes r a background runtime of parent, dispatched from the
+// conversation recallGen identifies. Rate limits are the provider's, so the
+// task keeps to its parent's fallback cooldowns.
+func withParent(parent *LocalRuntime, recallGen uint64) Opt {
 	return func(r *LocalRuntime) {
 		r.delegation.parent = parent
+		r.delegation.parentRecallGen = recallGen
 		r.fallback.cooldowns = parent.fallback.cooldowns
 	}
 }
@@ -78,10 +81,11 @@ const recallHandOverRetryDelay = time.Second
 func (d *delegationRunner) handOverRecalls(ctx context.Context) {
 	r := d.rt
 	parent := d.parent
+	parentGen := d.parentRecallGen
 	r.control.redirectRecalls(ctx, func(ctx context.Context, msg QueuedMessage) bool {
-		return parent.recall(ctx, msg) == nil
+		return parent.recallForGeneration(ctx, msg, parentGen) == nil
 	}, func(drained []QueuedMessage) {
-		pending := parent.delegation.takeRecalls(ctx, drained)
+		pending := parent.delegation.takeRecalls(ctx, drained, parentGen)
 		if len(pending) == 0 {
 			return
 		}
@@ -95,7 +99,7 @@ func (d *delegationRunner) handOverRecalls(ctx context.Context) {
 					slog.WarnContext(ctx, "Dropping a finished background task's recalls: its parent closed", "count", len(pending))
 					return
 				case <-ticker.C:
-					pending = parent.delegation.takeRecalls(ctx, pending)
+					pending = parent.delegation.takeRecalls(ctx, pending, parentGen)
 				}
 			}
 		})
@@ -143,8 +147,8 @@ func (g *recallRetries) close() {
 
 // takeRecalls recalls msgs in order and returns those from the first refused
 // one on.
-func (d *delegationRunner) takeRecalls(ctx context.Context, msgs []QueuedMessage) []QueuedMessage {
-	for len(msgs) > 0 && d.rt.recall(ctx, msgs[0]) == nil {
+func (d *delegationRunner) takeRecalls(ctx context.Context, msgs []QueuedMessage, gen uint64) []QueuedMessage {
+	for len(msgs) > 0 && d.rt.recallForGeneration(ctx, msgs[0], gen) == nil {
 		msgs = msgs[1:]
 	}
 	return msgs

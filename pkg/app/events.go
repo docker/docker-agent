@@ -13,13 +13,17 @@ import (
 // sendEvent sends an event to the TUI, respecting context cancellation to
 // avoid blocking on the channel when the consumer has stopped reading.
 func (a *App) sendEvent(ctx context.Context, event tea.Msg) {
+	_ = a.sendEventErr(ctx, event)
+}
+
+func (a *App) sendEventErr(ctx context.Context, event tea.Msg) error {
 	if a.events.isClosed() {
-		return
+		return context.Canceled
 	}
 	if a.cancelRetiredElicitation(ctx, event) {
-		return
+		return nil
 	}
-	a.events.send(ctx, event)
+	return a.events.sendErr(ctx, event)
 }
 
 // cancelRetiredElicitation answers a request raised by a retired conversation
@@ -80,9 +84,13 @@ func (a *App) SubscribeReliable(ctx context.Context, send func(tea.Msg), opts ..
 // Its pending elicitations are cancelled: once their events are discarded
 // nothing could answer them, and the tools that raised them would hang.
 func (a *App) RetireEvents() {
-	a.events.retire()
+	gen := a.events.retire()
+	a.resetRecallSlots(gen)
 	if canceler, ok := a.runtime.(interface{ CancelElicitations() }); ok {
 		canceler.CancelElicitations()
+	}
+	if retire, ok := a.runtime.(interface{ RetireRecalls() }); ok {
+		retire.RetireRecalls()
 	}
 	if retire, ok := a.runtime.(interface{ RetireBackgroundEvents() }); ok {
 		retire.RetireBackgroundEvents()

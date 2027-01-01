@@ -22,6 +22,9 @@ type streamControl struct {
 
 	// steerQueue stores urgent mid-turn messages. The agent loop drains
 	// ALL pending messages after tool execution, before the stop check.
+	// Use it under steerMu, so that purgeQueuedRecalls is atomic for every
+	// MessageQueue implementation. recallMu is taken before steerMu.
+	steerMu    sync.Mutex
 	steerQueue MessageQueue
 
 	// followUpQueue stores end-of-turn messages. The agent loop pops
@@ -89,6 +92,8 @@ func (c *streamControl) resume(agentName string, req ResumeRequest) {
 }
 
 func (c *streamControl) steer(ctx context.Context, msg QueuedMessage) error {
+	c.steerMu.Lock()
+	defer c.steerMu.Unlock()
 	if !c.steerQueue.Enqueue(ctx, msg) {
 		return ErrSteerQueueFull
 	}
@@ -103,6 +108,8 @@ func (c *streamControl) followUp(ctx context.Context, msg QueuedMessage) error {
 }
 
 func (c *streamControl) cancelSteer(id string) bool {
+	c.steerMu.Lock()
+	defer c.steerMu.Unlock()
 	q, ok := c.steerQueue.(cancelableMessageQueue)
 	return ok && q.Cancel(id)
 }
@@ -113,6 +120,8 @@ func (c *streamControl) cancelFollowUp(id string) bool {
 }
 
 func (c *streamControl) drainSteer(ctx context.Context) []QueuedMessage {
+	c.steerMu.Lock()
+	defer c.steerMu.Unlock()
 	return c.steerQueue.Drain(ctx)
 }
 
@@ -153,16 +162,36 @@ func (c *streamControl) recallHandlerOrSteer(ctx context.Context, msg QueuedMess
 	return c.recallHandler, nil
 }
 
+// purgeQueuedRecalls drops any recall messages buffered in steerQueue while
+// preserving non-recall user steer messages and their order. Caller must hold
+// recallMu.Lock.
+func (c *streamControl) purgeQueuedRecalls() {
+	// Without the lock, a concurrent steer could take the room Drain frees
+	// and the queue would refuse a message it had already accepted.
+	c.steerMu.Lock()
+	defer c.steerMu.Unlock()
+	if c.steerQueue == nil {
+		return
+	}
+	for _, msg := range c.steerQueue.Drain(context.Background()) {
+		if !msg.Recall && !c.steerQueue.Enqueue(context.Background(), msg) {
+			slog.Warn("Steer queue refused a message it had accepted", "message_id", msg.ID)
+		}
+	}
+}
+
 // redirectRecalls atomically installs handler and drains any recalls already
 // buffered in the steer queue, passing them to onDrained while holding recallMu.
 func (c *streamControl) redirectRecalls(ctx context.Context, handler RecallHandler, onDrained func([]QueuedMessage)) {
 	c.recallMu.Lock()
 	defer c.recallMu.Unlock()
 	c.recallHandler = handler
-	onDrained(c.steerQueue.Drain(ctx))
+	onDrained(c.drainSteer(ctx))
 }
 
 func (c *streamControl) queueStatus() QueueStatus {
+	c.steerMu.Lock()
+	defer c.steerMu.Unlock()
 	status := QueueStatus{}
 	if steerQ, ok := c.steerQueue.(*inMemoryMessageQueue); ok {
 		status.SteerDepth, status.SteerCapacity = steerQ.status()
@@ -206,8 +235,42 @@ func (r *LocalRuntime) SetRecallHandler(handler RecallHandler) {
 	r.control.setRecallHandler(handler)
 }
 
+// RetireRecalls invalidates recall handles captured by earlier conversations so
+// delayed or retried recalls cannot be steered into or wake a replacement turn,
+// and purges any recalls already buffered in the steer queue.
+func (r *LocalRuntime) RetireRecalls() {
+	r.control.recallMu.Lock()
+	defer r.control.recallMu.Unlock()
+	r.recallGeneration.Add(1)
+	r.control.purgeQueuedRecalls()
+}
+
 func (r *LocalRuntime) recall(ctx context.Context, msg QueuedMessage) error {
 	return r.control.recall(ctx, msg, r.activeRootStreams.Load() > 0)
+}
+
+func (r *LocalRuntime) recallForGeneration(ctx context.Context, msg QueuedMessage, gen uint64) error {
+	msg.Recall = true
+	handler, err := r.recallHandlerOrSteerForGeneration(ctx, msg, gen)
+	if handler == nil {
+		return err
+	}
+	if !handler(ctx, msg) {
+		return errors.New("recall handler rejected message")
+	}
+	return nil
+}
+
+func (r *LocalRuntime) recallHandlerOrSteerForGeneration(ctx context.Context, msg QueuedMessage, gen uint64) (RecallHandler, error) {
+	r.control.recallMu.RLock()
+	defer r.control.recallMu.RUnlock()
+	if r.recallGeneration.Load() != gen {
+		return nil, nil
+	}
+	if r.activeRootStreams.Load() > 0 || r.control.recallHandler == nil {
+		return nil, r.control.steer(ctx, msg)
+	}
+	return r.control.recallHandler, nil
 }
 
 func (r *LocalRuntime) QueueStatus() QueueStatus {

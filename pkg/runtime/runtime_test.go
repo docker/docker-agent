@@ -860,6 +860,69 @@ func TestRecallUsesSteerWhileRootStreamActive(t *testing.T) {
 	assert.Equal(t, QueuedMessage{Content: "job finished", Recall: true}, got)
 }
 
+// A recall that arrives once the consumer has seen StreamStopped must wake it,
+// even while a session-end hook still holds up the teardown: nothing reads the
+// steer queue until the next run.
+func TestRecallWakesEmbedderDuringStreamTeardown(t *testing.T) {
+	t.Parallel()
+
+	prov := &mockProvider{id: "test/mock-model", stream: newStreamBuilder().AddContent("done").AddStopWithUsage(1, 1).Build()}
+	root := agent.New("root", "You are a test agent",
+		agent.WithModel(prov),
+		agent.WithHooks(&hooks.Config{
+			SessionEnd: []hooks.Hook{{Type: hooks.HookTypeBuiltin, Command: "test_block_session_end"}},
+		}),
+	)
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+	require.NoError(t, err)
+
+	inHook, release := make(chan struct{}), make(chan struct{})
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin("test_block_session_end",
+		func(context.Context, *hooks.Input, []string) (*hooks.Output, error) {
+			close(inHook)
+			<-release
+			return nil, nil
+		}))
+	rt.hooks.buildExecutors()
+
+	var woken []QueuedMessage
+	rt.SetRecallHandler(func(_ context.Context, msg QueuedMessage) bool {
+		woken = append(woken, msg)
+		return true
+	})
+
+	var stopped bool
+	for ev := range rt.RunStream(t.Context(), session.New(session.WithUserMessage("hi"))) {
+		if _, ok := ev.(*StreamStoppedEvent); !ok {
+			continue
+		}
+		stopped = true
+		<-inHook
+		err = rt.recall(t.Context(), QueuedMessage{Content: "job finished"})
+		close(release)
+	}
+
+	require.True(t, stopped)
+	require.NoError(t, err)
+	assert.Equal(t, []QueuedMessage{{Content: "job finished", Recall: true}}, woken)
+	assert.Zero(t, rt.QueueStatus().SteerDepth, "the recall must not wait in the steer queue")
+}
+
+// The end of a sub-session must not make its root look idle.
+func TestSubSessionEndKeepsRootStreamActive(t *testing.T) {
+	t.Parallel()
+
+	prov := &mockProvider{id: "test/mock-model", stream: newStreamBuilder().AddContent("done").AddStopWithUsage(1, 1).Build()}
+	root := agent.New("root", "You are a test agent", agent.WithModel(prov))
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+	require.NoError(t, err)
+	rt.activeRootStreams.Store(1)
+
+	for range rt.RunStream(t.Context(), session.New(session.WithUserMessage("hi"), session.WithParentID("parent"))) {
+	}
+	assert.Equal(t, int32(1), rt.activeRootStreams.Load())
+}
+
 func TestRecallHandlerReceivesRecallProvenance(t *testing.T) {
 	t.Parallel()
 
@@ -876,6 +939,126 @@ func TestRecallHandlerReceivesRecallProvenance(t *testing.T) {
 	ctx := WithRecall(t.Context(), true)
 	assert.True(t, IsRecall(ctx))
 	assert.False(t, IsRecall(WithRecall(ctx, false)))
+}
+
+func TestRetireRecalls_DropsRejectedRetryAfterReplacementTurnStarts(t *testing.T) {
+	t.Parallel()
+
+	var capturedRT tools.Runtime
+	agentTools := []tools.Tool{{
+		Name:       "bg_tool",
+		Parameters: map[string]any{},
+		Handler: func(_ context.Context, _ tools.ToolCall, rt tools.Runtime) (*tools.ToolCallResult, error) {
+			capturedRT = rt
+			return tools.ResultSuccess("started"), nil
+		},
+	}}
+
+	prov := &mockProvider{id: "test/mock-model", stream: &mockStream{}}
+	root := agent.New("root", "You are a test agent",
+		agent.WithModel(prov),
+		agent.WithToolSets(newStubToolSet(nil, agentTools, nil)),
+	)
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+	require.NoError(t, err)
+
+	var handlerCalls int
+	rt.SetRecallHandler(func(_ context.Context, _ QueuedMessage) bool {
+		handlerCalls++
+		return false // simulate full recall backlog
+	})
+
+	sess := session.New(session.WithUserMessage("start job"), session.WithToolsApproved(true))
+	calls := []tools.ToolCall{{ID: "call-1", Type: "function", Function: tools.FunctionCall{Name: "bg_tool", Arguments: "{}"}}}
+	rt.processToolCalls(t.Context(), sess, root, calls, agentTools, NewChannelSink(make(chan Event, 8)), nil)
+	require.NotNil(t, capturedRT)
+
+	// Rejected while idle (backlog full).
+	require.Error(t, capturedRT.Recall(t.Context(), "old job finished"))
+	require.Equal(t, 1, handlerCalls)
+
+	// Conversation reset (/new) retires earlier recall handles.
+	rt.RetireRecalls()
+
+	// Replacement conversation starts a turn: retrying the old recall must not
+	// steer into the active replacement turn.
+	rt.activeRootStreams.Store(1)
+	require.NoError(t, capturedRT.Recall(t.Context(), "old job finished"))
+	assert.Zero(t, rt.QueueStatus().SteerDepth, "retired recall must not enter the replacement turn's steer queue")
+
+	// Even when the replacement conversation is idle, the retired recall must
+	// not reach the recall handler.
+	rt.activeRootStreams.Store(0)
+	require.NoError(t, capturedRT.Recall(t.Context(), "old job finished"))
+	assert.Equal(t, 1, handlerCalls, "retired recall must not invoke the recall handler")
+}
+
+func TestRetireRecalls_PurgesQueuedRecallsFromSteerQueue(t *testing.T) {
+	t.Parallel()
+
+	prov := &mockProvider{id: "test/mock-model", stream: &mockStream{}}
+	root := agent.New("root", "You are a test agent", agent.WithModel(prov))
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+	require.NoError(t, err)
+
+	rt.activeRootStreams.Store(1)
+	gen := rt.recallGeneration.Load()
+	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{ID: "user-1", Content: "user steer"}))
+	require.NoError(t, rt.recallForGeneration(t.Context(), QueuedMessage{Content: "stale recall"}, gen))
+	require.Equal(t, 2, rt.QueueStatus().SteerDepth)
+
+	rt.RetireRecalls()
+
+	drained := rt.control.drainSteer(t.Context())
+	require.Len(t, drained, 1, "RetireRecalls must purge queued recalls while keeping non-recall steer messages")
+	assert.Equal(t, "user-1", drained[0].ID)
+	assert.False(t, drained[0].Recall)
+}
+
+// drainHookQueue calls onDrain once, when Drain has emptied the queue.
+type drainHookQueue struct {
+	MessageQueue
+
+	onDrain func()
+}
+
+func (q *drainHookQueue) Drain(ctx context.Context) []QueuedMessage {
+	msgs := q.MessageQueue.Drain(ctx)
+	if onDrain := q.onDrain; onDrain != nil {
+		q.onDrain = nil
+		onDrain()
+	}
+	return msgs
+}
+
+func TestRetireRecalls_KeepsAcceptedSteersDuringConcurrentSteer(t *testing.T) {
+	t.Parallel()
+
+	queue := &drainHookQueue{MessageQueue: NewInMemoryMessageQueue(3)}
+	rt := &LocalRuntime{control: streamControl{steerQueue: queue}}
+	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{ID: "user-1"}))
+	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{ID: "stale", Recall: true}))
+	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{ID: "user-2"}))
+
+	steered := make(chan error, 2)
+	queue.onDrain = func() {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			steered <- rt.Steer(t.Context(), QueuedMessage{ID: "user-3"})
+			steered <- rt.Steer(t.Context(), QueuedMessage{ID: "user-4"})
+		}()
+		// Let the steers win the race if nothing makes them wait.
+		select {
+		case <-done:
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	rt.RetireRecalls()
+
+	require.NoError(t, <-steered, "the purged recall frees room for one message")
+	require.ErrorIs(t, <-steered, ErrSteerQueueFull)
+	assert.Equal(t, []QueuedMessage{{ID: "user-1"}, {ID: "user-2"}, {ID: "user-3"}}, rt.control.drainSteer(t.Context()))
 }
 
 func TestProcessToolCallsRecallEnqueuesSteeringMessage(t *testing.T) {

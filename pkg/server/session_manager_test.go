@@ -144,6 +144,7 @@ func newTestSessionManager(t *testing.T, sess *session.Session, fake runtime.Run
 		deletedSessions:       concurrent.NewMap[string, *activeRuntimes](),
 		eventLogReg:           newEventLogRegistry(),
 		followUpInjectors:     concurrent.NewMap[string, FollowUpInjector](),
+		recallInjectors:       concurrent.NewMap[string, RecallInjector](),
 		followUpKeys:          concurrent.NewMap[string, *idempotencyCache](),
 		pendingSafetyDefaults: concurrent.NewMap[string, struct{}](),
 		sessionStore:          store,
