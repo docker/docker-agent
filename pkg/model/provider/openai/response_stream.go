@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/openai/openai-go/v3/packages/ssestream"
 	"github.com/openai/openai-go/v3/responses"
@@ -64,6 +65,7 @@ type ResponseStreamAdapter struct {
 	itemArgsFinal map[string]bool
 	// sawRefusal records refusal text, which ends the turn as a refusal.
 	sawRefusal bool
+	closed     atomic.Bool
 }
 
 func newResponseStreamAdapter(stream responseEventStream, trackUsage bool) *ResponseStreamAdapter {
@@ -137,10 +139,16 @@ func (a *ResponseStreamAdapter) hasEmittedParts(event responses.ResponseStreamEv
 
 // Recv gets the next completion chunk
 func (a *ResponseStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
+	if a.closed.Load() {
+		return chat.MessageStreamResponse{}, io.EOF
+	}
 	if a.failure != nil {
 		return chat.MessageStreamResponse{}, a.failure
 	}
 	if !a.stream.Next() {
+		if a.closed.Load() {
+			return chat.MessageStreamResponse{}, io.EOF
+		}
 		if err := a.stream.Err(); err != nil {
 			return chat.MessageStreamResponse{}, oaistream.WrapOpenAIError(err)
 		}
@@ -570,6 +578,9 @@ func (a *ResponseStreamAdapter) usage(u responses.ResponseUsage) *chat.Usage {
 
 // Close closes the stream
 func (a *ResponseStreamAdapter) Close() {
+	if a.closed.Swap(true) {
+		return
+	}
 	_ = a.stream.Close()
 }
 
