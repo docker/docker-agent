@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -68,6 +69,8 @@ func worktreeTemplate(t *testing.T) fstest.MapFS {
 			{"config", "user.name", "Test"},
 			{"config", "user.email", "test@example.com"},
 			{"config", "commit.gpgsign", "false"},
+			{"config", "maintenance.auto", "false"},
+			{"config", "gc.auto", "0"},
 		} {
 			if err := runGit(args...); err != nil {
 				worktreeTemplateCache.err = err
@@ -88,9 +91,15 @@ func worktreeTemplate(t *testing.T) fstest.MapFS {
 			}
 		}
 		snapshot := make(fstest.MapFS)
+		skipVanished := func(err error) error {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
 		worktreeTemplateCache.err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
-				return err
+				return skipVanished(err)
 			}
 			rel, err := filepath.Rel(dir, path)
 			if err != nil {
@@ -101,7 +110,7 @@ func worktreeTemplate(t *testing.T) fstest.MapFS {
 			}
 			info, err := d.Info()
 			if err != nil {
-				return err
+				return skipVanished(err)
 			}
 			name := filepath.ToSlash(rel)
 			if d.IsDir() {
@@ -111,14 +120,14 @@ func worktreeTemplate(t *testing.T) fstest.MapFS {
 			if d.Type()&fs.ModeSymlink != 0 {
 				target, err := os.Readlink(path)
 				if err != nil {
-					return err
+					return skipVanished(err)
 				}
 				snapshot[name] = &fstest.MapFile{Data: []byte(target), Mode: info.Mode()}
 				return nil
 			}
 			data, err := os.ReadFile(path)
 			if err != nil {
-				return err
+				return skipVanished(err)
 			}
 			snapshot[name] = &fstest.MapFile{Data: data, Mode: info.Mode()}
 			return nil
