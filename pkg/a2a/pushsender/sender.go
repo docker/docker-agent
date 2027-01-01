@@ -31,11 +31,12 @@ import (
 )
 
 const (
-	defaultTimeout       = 10 * time.Second
-	defaultQueueSize     = 64
-	defaultMaxConcurrent = 8
-	maxRedirects         = 10
-	maxResponseDrain     = 64 << 10
+	defaultTimeout         = 10 * time.Second
+	defaultQueueSize       = 64
+	defaultMaxConcurrent   = 8
+	defaultMaxPendingBytes = 16 << 20
+	maxRedirects           = 10
+	maxResponseDrain       = 64 << 10
 )
 
 var (
@@ -65,6 +66,9 @@ type Config struct {
 	QueueSize int
 	// MaxConcurrent bounds in-flight HTTP deliveries. Defaults to 8.
 	MaxConcurrent int
+	// MaxPendingBytes bounds aggregate serialized payload bytes across all
+	// pending queues. Defaults to 16 MiB.
+	MaxPendingBytes int
 	// Logger receives delivery failures. Defaults to slog.Default().
 	Logger *slog.Logger
 
@@ -82,7 +86,8 @@ type queueKey struct {
 type delivery struct {
 	config a2a.PushConfig
 	body   []byte
-	// final marks events a webhook-only client waits for; never dropped.
+	// final marks events a webhook-only client waits for; only dropped if
+	// MaxPendingBytes cannot fit them even after evicting all intermediates.
 	final bool
 }
 
@@ -94,19 +99,21 @@ type queue struct {
 // enqueues it; per-(task, config) order is preserved and a slow webhook never
 // delays task processing.
 type Sender struct {
-	client    *http.Client
-	logger    *slog.Logger
-	timeout   time.Duration
-	queueSize int
-	sem       chan struct{}
+	client          *http.Client
+	logger          *slog.Logger
+	timeout         time.Duration
+	queueSize       int
+	maxPendingBytes int
+	sem             chan struct{}
 
 	baseCtx context.Context //nolint:containedctx // aborts in-flight deliveries when Close gives up
 	cancel  context.CancelFunc
 
-	mu     sync.Mutex
-	queues map[queueKey]*queue
-	closed bool
-	wg     sync.WaitGroup
+	mu           sync.Mutex
+	queues       map[queueKey]*queue
+	pendingBytes int
+	closed       bool
+	wg           sync.WaitGroup
 }
 
 var _ push.Sender = (*Sender)(nil)
@@ -121,6 +128,9 @@ func New(cfg Config) *Sender {
 	}
 	if cfg.MaxConcurrent <= 0 {
 		cfg.MaxConcurrent = defaultMaxConcurrent
+	}
+	if cfg.MaxPendingBytes <= 0 {
+		cfg.MaxPendingBytes = defaultMaxPendingBytes
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
@@ -139,13 +149,14 @@ func New(cfg Config) *Sender {
 			Transport:     newTransport(cfg),
 			CheckRedirect: checkRedirect,
 		},
-		logger:    cfg.Logger,
-		timeout:   cfg.Timeout,
-		queueSize: cfg.QueueSize,
-		sem:       make(chan struct{}, cfg.MaxConcurrent),
-		baseCtx:   ctx,
-		cancel:    cancel,
-		queues:    map[queueKey]*queue{},
+		logger:          cfg.Logger,
+		timeout:         cfg.Timeout,
+		queueSize:       cfg.QueueSize,
+		maxPendingBytes: cfg.MaxPendingBytes,
+		sem:             make(chan struct{}, cfg.MaxConcurrent),
+		baseCtx:         ctx,
+		cancel:          cancel,
+		queues:          map[queueKey]*queue{},
 	}
 }
 
@@ -254,33 +265,88 @@ func (s *Sender) enqueue(ctx context.Context, key queueKey, d delivery) {
 		s.logger.WarnContext(ctx, "Dropping push notification: sender closed", "task_id", key.taskID, "target", RedactURL(d.config.URL))
 		return
 	}
+	if len(d.body) > s.maxPendingBytes {
+		s.logger.WarnContext(ctx, "Dropping push notification: payload exceeds pending byte limit", "task_id", key.taskID, "target", RedactURL(d.config.URL))
+		return
+	}
 	q, running := s.queues[key]
+	if running && len(q.pending) >= s.queueSize && !d.final {
+		s.logger.WarnContext(ctx, "Dropping push notification: queue full", "task_id", key.taskID, "target", RedactURL(d.config.URL))
+		return
+	}
+	if excess := s.pendingBytes + len(d.body) - s.maxPendingBytes; excess > 0 {
+		if !d.final || s.evictableIntermediateBytes() < excess {
+			s.logger.WarnContext(ctx, "Dropping push notification: pending byte limit reached", "task_id", key.taskID, "target", RedactURL(d.config.URL))
+			return
+		}
+	}
+	if running && len(q.pending) >= s.queueSize {
+		if freed, ok := q.evictOldestIntermediate(); ok {
+			s.pendingBytes -= freed
+		}
+	}
+	if s.pendingBytes+len(d.body) > s.maxPendingBytes {
+		s.evictIntermediatesForBytes(key, q, len(d.body))
+	}
 	if !running {
 		q = &queue{}
 		s.queues[key] = q
 	}
-	if len(q.pending) >= s.queueSize && !q.evictIntermediate(d) {
-		s.logger.WarnContext(ctx, "Dropping push notification: queue full", "task_id", key.taskID, "target", RedactURL(d.config.URL))
-		return
-	}
 	q.pending = append(q.pending, d)
+	s.pendingBytes += len(d.body)
 	if !running {
 		s.wg.Add(1)
 		go s.drain(key, q)
 	}
 }
 
-// evictIntermediate makes room for a final event in a full queue by dropping
-// the oldest intermediate one. With none left, the final event still goes in:
-// a task emits only a handful of them.
-func (q *queue) evictIntermediate(d delivery) bool {
-	if !d.final {
-		return false
+func (q *queue) evictOldestIntermediate() (int, bool) {
+	i := slices.IndexFunc(q.pending, func(p delivery) bool { return !p.final })
+	if i < 0 {
+		return 0, false
 	}
-	if i := slices.IndexFunc(q.pending, func(p delivery) bool { return !p.final }); i >= 0 {
-		q.pending = slices.Delete(q.pending, i, i+1)
+	freed := len(q.pending[i].body)
+	q.pending = slices.Delete(q.pending, i, i+1)
+	return freed, true
+}
+
+func (s *Sender) evictableIntermediateBytes() int {
+	var total int
+	for _, q := range s.queues {
+		for _, p := range q.pending {
+			if !p.final {
+				total += len(p.body)
+			}
+		}
 	}
-	return true
+	return total
+}
+
+func (s *Sender) evictIntermediatesForBytes(key queueKey, q *queue, needed int) {
+	if q != nil {
+		for s.pendingBytes+needed > s.maxPendingBytes {
+			freed, ok := q.evictOldestIntermediate()
+			if !ok {
+				break
+			}
+			s.pendingBytes -= freed
+		}
+	}
+	for otherKey, other := range s.queues {
+		if otherKey == key {
+			continue
+		}
+		for s.pendingBytes+needed > s.maxPendingBytes {
+			freed, ok := other.evictOldestIntermediate()
+			if !ok {
+				break
+			}
+			s.pendingBytes -= freed
+		}
+		if s.pendingBytes+needed <= s.maxPendingBytes {
+			return
+		}
+	}
 }
 
 // isFinal reports whether event ends the task or hands it back to the client.
@@ -297,26 +363,52 @@ func isFinal(event a2a.Event) bool {
 	return state.Terminal() || state == a2a.TaskStateInputRequired || state == a2a.TaskStateAuthRequired
 }
 
+func (s *Sender) finishIfEmpty(key queueKey, q *queue) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(q.pending) == 0 {
+		delete(s.queues, key)
+		return true
+	}
+	return false
+}
+
+func (s *Sender) dequeue(key queueKey, q *queue) (delivery, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(q.pending) == 0 {
+		delete(s.queues, key)
+		return delivery{}, false
+	}
+	d := q.pending[0]
+	q.pending[0] = delivery{}
+	q.pending = q.pending[1:]
+	s.pendingBytes -= len(d.body)
+	return d, true
+}
+
 func (s *Sender) drain(key queueKey, q *queue) {
 	defer s.wg.Done()
 	for {
-		s.mu.Lock()
-		if len(q.pending) == 0 {
-			delete(s.queues, key)
-			s.mu.Unlock()
+		if s.finishIfEmpty(key, q) {
 			return
 		}
-		d := q.pending[0]
-		q.pending[0] = delivery{}
-		q.pending = q.pending[1:]
-		s.mu.Unlock()
 
+		// Acquire an HTTP slot before dequeuing so slot-waiting payloads remain
+		// charged against maxPendingBytes and eligible for eviction.
 		select {
 		case s.sem <- struct{}{}:
 		case <-s.baseCtx.Done():
 			s.abandon(key)
 			return
 		}
+
+		d, ok := s.dequeue(key, q)
+		if !ok {
+			<-s.sem
+			return
+		}
+
 		ctx, cancel := context.WithTimeout(s.baseCtx, s.timeout)
 		err := s.deliver(ctx, &d)
 		cancel()
@@ -333,6 +425,9 @@ func (s *Sender) abandon(key queueKey) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if q := s.queues[key]; q != nil && len(q.pending) > 0 {
+		for _, d := range q.pending {
+			s.pendingBytes -= len(d.body)
+		}
 		s.logger.Warn("Dropping push notifications on shutdown", "task_id", key.taskID, "count", len(q.pending))
 	}
 	delete(s.queues, key)
