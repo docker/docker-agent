@@ -1,6 +1,7 @@
 package a2a
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -596,4 +597,41 @@ func TestServer_CompletesBeforeBackgroundAgentCleanup(t *testing.T) {
 			t.Fatal("shutdown did not return once the cleanup finished")
 		}
 	})
+}
+
+func TestServer_RejectsNullMessageParts(t *testing.T) {
+	t.Parallel()
+
+	_, endpoint := serveA2A(t, newTestTaskDeps(t))
+
+	valid, err := json.Marshal(a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hello")))
+	require.NoError(t, err)
+	var msg map[string]any
+	require.NoError(t, json.Unmarshal(valid, &msg))
+	validPart := msg["parts"].([]any)[0]
+
+	for _, parts := range [][]any{{nil}, {nil, validPart}} {
+		msg["parts"] = parts
+		body, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "SendMessage",
+			"params": map[string]any{"message": msg},
+		})
+		require.NoError(t, err)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, endpoint, bytes.NewReader(body))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(a2a.SvcParamVersion, string(a2a.Version))
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		var rpc struct {
+			Error *struct {
+				Code int `json:"code"`
+			} `json:"error"`
+		}
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&rpc))
+		require.NoError(t, resp.Body.Close())
+		require.NotNil(t, rpc.Error, "parts %v must be rejected", parts)
+		assert.Equal(t, -32602, rpc.Error.Code)
+	}
 }
