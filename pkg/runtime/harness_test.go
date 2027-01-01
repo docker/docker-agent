@@ -37,6 +37,9 @@ import (
 var harnessBinDir string
 
 func TestMain(m *testing.M) {
+	// Tests that isolate HOME must not pick up the host's XDG directories.
+	testutil.ClearXDG()
+
 	// The production JS-command wiring lives in pkg/runtime/jscommands,
 	// which in-package tests cannot import (cycle); register the same
 	// evaluator directly for the command-resolution tests.

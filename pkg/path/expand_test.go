@@ -6,11 +6,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/docker/docker-agent/pkg/testutil"
 )
 
 func TestExpandPath(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	testutil.SetHome(t, home)
 	dataDir := filepath.Join(t.TempDir(), "testdata")
 	absolutePath := filepath.Join(t.TempDir(), "absolute", "path", "memory.db")
 

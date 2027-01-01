@@ -12,6 +12,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/app"
 	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/testutil"
 	"github.com/docker/docker-agent/pkg/tui/animation"
 	"github.com/docker/docker-agent/pkg/tui/commands"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
@@ -161,7 +162,7 @@ func TestNewSessionMsg_ExpandsTildeAndEnv(t *testing.T) {
 	base := t.TempDir()
 	sub := filepath.Join(base, "sub")
 	require.NoError(t, os.Mkdir(sub, 0o755))
-	t.Setenv("HOME", base)
+	testutil.SetHome(t, base)
 	t.Setenv("CAGENT_TEST_NEW_DIR", base)
 
 	spy := &spySpawner{}
