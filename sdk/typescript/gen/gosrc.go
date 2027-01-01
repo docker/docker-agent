@@ -39,19 +39,29 @@ func loadGoSource(pkgPaths []string) (*goSource, error) {
 // loadPackages type-checks the packages so that every constant counts,
 // whatever its declaration style, wherever the loaded packages declare it.
 func loadPackages(cfg *packages.Config, patterns ...string) (*goSource, error) {
-	pkgs, err := packages.Load(cfg, patterns...)
-	if err != nil {
-		return nil, fmt.Errorf("loading packages: %w", err)
-	}
-
 	src := &goSource{types: map[string]*goType{}, consts: map[string][]string{}, syntax: map[string][]*ast.File{}}
+	config := *cfg
+	if config.Fset == nil {
+		config.Fset = token.NewFileSet()
+	}
+	if len(patterns) == 0 {
+		patterns = []string{"."}
+	}
 	var errs []error
-	for _, pkg := range pkgs {
-		for _, e := range pkg.Errors {
-			errs = append(errs, e)
+	// Loading roots together can type-check one while another reads its
+	// lazily initialized types. Keep root loads separate and share positions.
+	for _, pattern := range patterns {
+		pkgs, err := packages.Load(&config, pattern)
+		if err != nil {
+			return nil, fmt.Errorf("loading packages: %w", err)
 		}
-		if pkg.Types != nil {
-			src.addPackage(pkg)
+		for _, pkg := range pkgs {
+			for _, e := range pkg.Errors {
+				errs = append(errs, e)
+			}
+			if pkg.Types != nil {
+				src.addPackage(pkg)
+			}
 		}
 	}
 	return src, errors.Join(errs...)
