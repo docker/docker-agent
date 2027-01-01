@@ -22,6 +22,7 @@ import (
 	"github.com/docker/docker-agent/pkg/paths"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/sqliteutil"
 	"github.com/docker/docker-agent/pkg/teamloader"
 	"github.com/docker/docker-agent/pkg/tui"
 	"github.com/docker/docker-agent/pkg/tui/service/tuistate"
@@ -57,8 +58,8 @@ func (b *workdirRecordingBackend) CreateSession(context.Context, *teamloader.Loa
 func (b *workdirRecordingBackend) Spawner(runtime.Runtime) tui.SessionSpawner { return nil }
 func (b *workdirRecordingBackend) Close() error                               { return nil }
 
-func (b *workdirRecordingBackend) ResumeWorkingDir(context.Context) (string, bool) {
-	return "", false
+func (b *workdirRecordingBackend) ResumeWorkingDir(context.Context) (string, bool, error) {
+	return "", false, nil
 }
 
 // TestLoadTeamInWorktreeSetsWorkingDirBeforeLoad is the regression test for
@@ -316,6 +317,14 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 	require.ErrorContains(t, run("--session", "explicit-id", "--worktree=after-delete", agentFile, "fourth"), "cannot resume a session in a new worktree")
 	require.ErrorContains(t, run("--session", "-1", "--worktree=after-delete", agentFile, "fifth"), "cannot resume a session in a new worktree")
 	require.ErrorContains(t, run("--session", "-1", "--worktree-pr=123", agentFile, "sixth"), "cannot resume a session in a new worktree")
+
+	// A database that cannot be read does not mean that the session is new.
+	db, err := sqliteutil.OpenDB(t.Context(), filepath.Join(dataDir, "session.db"))
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), "INSERT INTO migrations (id, name, applied_at) VALUES (9999, 'newer', '')")
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	require.ErrorIs(t, run("--session", "new-id", "--worktree=other", agentFile, "seventh"), session.ErrNewerDatabase)
 
 	cwds, err := os.ReadFile(filepath.Join(bin, "cwd"))
 	require.NoError(t, err)

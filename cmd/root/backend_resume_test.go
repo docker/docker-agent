@@ -31,7 +31,8 @@ func TestResumeWorkingDir(t *testing.T) {
 
 		b := localBackendWithStore(&runExecFlags{sessionID: "card-1"}, store)
 
-		got, found := b.ResumeWorkingDir(t.Context())
+		got, found, err := b.ResumeWorkingDir(t.Context())
+		require.NoError(t, err)
 		assert.True(t, found)
 		assert.Equal(t, dir, got)
 	})
@@ -46,26 +47,29 @@ func TestResumeWorkingDir(t *testing.T) {
 
 		b := localBackendWithStore(&runExecFlags{sessionID: "-1"}, store)
 
-		got, found := b.ResumeWorkingDir(t.Context())
+		got, found, err := b.ResumeWorkingDir(t.Context())
+		require.NoError(t, err)
 		assert.True(t, found)
 		assert.Equal(t, dir, got)
 	})
 
 	t.Run("no --session", func(t *testing.T) {
 		b := localBackendWithStore(&runExecFlags{}, session.NewInMemorySessionStore())
-		_, found := b.ResumeWorkingDir(t.Context())
+		_, found, err := b.ResumeWorkingDir(t.Context())
+		require.NoError(t, err)
 		assert.False(t, found)
 	})
 
 	t.Run("relative ref with empty store", func(t *testing.T) {
 		b := localBackendWithStore(&runExecFlags{sessionID: "-1"}, session.NewInMemorySessionStore())
-		_, found := b.ResumeWorkingDir(t.Context())
-		assert.False(t, found)
+		_, _, err := b.ResumeWorkingDir(t.Context())
+		require.ErrorContains(t, err, "out of range")
 	})
 
 	t.Run("unknown ID", func(t *testing.T) {
 		b := localBackendWithStore(&runExecFlags{sessionID: "missing"}, session.NewInMemorySessionStore())
-		_, found := b.ResumeWorkingDir(t.Context())
+		_, found, err := b.ResumeWorkingDir(t.Context())
+		require.NoError(t, err)
 		assert.False(t, found)
 	})
 
@@ -74,7 +78,8 @@ func TestResumeWorkingDir(t *testing.T) {
 		require.NoError(t, store.AddSession(t.Context(), session.New(session.WithID("card-2"))))
 
 		b := localBackendWithStore(&runExecFlags{sessionID: "card-2"}, store)
-		got, found := b.ResumeWorkingDir(t.Context())
+		got, found, err := b.ResumeWorkingDir(t.Context())
+		require.NoError(t, err)
 		assert.True(t, found)
 		assert.Empty(t, got)
 	})
@@ -87,7 +92,8 @@ func TestResumeWorkingDir(t *testing.T) {
 		)))
 
 		b := localBackendWithStore(&runExecFlags{sessionID: "card-3"}, store)
-		got, found := b.ResumeWorkingDir(t.Context())
+		got, found, err := b.ResumeWorkingDir(t.Context())
+		require.NoError(t, err)
 		assert.True(t, found)
 		assert.Equal(t, "/no/such/directory", got)
 	})
