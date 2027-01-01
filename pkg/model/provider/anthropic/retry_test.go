@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/modelerrors"
 )
 
 // The decoder uses channels so Close can race with a blocked Next without I/O.
@@ -136,4 +137,40 @@ func TestRetryableStreamSuccessfulRetry(t *testing.T) {
 	ok, err = r.next()
 	assert.False(t, ok)
 	assert.ErrorIs(t, err, io.EOF)
+}
+
+func testRetryEmptyReplacement[T any](t *testing.T, wrap func(*ssestream.Stream[T], func() *ssestream.Stream[T]) chat.MessageStream) {
+	t.Helper()
+	replacement := newTestSSEStream[T]("")
+	t.Cleanup(func() { _ = replacement.Close() })
+	stream := wrap(ssestream.NewStream[T](nil, retryContextError(t)), func() *ssestream.Stream[T] {
+		return replacement
+	})
+	t.Cleanup(stream.Close)
+
+	_, err := stream.Recv()
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	retryable, _, _ := modelerrors.ClassifyModelError(err)
+	assert.True(t, retryable)
+
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, io.EOF)
+}
+
+func TestStreamAdapterRetryEmptyReplacement(t *testing.T) {
+	t.Parallel()
+
+	t.Run("standard", func(t *testing.T) {
+		t.Parallel()
+		testRetryEmptyReplacement(t, func(stream *ssestream.Stream[anthropic.MessageStreamEventUnion], retry func() *ssestream.Stream[anthropic.MessageStreamEventUnion]) chat.MessageStream {
+			return &streamAdapter{retryableStream: retryableStream[anthropic.MessageStreamEventUnion]{stream: stream, retryFn: retry}}
+		})
+	})
+
+	t.Run("beta", func(t *testing.T) {
+		t.Parallel()
+		testRetryEmptyReplacement(t, func(stream *ssestream.Stream[anthropic.BetaRawMessageStreamEventUnion], retry func() *ssestream.Stream[anthropic.BetaRawMessageStreamEventUnion]) chat.MessageStream {
+			return &betaStreamAdapter{retryableStream: retryableStream[anthropic.BetaRawMessageStreamEventUnion]{stream: stream, retryFn: retry}}
+		})
+	})
 }

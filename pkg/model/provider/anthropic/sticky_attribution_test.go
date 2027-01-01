@@ -2,6 +2,7 @@ package anthropic
 
 import (
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -23,18 +24,19 @@ func TestStickyServingModel(t *testing.T) {
 		name, model, reply, early, final string
 		opts                             map[string]any
 		history                          string
+		truncated                        bool
 	}{
-		{name: "truncated explicit", model: primary, opts: map[string]any{"fallbacks": []string{target}}, reply: anthropictest.StickyTruncatedReply("m", target, "partial"), early: target, final: target},
-		{name: "truncated history Claude 5", model: "claude-sonnet-5-5", history: target, reply: anthropictest.StickyTruncatedReply("m", target, "partial"), early: target, final: target},
+		{name: "truncated explicit", model: primary, opts: map[string]any{"fallbacks": []string{target}}, reply: anthropictest.StickyTruncatedReply("m", target, "partial"), early: target, final: target, truncated: true},
+		{name: "truncated history Claude 5", model: "claude-sonnet-5-5", history: target, reply: anthropictest.StickyTruncatedReply("m", target, "partial"), early: target, final: target, truncated: true},
 		{name: "message-only usage", model: primary, opts: map[string]any{"fallbacks": []string{target}}, reply: anthropictest.StickyMessageUsageReply("m", target, "answer"), early: target},
 		{name: "history alias collision", model: "claude-sonnet-5-5", history: "claude-sonnet-5-5-20261001", reply: anthropictest.StickyMessageUsageReply("m", "claude-sonnet-5-5-20261001", "answer"), early: "claude-sonnet-5-5-20261001"},
 		{name: "ordinary Claude5 alias", model: "claude-sonnet-5-5", reply: anthropictest.StickyMessageUsageReply("m", "claude-sonnet-5-5-20261001", "answer")},
 		{name: "ordinary Opus5 alias", model: "claude-opus-5", opts: map[string]any{"interleaved_thinking": true}, reply: anthropictest.StickyMessageUsageReply("m", "claude-opus-5-20260724", "answer")},
 		{name: "ordinary alias", model: "claude-sonnet-4-6", opts: map[string]any{"interleaved_thinking": true}, reply: anthropictest.StickyMessageUsageReply("m", "claude-sonnet-4-6-20260217", "answer")},
-		{name: "empty start", model: "claude-sonnet-5-5", reply: anthropictest.StickyTruncatedReply("m", "", "partial")},
-		{name: "same model", model: "claude-sonnet-5-5", reply: anthropictest.StickyTruncatedReply("m", "claude-sonnet-5-5", "partial")},
-		{name: "default is not explicit evidence", model: primary, opts: map[string]any{"fallbacks": "default"}, reply: anthropictest.StickyTruncatedReply("m", target, "partial")},
-		{name: "unlisted target", model: primary, opts: map[string]any{"fallbacks": []string{target}}, reply: anthropictest.StickyTruncatedReply("m", later, "partial")},
+		{name: "empty start", model: "claude-sonnet-5-5", reply: anthropictest.StickyTruncatedReply("m", "", "partial"), truncated: true},
+		{name: "same model", model: "claude-sonnet-5-5", reply: anthropictest.StickyTruncatedReply("m", "claude-sonnet-5-5", "partial"), truncated: true},
+		{name: "default is not explicit evidence", model: primary, opts: map[string]any{"fallbacks": "default"}, reply: anthropictest.StickyTruncatedReply("m", target, "partial"), truncated: true},
+		{name: "unlisted target", model: primary, opts: map[string]any{"fallbacks": []string{target}}, reply: anthropictest.StickyTruncatedReply("m", later, "partial"), truncated: true},
 		{name: "usage overrides provisional", model: primary, opts: map[string]any{"fallbacks": []string{target}}, reply: strings.Replace(anthropictest.StickyReply("m", later, "answer"), `"model":"`+later+`"`, `"model":"`+target+`"`, 1), early: target, final: later},
 		{name: "marker overrides provisional and usage", model: primary, opts: map[string]any{"fallbacks": []string{target}}, reply: strings.ReplaceAll(strings.Replace(anthropictest.FallbackBeforeOutputReply("m", target, later, "cyber", "answer"), `"model":"`+later+`"`, `"model":"`+target+`"`, 1), `"model":"`+later+`","output_tokens":7,"type":"fallback_message"`, `"model":"`+target+`","output_tokens":7,"type":"fallback_message"`), early: target, final: later},
 	} {
@@ -64,7 +66,12 @@ func TestStickyServingModel(t *testing.T) {
 				assert.Empty(t, model.Config.ModelConfig.DisplayModel)
 				assert.Nil(t, model.Config.ModelConfig.Cost)
 			}
-			drainMarkers(t, stream)
+			_, err = drainMarkersErr(stream)
+			if tc.truncated {
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			} else {
+				require.ErrorIs(t, err, io.EOF)
+			}
 			model, ok = served.ServedBy()
 			assert.Equal(t, tc.final != "", ok)
 			assert.Equal(t, tc.final, model.ID.Model)
@@ -91,7 +98,8 @@ func TestStickyServingModelStaysPerStream(t *testing.T) {
 	var wg sync.WaitGroup
 	for i, stream := range streams {
 		wg.Go(func() {
-			drainMarkers(t, stream)
+			_, err := drainMarkersErr(stream)
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 			model, ok := stream.(contracts.ServedStream).ServedBy()
 			assert.Equal(t, i == 0, ok)
 			if i == 0 {

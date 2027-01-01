@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/modelerrors"
 )
 
 type fakeReader struct {
@@ -268,4 +269,149 @@ func TestStreamAdapter_FinishReason(t *testing.T) {
 			assert.Equal(t, []chat.FinishReason{tt.want}, got)
 		})
 	}
+}
+
+func TestStreamAdapter_Truncation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("truncated after text delta", func(t *testing.T) {
+		t.Parallel()
+		a := scriptedAdapter(nil, textDelta(0, "partial"))
+		deltas, err := drain(t, a)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		retryable, _, _ := modelerrors.ClassifyModelError(err)
+		assert.True(t, retryable)
+		require.Len(t, deltas, 1)
+		assert.Equal(t, "partial", deltas[0].Content)
+
+		_, err = a.Recv()
+		assert.ErrorIs(t, err, io.EOF)
+	})
+
+	t.Run("truncated mid tool use", func(t *testing.T) {
+		t.Parallel()
+		a := scriptedAdapter(nil, toolStart(0, "t1", "read"), toolInputDelta(0, `{"path":`))
+		_, err := drain(t, a)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		retryable, _, _ := modelerrors.ClassifyModelError(err)
+		assert.True(t, retryable)
+
+		_, err = a.Recv()
+		assert.ErrorIs(t, err, io.EOF)
+	})
+
+	t.Run("empty stream", func(t *testing.T) {
+		t.Parallel()
+		a := scriptedAdapter(nil)
+		_, err := a.Recv()
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		retryable, _, _ := modelerrors.ClassifyModelError(err)
+		assert.True(t, retryable)
+
+		_, err = a.Recv()
+		assert.ErrorIs(t, err, io.EOF)
+	})
+
+	t.Run("metadata before truncation preserves usage", func(t *testing.T) {
+		t.Parallel()
+		a := scriptedAdapter(nil,
+			textDelta(0, "partial"),
+			&types.ConverseStreamOutputMemberMetadata{
+				Value: types.ConverseStreamMetadataEvent{
+					Usage: &types.TokenUsage{
+						InputTokens:  new(int32(100)),
+						OutputTokens: new(int32(25)),
+					},
+				},
+			},
+		)
+
+		var gotUsage *chat.Usage
+		var finalErr error
+		for range 20 {
+			resp, err := a.Recv()
+			if err != nil {
+				finalErr = err
+				break
+			}
+			if resp.Usage != nil {
+				gotUsage = resp.Usage
+			}
+		}
+		require.NotNil(t, gotUsage)
+		assert.Equal(t, int64(100), gotUsage.InputTokens)
+		assert.Equal(t, int64(25), gotUsage.OutputTokens)
+		require.ErrorIs(t, finalErr, io.ErrUnexpectedEOF)
+		retryable, _, _ := modelerrors.ClassifyModelError(finalErr)
+		assert.True(t, retryable)
+
+		_, err := a.Recv()
+		assert.ErrorIs(t, err, io.EOF)
+	})
+
+	t.Run("message stop without metadata completes cleanly", func(t *testing.T) {
+		t.Parallel()
+		a := scriptedAdapter(nil, textDelta(0, "done"), blockStop(0), messageStop(types.StopReasonEndTurn))
+		var finish chat.FinishReason
+		var finalErr error
+		for range 20 {
+			resp, err := a.Recv()
+			if err != nil {
+				finalErr = err
+				break
+			}
+			for _, c := range resp.Choices {
+				if c.FinishReason != "" {
+					finish = c.FinishReason
+				}
+			}
+		}
+		assert.Equal(t, chat.FinishReasonStop, finish)
+		require.ErrorIs(t, finalErr, io.EOF)
+
+		_, err := a.Recv()
+		assert.ErrorIs(t, err, io.EOF)
+	})
+
+	t.Run("closed by caller", func(t *testing.T) {
+		t.Parallel()
+		a := scriptedAdapter(nil, textDelta(0, "partial"))
+		_, err := a.Recv()
+		require.NoError(t, err)
+
+		a.Close()
+		_, err = a.Recv()
+		assert.ErrorIs(t, err, io.EOF)
+	})
+}
+
+func TestStreamAdapter_InterleavedToolBlocks(t *testing.T) {
+	t.Parallel()
+
+	a := scriptedAdapter(nil,
+		toolStart(0, "tool-a", "read"),
+		toolStart(1, "tool-b", "write"),
+		toolInputDelta(0, `{"path":`),
+		toolInputDelta(1, `{"file":`),
+		toolInputDelta(0, `"a.txt"}`),
+		toolInputDelta(1, `"b.txt"}`),
+		blockStop(0),
+		blockStop(1),
+		messageStop(types.StopReasonToolUse),
+		metadata(),
+	)
+
+	deltas, err := drain(t, a)
+	require.NoError(t, err)
+
+	argsByID := map[string]string{}
+	for _, d := range deltas {
+		for _, tc := range d.ToolCalls {
+			argsByID[tc.ID] += tc.Function.Arguments
+		}
+	}
+	assert.Equal(t, map[string]string{
+		"tool-a": `{"path":"a.txt"}`,
+		"tool-b": `{"file":"b.txt"}`,
+	}, argsByID)
 }

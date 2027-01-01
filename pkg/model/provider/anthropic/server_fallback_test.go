@@ -28,16 +28,21 @@ func fallbackClient(srv *scriptedServer) *Client {
 }
 
 // drainMarkers reads a stream to its end and returns its server fallback
-// markers.
+// markers, requiring a clean io.EOF termination.
 func drainMarkers(t *testing.T, stream chat.MessageStream) []chat.ServerFallback {
 	t.Helper()
+	markers, err := drainMarkersErr(stream)
+	require.ErrorIs(t, err, io.EOF)
+	return markers
+}
+
+func drainMarkersErr(stream chat.MessageStream) ([]chat.ServerFallback, error) {
 	var markers []chat.ServerFallback
 	for {
 		resp, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
-			return markers
+		if err != nil {
+			return markers, err
 		}
-		require.NoError(t, err)
 		for _, c := range resp.Choices {
 			if c.Delta.ServerFallback != nil {
 				markers = append(markers, *c.Delta.ServerFallback)
@@ -127,7 +132,9 @@ func TestServerFallbackStream(t *testing.T) {
 		stream, err := fallbackClient(newScriptedServer(t, reply)).CreateChatCompletionStream(t.Context(), []chat.Message{user("q")}, nil)
 		require.NoError(t, err)
 		defer stream.Close()
-		assert.Equal(t, []chat.ServerFallback{{From: from, To: to}}, drainMarkers(t, stream))
+		markers, err := drainMarkersErr(stream)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		assert.Equal(t, []chat.ServerFallback{{From: from, To: to}}, markers)
 		model, ok := stream.(contracts.ServedStream).ServedBy()
 		require.True(t, ok, "the handoff happened before the cut")
 		assert.Equal(t, to, model.Config.ModelConfig.Model)
