@@ -22,20 +22,36 @@ if [ "$1 $2" = 'api repos/docker/docker-agent/labels/flaky-test' ]; then
 fi
 
 if [ "$1" = api ] && [[ "$*" == *'/actions/runs/123/jobs?per_page=100'* ]]; then
+  jq_filter=''
+  while [ $# -gt 0 ]; do
+    if [ "$1" = --jq ]; then
+      jq_filter="$2"
+      break
+    fi
+    shift
+  done
   case "$SCENARIO" in
-    no-failures) ;;
-    create | existing-recent | existing-old)
-      printf '1\ttest-linux\thttps://example.test/jobs/1\n'
-      if [ "$SCENARIO" = create ]; then
-        printf '2\ttest-windows\thttps://example.test/jobs/2\n'
-        printf '3\ttest-race\thttps://example.test/jobs/3\n'
-        printf '5\ttest-windows\thttps://example.test/jobs/5\n'
-        printf '6\ttest-linux\thttps://example.test/jobs/6\n'
-        printf '7\ttest-linux\thttps://example.test/jobs/7\n'
-      fi
+    no-failures) payload='{"jobs":[]}' ;;
+    existing-recent | existing-old)
+      payload='{"jobs":[{"id":1,"name":"test-linux","conclusion":"failure","html_url":"https://example.test/jobs/1"}]}'
       ;;
-    collapse) printf '4\ttest-linux\thttps://example.test/jobs/4\n' ;;
+    create)
+      payload='{"jobs":[
+        {"id":1,"name":"test-linux","conclusion":"failure","html_url":"https://example.test/jobs/1"},
+        {"id":2,"name":"test-windows","conclusion":"failure","html_url":"https://example.test/jobs/2"},
+        {"id":3,"name":"test-race","conclusion":"failure","html_url":"https://example.test/jobs/3"},
+        {"id":5,"name":"test-windows (2)","conclusion":"failure","html_url":"https://example.test/jobs/5"},
+        {"id":6,"name":"test-linux","conclusion":"failure","html_url":"https://example.test/jobs/6"},
+        {"id":7,"name":"test-linux","conclusion":"failure","html_url":"https://example.test/jobs/7"},
+        {"id":8,"name":"test-windows (3)","conclusion":"success","html_url":"https://example.test/jobs/8"},
+        {"id":9,"name":"test-windows-extra","conclusion":"failure","html_url":"https://example.test/jobs/9"}
+      ]}'
+      ;;
+    collapse)
+      payload='{"jobs":[{"id":4,"name":"test-linux","conclusion":"failure","html_url":"https://example.test/jobs/4"}]}'
+      ;;
   esac
+  jq -r "$jq_filter" <<< "$payload"
   exit 0
 fi
 
@@ -257,6 +273,11 @@ if grep -q 'FAIL.*example/shared' "$TMP/capture"/body-*.md; then
   exit 1
 fi
 json_body="$(grep -l "The top-level test \`TestJSONReporter\` failed" "$TMP/capture"/body-*.md)"
+grep -q 'test-windows (2)' "$json_body"
+if grep -q 'jobs/8\|jobs/9' "$TMP/capture/calls"; then
+  echo 'passing shard or non-matching test-windows-extra job should be excluded' >&2
+  exit 1
+fi
 json_marker_line="$(grep -n -- '^    --- FAIL: TestJSONReporter (0.02s)$' "$json_body" | cut -d: -f1)"
 json_context_line="$(grep -n 'assertion diagnostic before root marker' "$json_body" | cut -d: -f1)"
 [ "$json_marker_line" -lt "$json_context_line" ]

@@ -222,10 +222,15 @@ jobs:
         run: task test-binary
 
   # Plan storage relies on OS-specific file locking and path semantics, so the
-  # full suite also runs natively on Windows.
+  # full suite also runs natively on Windows (sharded across 3 runners on
+  # merge-queue and main runs; PRs run only OS-sensitive packages on 1 runner).
   test-windows:
     needs: changes
     if: needs.changes.outputs.code == 'true' && needs.changes.outputs.tested != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '[1]' || '[1,2,3]') }}
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -234,6 +239,9 @@ jobs:
           persist-credentials: false
 
       - uses: $/.github/actions/setup-go
+        with:
+          cache-name: test-windows
+          save: 'false'
 
       - name: Test (OS-sensitive packages on PR)
         if: github.event_name == 'pull_request'
@@ -241,13 +249,16 @@ jobs:
 
       - name: Test (full suite)
         if: github.event_name != 'pull_request'
-        run: task test-ci
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
+        run: task test-ci-shard
 
       - name: Upload test report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: go-test-${{ github.job }}
+          name: go-test-${{ github.job }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/go-test.json
           retention-days: 14
           if-no-files-found: ignore
