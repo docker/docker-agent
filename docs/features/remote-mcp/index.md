@@ -284,6 +284,7 @@ A per-toolset `callbackRedirectURL` (in the YAML) overrides the runtime-wide `--
 | GlobalPing    | `https://mcp.globalping.dev/sse`   | sse        | Network diagnostics             |
 | Jam           | `https://mcp.jam.dev/mcp`          | streamable | Bug reporting and collaboration |
 | Prefectures Japan Trip | `https://www.prefecturestea.com/mcp/japan-trip` | streamable | 23 read-only Japan travel tools: weather, sakura odds, 2027 holidays, customs, visas, transit, hotel tax, and food labels (no auth required; see [official docs](https://www.prefecturestea.com/japan-trip-connector)) |
+| Automatio     | `https://automatio.ai/api/v1/mcp`  | streamable | Web search, page reading, screenshots and a cloud browser (uses account credits; see [official docs](https://automatio.ai/mcp)) |
 
 ## Example: Multi-Service Agent
 
