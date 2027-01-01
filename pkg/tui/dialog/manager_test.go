@@ -482,10 +482,10 @@ func TestManagerMovesScrollbarAnimationWithWorkingDirSection(t *testing.T) {
 	mgr.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
 	require.Equal(t, sectionPinned, d.section)
 	mgr.View()
-	require.True(t, d.pinnedScroll.NeedsScrollbar(), "the fixture must overflow")
+	require.True(t, d.sections[sectionPinned].Scrollview().NeedsScrollbar(), "the fixture must overflow")
 
 	mgr.Update(messages.WheelCoalescedMsg{Delta: 1})
-	require.Positive(t, d.pinnedScroll.ScrollOffset())
+	require.Positive(t, d.sections[sectionPinned].Scrollview().ScrollOffset())
 	require.True(t, clock.HasActive(), "the active section reveals its scrollbar")
 	mgr.Update(tea.KeyPressMsg{Code: tea.KeyTab})
 	require.Equal(t, sectionBrowse, d.section)
