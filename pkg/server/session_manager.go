@@ -1482,14 +1482,15 @@ func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, m
 				return nil
 			}
 		}
-		recalled := session.UserMessage(msg.Content, msg.MultiContent...)
-		recalled.Message.Recall = msg.Recall
-		idx := sess.AddMessage(recalled)
 		if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
-			sess.TruncateMessages(idx)
 			recallErr = err
 			return nil
 		}
+		// The write above covers metadata only. Append once it can no longer
+		// fail: the caller retries a failed recall.
+		recalled := session.UserMessage(msg.Content, msg.MultiContent...)
+		recalled.Message.Recall = msg.Recall
+		sess.AddMessage(recalled)
 		rt.session = sess
 		// Same rule as RunSession: never clobber an attached runtime's
 		// attach-lifetime cancel with a per-stream cancel.

@@ -27,15 +27,22 @@ import (
 	"github.com/docker/docker-agent/pkg/tools/builtin/transfertask"
 )
 
-type recallGenerationKey struct{}
+// recallGenerationKey is keyed by runtime: a background task's context carries
+// its own runtime's generation beside that of the runtime that dispatched it.
+type recallGenerationKey struct{ r *LocalRuntime }
 
-func withRecallGeneration(ctx context.Context, gen uint64) context.Context {
-	return context.WithValue(ctx, recallGenerationKey{}, gen)
+func (r *LocalRuntime) withRecallGeneration(ctx context.Context, gen uint64) context.Context {
+	return context.WithValue(ctx, recallGenerationKey{r}, gen)
 }
 
-func recallGenerationFrom(ctx context.Context) (uint64, bool) {
-	gen, ok := ctx.Value(recallGenerationKey{}).(uint64)
-	return gen, ok
+// recallGenerationFrom returns the generation of r's conversation that ctx was
+// dispatched from, which may have been retired since. It is the current one
+// when ctx comes from none of r's streams.
+func (r *LocalRuntime) recallGenerationFrom(ctx context.Context) uint64 {
+	if gen, ok := ctx.Value(recallGenerationKey{r}).(uint64); ok {
+		return gen
+	}
+	return r.recallGeneration.Load()
 }
 
 // processToolCalls builds a per-batch [toolexec.Dispatcher] and delegates
@@ -110,10 +117,7 @@ func (r *LocalRuntime) processToolCalls(ctx context.Context, sess *session.Sessi
 	d.TodoLists = r.todoLists(ctx, sess, caller)
 	d.Handlers = handlers
 	d.Journal = journal
-	recallGen, ok := recallGenerationFrom(ctx)
-	if !ok {
-		recallGen = r.recallGeneration.Load()
-	}
+	recallGen := r.recallGenerationFrom(ctx)
 	d.Recall = func(ctx context.Context, _ *session.Session, _ *agent.Agent, message string) error {
 		return r.recallForGeneration(ctx, QueuedMessage{Content: message}, recallGen)
 	}

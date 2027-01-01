@@ -1015,6 +1015,52 @@ func TestRetireRecalls_PurgesQueuedRecallsFromSteerQueue(t *testing.T) {
 	assert.False(t, drained[0].Recall)
 }
 
+// drainHookQueue calls onDrain once, when Drain has emptied the queue.
+type drainHookQueue struct {
+	MessageQueue
+
+	onDrain func()
+}
+
+func (q *drainHookQueue) Drain(ctx context.Context) []QueuedMessage {
+	msgs := q.MessageQueue.Drain(ctx)
+	if onDrain := q.onDrain; onDrain != nil {
+		q.onDrain = nil
+		onDrain()
+	}
+	return msgs
+}
+
+func TestRetireRecalls_KeepsAcceptedSteersDuringConcurrentSteer(t *testing.T) {
+	t.Parallel()
+
+	queue := &drainHookQueue{MessageQueue: NewInMemoryMessageQueue(3)}
+	rt := &LocalRuntime{control: streamControl{steerQueue: queue}}
+	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{ID: "user-1"}))
+	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{ID: "stale", Recall: true}))
+	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{ID: "user-2"}))
+
+	steered := make(chan error, 2)
+	queue.onDrain = func() {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			steered <- rt.Steer(t.Context(), QueuedMessage{ID: "user-3"})
+			steered <- rt.Steer(t.Context(), QueuedMessage{ID: "user-4"})
+		}()
+		// Let the steers win the race if nothing makes them wait.
+		select {
+		case <-done:
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	rt.RetireRecalls()
+
+	require.NoError(t, <-steered, "the purged recall frees room for one message")
+	require.ErrorIs(t, <-steered, ErrSteerQueueFull)
+	assert.Equal(t, []QueuedMessage{{ID: "user-1"}, {ID: "user-2"}, {ID: "user-3"}}, rt.control.drainSteer(t.Context()))
+}
+
 func TestProcessToolCallsRecallEnqueuesSteeringMessage(t *testing.T) {
 	t.Parallel()
 

@@ -26,7 +26,8 @@ func (d *delegationRunner) deriveBackground(ctx context.Context, agents *team.Te
 		WithSessionStore(r.sessionStore),
 		WithModelStore(r.modelsStore),
 		withSharedBudget(r.currentBudget()),
-		withParent(r),
+		// Setup may have outlasted the conversation that dispatched the task.
+		withParent(r, r.recallGenerationFrom(ctx)),
 	)
 	child, err := NewLocalRuntime(ctx, agents, append(derived, opts...)...)
 	if err != nil {
@@ -36,12 +37,13 @@ func (d *delegationRunner) deriveBackground(ctx context.Context, agents *team.Te
 	return child, nil
 }
 
-// withParent makes r a background runtime of parent. Rate limits are the
-// provider's, so the task keeps to its parent's fallback cooldowns.
-func withParent(parent *LocalRuntime) Opt {
+// withParent makes r a background runtime of parent, dispatched from the
+// conversation recallGen identifies. Rate limits are the provider's, so the
+// task keeps to its parent's fallback cooldowns.
+func withParent(parent *LocalRuntime, recallGen uint64) Opt {
 	return func(r *LocalRuntime) {
 		r.delegation.parent = parent
-		r.delegation.parentRecallGen = parent.recallGeneration.Load()
+		r.delegation.parentRecallGen = recallGen
 		r.fallback.cooldowns = parent.fallback.cooldowns
 	}
 }
