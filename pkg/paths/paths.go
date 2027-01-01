@@ -79,6 +79,18 @@ var (
 	dataMode   atomic.Int32
 )
 
+// readOnly marks the state roots read-only for this process: stores must not
+// create, adopt, or write them, and a missing root reads as empty. Exempt
+// commands (completion, doctor) set it to read the selected roots without
+// seeding one that was never marked.
+var readOnly atomic.Bool
+
+// SetReadOnly switches the state roots to read-only (or back to writable).
+func SetReadOnly(v bool) { readOnly.Store(v) }
+
+// ReadOnly reports whether [SetReadOnly] put the state roots in read-only mode.
+func ReadOnly() bool { return readOnly.Load() }
+
 var (
 	configRoot = &root{"config", &configDirOverride, &configMode, legacyDefaultConfigDir, nativeConfigDir, legacyConfigDir}
 	dataRoot   = &root{"data", &dataDirOverride, &dataMode, legacyDefaultDataDir, nativeDataDir, legacyDataDir}
@@ -128,6 +140,9 @@ func SetRoot(root string) {
 // cannot be written, the root is left undecided and the caller must not
 // continue writing state. No file is ever moved, copied, merged, or deleted.
 func EnsureRoots() (warnings []string, err error) {
+	if ReadOnly() {
+		return nil, nil
+	}
 	var errs []error
 	for _, r := range allRoots {
 		if r.override.isSet() || r.mode.Load() != int32(modeUndecided) {

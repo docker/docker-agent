@@ -44,6 +44,9 @@ func validateDigest(digest string) error {
 // Callers may safely attempt to re-fetch the artifact from the remote source.
 var ErrStoreCorrupted = errors.New("local artifact store corrupted")
 
+// ErrReadOnly indicates a write was attempted while [paths.ReadOnly] is set.
+var ErrReadOnly = errors.New("content store is read-only")
+
 // Store manages the local content store for artifacts
 type Store struct {
 	baseDir string
@@ -79,8 +82,12 @@ func NewStore(opts ...Opt) (*Store, error) {
 		store.baseDir = filepath.Join(paths.GetDataDir(), "store")
 	}
 
-	if err := os.MkdirAll(store.baseDir, 0o700); err != nil {
-		return nil, fmt.Errorf("creating store directory: %w", err)
+	// A read-only store reads the selected root without seeding it: a missing
+	// store directory is simply empty.
+	if !paths.ReadOnly() {
+		if err := os.MkdirAll(store.baseDir, 0o700); err != nil {
+			return nil, fmt.Errorf("creating store directory: %w", err)
+		}
 	}
 
 	return store, nil
@@ -92,6 +99,9 @@ func digestFilename(digest, ext string) string {
 
 // StoreArtifact stores an artifact with the given reference and returns its digest
 func (s *Store) StoreArtifact(img v1.Image, reference string) (string, error) {
+	if paths.ReadOnly() {
+		return "", ErrReadOnly
+	}
 	digest, err := img.Digest()
 	if err != nil {
 		return "", fmt.Errorf("calculating digest: %w", err)
@@ -245,6 +255,9 @@ func (s *Store) GetArtifact(identifier string) (string, error) {
 func (s *Store) ListArtifacts() ([]ArtifactMetadata, error) {
 	files, err := os.ReadDir(s.baseDir)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("reading store directory: %w", err)
 	}
 
@@ -267,6 +280,9 @@ func (s *Store) ListArtifacts() ([]ArtifactMetadata, error) {
 
 // DeleteArtifact removes an artifact from the store
 func (s *Store) DeleteArtifact(identifier string) error {
+	if paths.ReadOnly() {
+		return ErrReadOnly
+	}
 	digest, err := s.resolveIdentifier(identifier)
 	if err != nil {
 		return err

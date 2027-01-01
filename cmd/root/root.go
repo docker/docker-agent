@@ -107,8 +107,8 @@ New to docker agent? Take the hands-on tour: docker agent getting-started`,
 			}
 
 			// Settle where state lives before anything writes it. Commands
-			// that must never write state skip this, and are given scratch
-			// data/cache directories so they cannot seed an unmarked root.
+			// that must never write state read the selected roots in
+			// read-only mode so they cannot seed an unmarked root.
 			readOnly := allowsUnsettledState(cmd)
 			if readOnly {
 				flags.prepareReadOnlyRoots()
@@ -147,7 +147,17 @@ We collect anonymous usage data to help improve docker agent. To disable:
 			}
 
 			if readOnly {
-				slog.SetDefault(slog.New(slog.DiscardHandler))
+				// The default log file lives in the data root, which a
+				// read-only run must not create, so only an explicit
+				// --log-file is opened.
+				if flags.debugMode && strings.TrimSpace(flags.logFilePath) != "" {
+					if err := flags.setupLogging(); err != nil {
+						slog.SetDefault(slog.New(slog.DiscardHandler))
+						fmt.Fprintf(cmd.ErrOrStderr(), "Warning: debug logging disabled: %v\n", err)
+					}
+				} else {
+					slog.SetDefault(slog.New(slog.DiscardHandler))
+				}
 			} else if err := flags.setupLogging(); err != nil {
 				// Streaming debug records to stderr would overwrite the TUI.
 				slog.SetDefault(slog.New(slog.DiscardHandler))
@@ -255,23 +265,17 @@ func (f *rootFlags) cleanup() {
 	}
 }
 
-// prepareReadOnlyRoots points data and cache at a scratch directory and
-// disables telemetry so exempt commands can run without writing to a root
-// that was never marked or adopted.
+// prepareReadOnlyRoots puts the selected state roots in read-only mode and
+// disables telemetry so exempt commands can read existing state without
+// creating or adopting a root that was never marked. The selected roots are
+// kept intact, so completion and doctor still see installed themes and
+// cached agents.
 func (f *rootFlags) prepareReadOnlyRoots() {
-	tempDir, err := os.MkdirTemp("", "docker-agent-readonly-*")
-	if err == nil {
-		paths.SetDataDir(filepath.Join(tempDir, "data"))
-		paths.SetCacheDir(filepath.Join(tempDir, "cache"))
-	}
+	paths.SetReadOnly(true)
 	previous, had := os.LookupEnv("TELEMETRY_ENABLED")
 	_ = os.Setenv("TELEMETRY_ENABLED", "false")
 	f.readOnlyCleanup = func() {
-		paths.SetDataDir("")
-		paths.SetCacheDir("")
-		if tempDir != "" {
-			_ = os.RemoveAll(tempDir)
-		}
+		paths.SetReadOnly(false)
 		if had {
 			_ = os.Setenv("TELEMETRY_ENABLED", previous)
 		} else {

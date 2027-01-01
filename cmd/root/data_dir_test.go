@@ -1,6 +1,7 @@
 package root
 
 import (
+	"bytes"
 	"io"
 	"log/slog"
 	"os"
@@ -9,14 +10,20 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/static"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/config"
+	"github.com/docker/docker-agent/pkg/content"
 	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/history"
 	"github.com/docker/docker-agent/pkg/paths"
+	"github.com/docker/docker-agent/pkg/remote"
 	"github.com/docker/docker-agent/pkg/testutil"
 	"github.com/docker/docker-agent/pkg/userconfig"
 )
@@ -187,11 +194,13 @@ func isolateRootState(t *testing.T, home string) {
 	t.Setenv(cagentEnvConfigDir, "")
 	t.Setenv(envDataDir, "")
 	paths.SetRoot("")
+	paths.SetReadOnly(false)
 	paths.ResetRootsForTesting()
 	logger := slog.Default()
 	t.Cleanup(func() {
 		slog.SetDefault(logger)
 		paths.SetRoot("")
+		paths.SetReadOnly(false)
 		paths.ResetRootsForTesting()
 	})
 }
@@ -276,4 +285,140 @@ func TestAllowsUnsettledState(t *testing.T) {
 		assert.True(t, allowsUnsettledState(&cobra.Command{Use: name}), name)
 	}
 	assert.False(t, allowsUnsettledState(&cobra.Command{Use: "run"}))
+}
+
+func runRootCommandWithOutput(t *testing.T, args ...string) (stdout, stderr string, err error) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	root := NewRootCmd()
+	root.SetContext(t.Context())
+	root.SetOut(&out)
+	root.SetErr(&errOut)
+	root.SetArgs(args)
+	err = root.Execute()
+	return out.String(), errOut.String(), err
+}
+
+// storeCachedAgent stores an agent config as an OCI artifact in the content
+// store of dataDir and returns a digest-pinned reference to it.
+func storeCachedAgent(t *testing.T, dataDir, ref, agentYAML string) string {
+	t.Helper()
+
+	store, err := content.NewStore(content.WithBaseDir(filepath.Join(dataDir, "store")))
+	require.NoError(t, err)
+
+	layer := static.NewLayer([]byte(agentYAML), "application/yaml")
+	img, err := mutate.AppendLayers(empty.Image, layer)
+	require.NoError(t, err)
+	img = mutate.Annotations(img, map[string]string{"io.docker.agent.version": "test"}).(v1.Image)
+
+	storeKey, err := remote.FullyQualifiedReference(ref)
+	require.NoError(t, err)
+	digest, err := store.StoreArtifact(img, storeKey)
+	require.NoError(t, err)
+
+	repository, _, ok := strings.Cut(storeKey, ":")
+	require.True(t, ok, "store key %q has no tag", storeKey)
+	return repository + "@" + digest
+}
+
+func TestRootCommand_ThemeCompletionReadsSelectedDataDir(t *testing.T) {
+	home := t.TempDir()
+	isolateRootState(t, home)
+	t.Setenv("TELEMETRY_ENABLED", "true")
+
+	dataDir := t.TempDir()
+	themes := filepath.Join(dataDir, "themes")
+	require.NoError(t, os.MkdirAll(themes, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(themes, "solarized.yaml"), []byte("name: solarized\n"), 0o600))
+
+	stdout, _, err := runRootCommandWithOutput(t, "__complete", "run", "--data-dir", dataDir, "--theme", "")
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "solarized")
+
+	wantConfig, _, wantCache := testutil.DefaultDirs(runtime.GOOS, home)
+	assert.NoDirExists(t, wantConfig)
+	assert.NoDirExists(t, wantCache)
+}
+
+func TestRootCommand_ExemptDoctorReadsCachedDigestAgent(t *testing.T) {
+	home := t.TempDir()
+	isolateRootState(t, home)
+	t.Setenv("TELEMETRY_ENABLED", "true")
+
+	_, dataDir, _ := testutil.DefaultDirs(runtime.GOOS, home)
+	require.NoError(t, os.MkdirAll(dataDir, 0o700))
+	digestRef := storeCachedAgent(t, dataDir, "registry.example.com/team/agent:latest", `
+agents:
+  root:
+    model: openai/gpt-5
+    instruction: cached offline agent
+`)
+
+	stdout, _, err := runRootCommandWithOutput(t, "doctor", digestRef, "--json")
+	if err != nil {
+		assert.NotContains(t, err.Error(), "initializing state directories")
+	}
+	assert.Contains(t, stdout, digestRef)
+
+	wantConfig, _, wantCache := testutil.DefaultDirs(runtime.GOOS, home)
+	assert.NoDirExists(t, wantConfig)
+	assert.NoDirExists(t, wantCache)
+	entries, readErr := os.ReadDir(dataDir)
+	require.NoError(t, readErr)
+	var names []string
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	assert.Equal(t, []string{"store"}, names, "doctor must read the selected store without writing other state")
+}
+
+func TestRootCommand_ExemptDoctorLeavesRootsUntouchedWithoutTempDir(t *testing.T) {
+	home := t.TempDir()
+	isolateRootState(t, home)
+	t.Setenv("TELEMETRY_ENABLED", "true")
+
+	_, dataDir, _ := testutil.DefaultDirs(runtime.GOOS, home)
+	require.NoError(t, os.MkdirAll(dataDir, 0o700))
+	digestRef := storeCachedAgent(t, dataDir, "registry.example.com/team/offline:latest", `
+agents:
+  root:
+    model: openai/gpt-5
+    instruction: cached offline agent
+`)
+
+	// A scratch directory cannot be created under this TMPDIR. Exempt
+	// commands must not fall back to writing the selected roots.
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	require.NoError(t, os.WriteFile(blocker, nil, 0o600))
+	t.Setenv("TMPDIR", blocker)
+
+	stdout, _, err := runRootCommandWithOutput(t, "doctor", digestRef, "--json")
+	if err != nil {
+		assert.NotContains(t, err.Error(), "initializing state directories")
+	}
+	assert.Contains(t, stdout, digestRef)
+
+	wantConfig, _, wantCache := testutil.DefaultDirs(runtime.GOOS, home)
+	assert.NoDirExists(t, wantConfig)
+	assert.NoDirExists(t, wantCache)
+	entries, readErr := os.ReadDir(dataDir)
+	require.NoError(t, readErr)
+	var names []string
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	assert.Equal(t, []string{"store"}, names, "selected roots must stay untouched")
+}
+
+func TestRootCommand_ExemptCommandHonoursExplicitLogFile(t *testing.T) {
+	home := t.TempDir()
+	isolateRootState(t, home)
+
+	logPath := filepath.Join(t.TempDir(), "explicit.log")
+	require.NoError(t, runRootCommand(t, "version", "--debug", "--log-file", logPath))
+
+	assert.FileExists(t, logPath)
+	_, dataDir, _ := testutil.DefaultDirs(runtime.GOOS, home)
+	assert.NoDirExists(t, dataDir, "the default data root must not be created")
 }

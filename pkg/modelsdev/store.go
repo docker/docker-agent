@@ -213,8 +213,10 @@ func NewStore(opts ...Opt) (*Store, error) {
 		cacheFile = filepath.Join(paths.GetCacheDir(), CacheFileName)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(cacheFile), 0o700); err != nil {
-		return nil, fmt.Errorf("failed to create cache directory: %w", err)
+	if !paths.ReadOnly() {
+		if err := os.MkdirAll(filepath.Dir(cacheFile), 0o700); err != nil {
+			return nil, fmt.Errorf("failed to create cache directory: %w", err)
+		}
 	}
 
 	fetch := options.fetch
@@ -247,7 +249,7 @@ func (s *Store) GetDatabase(ctx context.Context) (*Database, error) {
 // catalog is served from memory or the on-disk cache only and the network is
 // never touched; a cache miss yields the fallback or an empty database.
 func (s *Store) getDatabase(ctx context.Context, allowFetch bool) *Database {
-	if !allowFetch {
+	if !allowFetch || paths.ReadOnly() {
 		return s.getCacheOnlyDatabase()
 	}
 
@@ -374,7 +376,7 @@ func (s *Store) finishFetch(ctx context.Context, call *inflightLoad, startGen ui
 		db = s.db
 	} else if !superseded {
 		stamp := res.cacheStamp
-		if res.save && db != nil {
+		if res.save && db != nil && !paths.ReadOnly() {
 			if saveErr := saveToCache(s.cacheFile, db, res.etag, s.now()); saveErr != nil {
 				slog.WarnContext(ctx, "Failed to save catalog to cache", "error", saveErr)
 			}
@@ -466,8 +468,10 @@ func (s *Store) Refresh(ctx context.Context) error {
 	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if saveErr := saveToCache(s.cacheFile, db, newETag, now); saveErr != nil {
-		slog.WarnContext(ctx, "Failed to save refreshed catalog to cache", "error", saveErr)
+	if !paths.ReadOnly() {
+		if saveErr := saveToCache(s.cacheFile, db, newETag, now); saveErr != nil {
+			slog.WarnContext(ctx, "Failed to save refreshed catalog to cache", "error", saveErr)
+		}
 	}
 	s.gen++
 	s.db = db
