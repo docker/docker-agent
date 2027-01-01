@@ -12,6 +12,7 @@ import (
 )
 
 func TestRegisterClientHonorsServerAuthMethod(t *testing.T) {
+	t.Parallel()
 	var got map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
@@ -42,6 +43,7 @@ func TestRegisterClientHonorsServerAuthMethod(t *testing.T) {
 }
 
 func TestRegisterClientAsksForBasicWhenThatIsAll(t *testing.T) {
+	t.Parallel()
 	var got map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -67,6 +69,7 @@ func TestRegisterClientAsksForBasicWhenThatIsAll(t *testing.T) {
 }
 
 func TestRegisterClientOmittedMetadataUsesBasic(t *testing.T) {
+	t.Parallel()
 	var got map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -92,6 +95,7 @@ func TestRegisterClientOmittedMetadataUsesBasic(t *testing.T) {
 }
 
 func TestRegisterClientOmittedResponseIsBasic(t *testing.T) {
+	t.Parallel()
 	var got map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -117,6 +121,7 @@ func TestRegisterClientOmittedResponseIsBasic(t *testing.T) {
 }
 
 func TestExchangeUsesBasicWhenRegisteredThatWay(t *testing.T) {
+	t.Parallel()
 	var form url.Values
 	var auth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -145,6 +150,7 @@ func TestExchangeUsesBasicWhenRegisteredThatWay(t *testing.T) {
 }
 
 func TestExchangePostsSecretByDefault(t *testing.T) {
+	t.Parallel()
 	var form url.Values
 	var auth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -168,6 +174,7 @@ func TestExchangePostsSecretByDefault(t *testing.T) {
 }
 
 func TestBasicAuthEncodesReservedCharacters(t *testing.T) {
+	t.Parallel()
 	const id, secret = "ci d+1", "s@ec:ret"
 	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte(url.QueryEscape(id)+":"+url.QueryEscape(secret)))
 	var exchangeAuth, refreshAuth string
@@ -226,6 +233,7 @@ func TestBasicAuthEncodesReservedCharacters(t *testing.T) {
 }
 
 func TestNoneOmitsClientSecret(t *testing.T) {
+	t.Parallel()
 	var sawExchange, sawRefresh bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "" {
@@ -267,6 +275,7 @@ func TestNoneOmitsClientSecret(t *testing.T) {
 }
 
 func TestLegacyEmptyMethodStillPostsSecret(t *testing.T) {
+	t.Parallel()
 	var form url.Values
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -298,6 +307,7 @@ func TestLegacyEmptyMethodStillPostsSecret(t *testing.T) {
 }
 
 func TestUnsupportedAuthMethodIsRejected(t *testing.T) {
+	t.Parallel()
 	id, secret, method, err := RegisterClientWithClient(t.Context(), http.DefaultClient, &AuthorizationServerMetadata{
 		RegistrationEndpoint:              "http://127.0.0.1/register",
 		TokenEndpointAuthMethodsSupported: []string{"client_secret_jwt", "private_key_jwt"},

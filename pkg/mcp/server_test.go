@@ -22,10 +22,33 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/config"
+	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/httpsec"
+	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
 )
+
+func newTestRuntimeConfig() *config.RuntimeConfig {
+	return &config.RuntimeConfig{
+		EnvProviderOverride: environment.NewMapEnvProvider(map[string]string{
+			"OPENAI_API_KEY": "DUMMY",
+		}),
+		ModelsDevStoreOverride: modelsdev.NewDatabaseStore(&modelsdev.Database{
+			Providers: map[string]modelsdev.Provider{
+				"openai": {
+					Models: map[string]modelsdev.Model{
+						"gpt-3.5-turbo": {
+							ToolCall:    true,
+							Temperature: true,
+							Limit:       modelsdev.Limit{Context: 16385, Output: 4096},
+						},
+					},
+				},
+			},
+		}),
+	}
+}
 
 // annot is a shorthand for building tools.ToolAnnotations in tests.
 func annot(readOnly, idempotent bool, destructive, openWorld *bool) tools.ToolAnnotations {
@@ -38,14 +61,14 @@ func annot(readOnly, idempotent bool, destructive, openWorld *bool) tools.ToolAn
 }
 
 func TestStartHTTPServer_RejectsAutonomousYAMLSafety(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "DUMMY")
+	t.Parallel()
 
 	var lc net.ListenConfig
 	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer ln.Close()
 
-	err = StartHTTPServer(t.Context(), "testdata/autonomous.yaml", "root", &config.RuntimeConfig{}, ln, HTTPOptions{})
+	err = StartHTTPServer(t.Context(), "testdata/autonomous.yaml", "root", newTestRuntimeConfig(), ln, HTTPOptions{})
 	require.ErrorContains(t, err, "--safety autonomous")
 }
 
@@ -67,9 +90,9 @@ func TestStartHTTPServer_RejectsKeepAlive(t *testing.T) {
 }
 
 func TestCreateMCPServer_AcceptsAutonomousYAMLSafetyForStdio(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "DUMMY")
+	t.Parallel()
 
-	server, cleanup, err := createMCPServer(t.Context(), "testdata/autonomous.yaml", "root", &config.RuntimeConfig{})
+	server, cleanup, err := createMCPServer(t.Context(), "testdata/autonomous.yaml", "root", newTestRuntimeConfig())
 	require.NoError(t, err)
 	require.NotNil(t, server)
 	cleanup()
@@ -198,9 +221,9 @@ func TestAgentToolAnnotations(t *testing.T) {
 }
 
 func TestCreateMCPServer_ToolNameRejectsMultipleAgents(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "DUMMY")
+	t.Parallel()
 
-	runConfig := &config.RuntimeConfig{}
+	runConfig := newTestRuntimeConfig()
 	runConfig.MCPToolName = "my-alias"
 
 	_, _, err := createMCPServer(t.Context(), "testdata/multi.yaml", "", runConfig)
@@ -215,7 +238,7 @@ func TestCreateMCPServer_ToolNameRejectsMultipleAgents(t *testing.T) {
 func newTestHTTPHandler(t *testing.T) http.Handler {
 	t.Helper()
 
-	server, cleanup, err := createMCPServer(t.Context(), "testdata/autonomous.yaml", "root", &config.RuntimeConfig{})
+	server, cleanup, err := createMCPServer(t.Context(), "testdata/autonomous.yaml", "root", newTestRuntimeConfig())
 	require.NoError(t, err)
 	t.Cleanup(cleanup)
 
@@ -280,7 +303,7 @@ func (rt *recordingRoundTripper) recordedSessionIDs() []string {
 // initialize handshake), tool listing succeeds, and no response ever carries
 // an Mcp-Session-Id header.
 func TestStreamableHTTPHandler_StatelessNegotiates20260728(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "DUMMY")
+	t.Parallel()
 
 	httpSrv := httptest.NewServer(newTestHTTPHandler(t))
 	defer httpSrv.Close()
@@ -315,7 +338,7 @@ func TestStreamableHTTPHandler_StatelessNegotiates20260728(t *testing.T) {
 // transport contract: only POST is served; GET (standalone SSE) and DELETE
 // (session teardown) answer 405 with an explicit Allow header.
 func TestStreamableHTTPHandler_StatelessRejectsGETAndDELETE(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "DUMMY")
+	t.Parallel()
 
 	httpSrv := httptest.NewServer(newTestHTTPHandler(t))
 	defer httpSrv.Close()
@@ -336,7 +359,7 @@ func TestStreamableHTTPHandler_StatelessRejectsGETAndDELETE(t *testing.T) {
 // initialized notification, then tools/list — all without a session ID. The
 // stateless handler must synthesize request-local state and serve them.
 func TestStreamableHTTPHandler_LegacyInitializeStillAccepted(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "DUMMY")
+	t.Parallel()
 
 	httpSrv := httptest.NewServer(newTestHTTPHandler(t))
 	defer httpSrv.Close()
@@ -433,7 +456,7 @@ func postJSONRPC(t *testing.T, url, body string) jsonRPCResponse {
 // RPC dispatch run end to end while the agent handler — and any model call —
 // is never reached.
 func TestStreamableHTTPHandler_StatelessToolsCallInvalidInput(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "DUMMY")
+	t.Parallel()
 
 	httpSrv := httptest.NewServer(newTestHTTPHandler(t))
 	defer httpSrv.Close()
@@ -461,7 +484,7 @@ func TestStreamableHTTPHandler_StatelessToolsCallInvalidInput(t *testing.T) {
 // independent clients against the shared production *mcp.Server at once;
 // with -race this pins the stateless handler's thread-safety.
 func TestStreamableHTTPHandler_ConcurrentStatelessClients(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "DUMMY")
+	t.Parallel()
 
 	httpSrv := httptest.NewServer(newTestHTTPHandler(t))
 	defer httpSrv.Close()

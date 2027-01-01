@@ -7,7 +7,6 @@ import (
 	"io"
 	"maps"
 	"math"
-	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,20 +34,25 @@ func (r *eventRuntime) Supports(capability tools.Capability) bool {
 	return capability == tools.CapabilityRecall
 }
 
-func (r *eventRuntime) Recall(_ context.Context, message string) error {
+func (r *eventRuntime) Recall(ctx context.Context, message string) error {
 	if r.recallErr != nil {
 		if err := r.recallErr(message); err != nil {
 			return err
 		}
 	}
-	r.messages <- message
-	return nil
+	select {
+	case r.messages <- message:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func TestEventsDemoIntegration(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	client := newStdioCmdClient("go", []string{"run", "../../../examples/mcp-events"}, nil, "")
+	client := newStdioCmdClient(eventsDemoBinary(t), []string{"-tick-unit", "5ms"}, nil, "")
 	client.setExperimentalEvents(true)
 	_, err := client.Initialize(ctx, nil)
 	require.NoError(t, err)
@@ -82,18 +86,29 @@ func TestEventsDemoIntegration(t *testing.T) {
 	require.ErrorContains(t, err, "does not support push")
 	_, err = localTools[1].Handler(ctx, tools.ToolCall{Function: tools.FunctionCall{Arguments: `{"name":"demo.message"}`}}, tools.NopRuntime{})
 	require.ErrorIs(t, err, tools.ErrRecallNotSupported)
-	_, err = localTools[1].Handler(ctx, tools.ToolCall{Function: tools.FunctionCall{Arguments: `{"name":"demo.message","arguments":{"interval_seconds":10,"count":100}}`}}, rt)
+	// Use the default 1s tick unit for the unsubscribe check so the demo does
+	// not emit fast enough to fill the notification queue before cancellation.
+	unsubClient := newStdioCmdClient(eventsDemoBinary(t), nil, nil, "")
+	unsubClient.setExperimentalEvents(true)
+	_, err = unsubClient.Initialize(ctx, nil)
 	require.NoError(t, err)
-	_, err = localTools[2].Handler(ctx, tools.ToolCall{Function: tools.FunctionCall{Arguments: `{"id":"event-3"}`}}, rt)
+	defer unsubClient.Close(ctx)
+	unsubTools := unsubClient.eventTools("demo")
+	require.Len(t, unsubTools, 3)
+	result, err = unsubTools[1].Handler(ctx, tools.ToolCall{Function: tools.FunctionCall{Arguments: `{"name":"demo.message","arguments":{"interval_seconds":10,"count":100}}`}}, rt)
+	require.NoError(t, err)
+	assert.Contains(t, result.Output, "event-1")
+	_, err = unsubTools[2].Handler(ctx, tools.ToolCall{Function: tools.FunctionCall{Arguments: `{"id":"event-1"}`}}, rt)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		client.events.mu.Lock()
-		defer client.events.mu.Unlock()
-		return len(client.events.subscriptions) == 0
+		unsubClient.events.mu.Lock()
+		defer unsubClient.events.mu.Unlock()
+		return len(unsubClient.events.subscriptions) == 0
 	}, 5*time.Second, 10*time.Millisecond)
 }
 
 func TestEventToolsAbsentForOrdinaryServer(t *testing.T) {
+	t.Parallel()
 	client := newStdioCmdClient("go", []string{"run", "./testdata/testserver.go"}, nil, "")
 	// A missing session must never advertise event tools.
 	assert.Empty(t, client.eventTools("test"))
@@ -114,6 +129,7 @@ func (c *eventTestConnection) Write(_ context.Context, msg jsonrpc.Message) erro
 }
 
 func TestEventCorrelation(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	sub := &eventSubscription{name: "demo.message", cancel: cancel, messages: make(chan *jsonrpc.Request, 1)}
@@ -164,6 +180,7 @@ func TestEventCorrelation(t *testing.T) {
 }
 
 func TestEventConnectionCloseCancelsSubscriptions(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	events := &eventClient{subscriptions: map[string]*eventSubscription{"one": {cancel: cancel}}}
 	events.close()
@@ -172,9 +189,8 @@ func TestEventConnectionCloseCancelsSubscriptions(t *testing.T) {
 }
 
 func TestEventsDemoBuild(t *testing.T) {
-	cmd := exec.CommandContext(t.Context(), "go", "build", "-o", t.TempDir()+"/events-demo", "../../../examples/mcp-events")
-	output, err := cmd.CombinedOutput()
-	require.NoError(t, err, string(output))
+	t.Parallel()
+	assert.NotEmpty(t, eventsDemoBinary(t))
 }
 
 func mustEventNotification(t *testing.T, method, wireID string, fields map[string]any) *jsonrpc.Request {
@@ -204,6 +220,7 @@ func bindWireID(events *eventClient, p *eventParams, wireID string) {
 }
 
 func TestEventStateMachineConfirmationTimeout(t *testing.T) {
+	t.Parallel()
 	events := &eventClient{
 		subscriptions:  make(map[string]*eventSubscription),
 		idleTimeout:    25 * time.Millisecond,
@@ -221,6 +238,7 @@ func TestEventStateMachineConfirmationTimeout(t *testing.T) {
 }
 
 func TestEventStateMachineIdleTimeoutReopensAndDeduplicates(t *testing.T) {
+	t.Parallel()
 	var attempts atomic.Int32
 	var cursorsMu sync.Mutex
 	var cursors []string
@@ -286,6 +304,7 @@ func TestEventStateMachineIdleTimeoutReopensAndDeduplicates(t *testing.T) {
 }
 
 func TestEventStateMachineRecoverableDisconnectRetriesWithCursor(t *testing.T) {
+	t.Parallel()
 	var attempts atomic.Int32
 	var seenCursors []string
 	var mu sync.Mutex
@@ -344,6 +363,7 @@ func TestEventStateMachineRecoverableDisconnectRetriesWithCursor(t *testing.T) {
 }
 
 func TestEventStateMachineTerminalOutcomesDoNotRetry(t *testing.T) {
+	t.Parallel()
 	t.Run("terminated notification", func(t *testing.T) {
 		var attempts atomic.Int32
 		var events *eventClient
@@ -392,6 +412,7 @@ func TestEventStateMachineTerminalOutcomesDoNotRetry(t *testing.T) {
 }
 
 func TestEventStateMachineRecallRejectionStopsWithoutAdvancingCursor(t *testing.T) {
+	t.Parallel()
 	t.Run("event delivery failure", func(t *testing.T) {
 		params := &eventParams{Name: "demo.message"}
 		var attempts atomic.Int32
@@ -461,6 +482,7 @@ func TestEventStateMachineRecallRejectionStopsWithoutAdvancingCursor(t *testing.
 }
 
 func TestEventStateMachineReadyVsLifetimeRace(t *testing.T) {
+	t.Parallel()
 	t.Run("immediate completion preserves confirmation", func(t *testing.T) {
 		for range 50 {
 			var events *eventClient
@@ -576,6 +598,7 @@ func TestEventStateMachineReadyVsLifetimeRace(t *testing.T) {
 }
 
 func TestParseHeartbeatGrant(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		raw  string
@@ -617,7 +640,7 @@ func assertNoSubscriptions(t *testing.T, events *eventClient) {
 }
 
 func advanceFakeClock(d time.Duration) {
-	time.Sleep(d) //nolint:forbidigo // synctest bubble: Sleep advances fake time
+	synctest.Sleep(d)
 	synctest.Wait()
 }
 
@@ -733,6 +756,7 @@ func blockingRecallRuntime(onCall func(call int32, msg string) error) (*eventRun
 }
 
 func TestEventStateMachineHealthySlowHeartbeat(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		finish := make(chan struct{})
 		var f *heartbeatFixture
@@ -781,6 +805,7 @@ func TestEventStateMachineHealthySlowHeartbeat(t *testing.T) {
 }
 
 func TestEventStateMachineMissedHeartbeatReconnectsWithCursor(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		var f *heartbeatFixture
 		f = newHeartbeatFixture(t, "w-miss", false, 5*time.Minute, func(ctx context.Context, attempt int32, wireID string, _ *eventParams) error {
@@ -843,6 +868,7 @@ func TestEventStateMachineMissedHeartbeatReconnectsWithCursor(t *testing.T) {
 }
 
 func TestEventStateMachineHeartbeatDeadlines(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name           string
 		eofLiveness    bool
@@ -970,6 +996,7 @@ func TestEventStateMachineHeartbeatDeadlines(t *testing.T) {
 }
 
 func TestEventStateMachineStdioEOFLiveness(t *testing.T) {
+	t.Parallel()
 	t.Run("bounded startup wait still times out before active", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var f *heartbeatFixture
@@ -1030,6 +1057,7 @@ func TestEventStateMachineStdioEOFLiveness(t *testing.T) {
 }
 
 func TestEventStateMachineStartupBoundary(t *testing.T) {
+	t.Parallel()
 	t.Run("late active after startup deadline is rejected", func(t *testing.T) {
 		for _, tc := range []struct {
 			name      string
@@ -1241,6 +1269,7 @@ func TestEventStateMachineStartupBoundary(t *testing.T) {
 }
 
 func TestEventStateMachineSlowRecallDoesNotTimeoutHealthyStream(t *testing.T) {
+	t.Parallel()
 	t.Run("heartbeats keep stream alive during blocked recall", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var f *heartbeatFixture
@@ -1362,6 +1391,7 @@ func TestEventStateMachineSlowRecallDoesNotTimeoutHealthyStream(t *testing.T) {
 }
 
 func TestEventStateMachineTimeoutDrainsQueuedNotifications(t *testing.T) {
+	t.Parallel()
 	t.Run("delivers queued event before reconnect after liveness deadline passes", func(t *testing.T) {
 		for range 16 {
 			synctest.Test(t, func(t *testing.T) {
@@ -1485,6 +1515,7 @@ func TestEventStateMachineTimeoutDrainsQueuedNotifications(t *testing.T) {
 }
 
 func TestStdioEventsIgnoreInvalidParamHeaderAnnotations(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 

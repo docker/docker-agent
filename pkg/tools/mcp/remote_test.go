@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -1078,8 +1079,6 @@ func TestOAuthHTTPClientWithHeaders_ResolverKeepsEnvHeadersFreshAndHostScoped(t 
 // it serves both handshake generations but rejects subscriptions/listen with
 // HTTP 404 + JSON-RPC -32601.
 type githubStyleMCPServer struct {
-	*httptest.Server
-
 	discovers   atomic.Int64
 	initializes atomic.Int64
 	listens     atomic.Int64
@@ -1092,11 +1091,10 @@ func (s *githubStyleMCPServer) handshakes() int64 {
 	return max(s.discovers.Load(), s.initializes.Load())
 }
 
-func newGitHubStyleMCPServer(t *testing.T) *githubStyleMCPServer {
+func (s *githubStyleMCPServer) handler(t *testing.T) http.Handler {
 	t.Helper()
 
-	srv := &githubStyleMCPServer{}
-	srv.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
@@ -1134,29 +1132,27 @@ func newGitHubStyleMCPServer(t *testing.T) *githubStyleMCPServer {
 
 		switch req.Method {
 		case "server/discover":
-			srv.discovers.Add(1)
+			s.discovers.Add(1)
 			result(`{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{"listChanged":true},"prompts":{"listChanged":true}}}`)
 		case "subscriptions/listen":
-			srv.listens.Add(1)
+			s.listens.Add(1)
 			methodNotFound()
 		case "initialize":
-			srv.initializes.Add(1)
+			s.initializes.Add(1)
 			version := req.Params.ProtocolVersion
 			if version == "" {
 				version = "2025-11-25"
 			}
 			result(fmt.Sprintf(`{"protocolVersion":%q,"capabilities":{"tools":{"listChanged":true},"prompts":{"listChanged":true}},"serverInfo":{"name":"github-mcp-stub","version":"0.0.1"}}`, version))
 		case "tools/list":
-			srv.toolsLists.Add(1)
+			s.toolsLists.Add(1)
 			result(`{"tools":[{"name":"issue_read","description":"Read a GitHub issue","inputSchema":{"type":"object"}}]}`)
 		case "prompts/list":
 			result(`{"prompts":[]}`)
 		default:
 			methodNotFound()
 		}
-	}))
-	t.Cleanup(srv.Close)
-	return srv
+	})
 }
 
 // TestRemoteToolset_SurvivesSubscriptionsListenRejection is the regression
@@ -1166,38 +1162,45 @@ func newGitHubStyleMCPServer(t *testing.T) *githubStyleMCPServer {
 func TestRemoteToolset_SurvivesSubscriptionsListenRejection(t *testing.T) {
 	t.Parallel()
 
-	srv := newGitHubStyleMCPServer(t)
+	synctest.Test(t, func(t *testing.T) {
+		srv := &githubStyleMCPServer{}
+		baseURL, tr, cleanup := newPipeHTTPServer(t, srv.handler(t))
+		defer cleanup()
 
-	client := newRemoteClient(srv.URL, "streamable", nil, NewInMemoryTokenStore(), nil, true, nil)
-	ts := &Toolset{
-		name:      "github",
-		mcpClient: client,
-		logID:     sanitizeRemoteAddress(srv.URL),
-	}
-	ts.supervisor = newSupervisor(ts, remotePolicy(lifecycle.Policy{
-		Backoff: lifecycle.Backoff{Initial: 10 * time.Millisecond, Max: 40 * time.Millisecond},
-	}))
+		client := newRemoteClient(baseURL, "streamable", nil, NewInMemoryTokenStore(), nil, true, nil)
+		client.baseTransport = tr
+		ts := &Toolset{
+			name:      "github",
+			mcpClient: client,
+			logID:     sanitizeRemoteAddress(baseURL),
+		}
+		ts.supervisor = newSupervisor(ts, remotePolicy(lifecycle.Policy{
+			Backoff: lifecycle.Backoff{Initial: 10 * time.Millisecond, Max: 40 * time.Millisecond},
+		}))
 
-	require.NoError(t, ts.Start(t.Context()), "Start must succeed against a GitHub-style MCP endpoint")
-	t.Cleanup(func() { _ = ts.Stop(context.WithoutCancel(t.Context())) })
-	restarted := ts.supervisor.Restarted()
+		require.NoError(t, ts.Start(t.Context()), "Start must succeed against a GitHub-style MCP endpoint")
+		defer func() { _ = ts.Stop(context.WithoutCancel(t.Context())) }()
+		restarted := ts.supervisor.Restarted()
 
-	toolList, err := ts.Tools(t.Context())
-	require.NoError(t, err, "Tools must succeed after Start")
-	require.Len(t, toolList, 1)
-	assert.Equal(t, "github_issue_read", toolList[0].Name)
-	require.Positive(t, srv.toolsLists.Load(), "tools/list must actually reach the server")
+		toolList, err := ts.Tools(t.Context())
+		require.NoError(t, err, "Tools must succeed after Start")
+		require.Len(t, toolList, 1)
+		assert.Equal(t, "github_issue_read", toolList[0].Name)
+		require.Positive(t, srv.toolsLists.Load(), "tools/list must actually reach the server")
 
-	select {
-	case <-restarted:
-		t.Fatal("reconnect cycle observed: the session died and the supervisor restarted it")
-	case <-time.After(500 * time.Millisecond):
-	}
-	assert.LessOrEqual(t, srv.handshakes(), int64(1),
-		"handshake must run at most once (discover=%d initialize=%d)", srv.discovers.Load(), srv.initializes.Load())
-	assert.Equal(t, int64(1), srv.listens.Load(),
-		"subscriptions/listen probe must run exactly once, not be retried in a loop")
-	assert.Equal(t, lifecycle.StateReady, ts.State().State, "toolset must stay Ready through the observation window")
+		synctest.Sleep(500 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-restarted:
+			t.Fatal("reconnect cycle observed: the session died and the supervisor restarted it")
+		default:
+		}
+		assert.LessOrEqual(t, srv.handshakes(), int64(1),
+			"handshake must run at most once (discover=%d initialize=%d)", srv.discovers.Load(), srv.initializes.Load())
+		assert.Equal(t, int64(1), srv.listens.Load(),
+			"subscriptions/listen probe must run exactly once, not be retried in a loop")
+		assert.Equal(t, lifecycle.StateReady, ts.State().State, "toolset must stay Ready through the observation window")
+	})
 }
 
 // TestEnrichConnectError_RetryableStatusSurfacesAsStatusError verifies that

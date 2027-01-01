@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -246,50 +247,62 @@ func TestSessionRemoteCloseDeadlineAndNoReconnect(t *testing.T) {
 	for _, transport := range []string{"streamable", "sse"} {
 		t.Run(transport, func(t *testing.T) {
 			t.Parallel()
-			server := gomcp.NewServer(&gomcp.Implementation{Name: "close", Version: "1"}, nil)
-			called := make(chan struct{})
-			release := make(chan struct{})
-			gomcp.AddTool(server, &gomcp.Tool{Name: "wait"}, func(ctx context.Context, _ *gomcp.CallToolRequest, _ struct{}) (*gomcp.CallToolResult, any, error) {
-				close(called)
+			synctest.Test(t, func(t *testing.T) {
+				server := gomcp.NewServer(&gomcp.Implementation{Name: "close", Version: "1"}, nil)
+				called := make(chan struct{})
+				release := make(chan struct{})
+				gomcp.AddTool(server, &gomcp.Tool{Name: "wait"}, func(ctx context.Context, _ *gomcp.CallToolRequest, _ struct{}) (*gomcp.CallToolResult, any, error) {
+					close(called)
+					select {
+					case <-ctx.Done():
+					case <-release:
+					}
+					return nil, nil, ctx.Err()
+				})
+				var requests atomic.Int32
+				handler := sessionRemoteHandler(transport, server)
+				baseURL, tr, cleanup := newPipeHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requests.Add(1)
+					handler.ServeHTTP(w, r)
+				}))
+				defer cleanup()
+				defer func() {
+					for s := range server.Sessions() {
+						_ = s.Close()
+					}
+				}()
+				defer close(release)
+				ts := NewSessionRemoteToolset("client", baseURL, transport, nil)
+				ts.mcpClient.(*sessionRemoteClient).base = tr
+				defer func() { _ = ts.Stop(context.WithoutCancel(t.Context())) }()
+				require.NoError(t, ts.Start(t.Context()))
+				available, err := ts.Tools(t.Context())
+				require.NoError(t, err)
+				require.Len(t, available, 1)
+				done := make(chan error, 1)
+				go func() {
+					_, err := available[0].Handler(t.Context(), tools.ToolCall{Function: tools.FunctionCall{Name: available[0].Name, Arguments: "{}"}}, tools.NopRuntime{})
+					done <- err
+				}()
 				select {
-				case <-ctx.Done():
-				case <-release:
+				case <-called:
+				case <-time.After(5 * time.Second):
+					t.Fatal("tool not called")
 				}
-				return nil, nil, ctx.Err()
-			})
-			var requests atomic.Int32
-			handler := sessionRemoteHandler(transport, server)
-			hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); handler.ServeHTTP(w, r) }))
-			defer hs.Close()
-			defer close(release)
-			ts := localSessionRemote(t, hs.URL, transport, nil)
-			require.NoError(t, ts.Start(t.Context()))
-			available, err := ts.Tools(t.Context())
-			require.NoError(t, err)
-			require.Len(t, available, 1)
-			done := make(chan error, 1)
-			go func() {
-				_, err := available[0].Handler(t.Context(), tools.ToolCall{Function: tools.FunctionCall{Name: available[0].Name, Arguments: "{}"}}, tools.NopRuntime{})
-				done <- err
-			}()
-			select {
-			case <-called:
-			case <-time.After(5 * time.Second):
-				t.Fatal("tool not called")
-			}
-			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-			defer cancel()
-			_ = ts.Stop(ctx)
-			select {
-			case err := <-done:
+				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+				defer cancel()
+				_ = ts.Stop(ctx)
+				select {
+				case err := <-done:
+					require.Error(t, err)
+				case <-time.After(5 * time.Second):
+					t.Fatal("close did not join call")
+				}
+				before := requests.Load()
+				_, err = available[0].Handler(t.Context(), tools.ToolCall{Function: tools.FunctionCall{Name: available[0].Name, Arguments: "{}"}}, tools.NopRuntime{})
 				require.Error(t, err)
-			case <-time.After(5 * time.Second):
-				t.Fatal("close did not join call")
-			}
-			before := requests.Load()
-			_, err = available[0].Handler(t.Context(), tools.ToolCall{Function: tools.FunctionCall{Name: available[0].Name, Arguments: "{}"}}, tools.NopRuntime{})
-			require.Error(t, err)
-			assert.Equal(t, before, requests.Load())
+				assert.Equal(t, before, requests.Load())
+			})
 		})
 	}
 }
@@ -335,54 +348,56 @@ func TestSessionRemoteLegacyDelete(t *testing.T) {
 	for _, stall := range []bool{false, true} {
 		t.Run(strconv.FormatBool(stall), func(t *testing.T) {
 			t.Parallel()
-			deleted := make(chan struct{})
-			hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodDelete {
-					assert.Equal(t, "owned", r.Header.Get("Mcp-Session-Id"))
-					close(deleted)
-					if stall {
-						<-r.Context().Done()
-					} else {
-						w.WriteHeader(http.StatusOK)
+			synctest.Test(t, func(t *testing.T) {
+				deleted := make(chan struct{})
+				baseURL, tr, cleanup := newPipeHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodDelete {
+						assert.Equal(t, "owned", r.Header.Get("Mcp-Session-Id"))
+						close(deleted)
+						if stall {
+							<-r.Context().Done()
+						} else {
+							w.WriteHeader(http.StatusOK)
+						}
+						return
 					}
-					return
+					var req struct {
+						ID     json.RawMessage `json:"id"`
+						Method string          `json:"method"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+						t.Error(err)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					switch req.Method {
+					case "server/discover":
+						_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"legacy"}}`, req.ID)
+					case "initialize":
+						w.Header().Set("Mcp-Session-Id", "owned")
+						_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"legacy","version":"1"}}}`, req.ID)
+					default:
+						w.WriteHeader(http.StatusAccepted)
+					}
+				}))
+				defer cleanup()
+				ts := NewSessionRemoteToolset("legacy", baseURL, "streamable", nil)
+				ts.mcpClient.(*sessionRemoteClient).base = tr
+				require.NoError(t, ts.Start(t.Context()))
+				ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+				defer cancel()
+				err := ts.Stop(ctx)
+				if stall {
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+				} else {
+					require.NoError(t, err)
 				}
-				var req struct {
-					ID     json.RawMessage `json:"id"`
-					Method string          `json:"method"`
-				}
-				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-					t.Error(err)
-					return
-				}
-				w.Header().Set("Content-Type", "application/json")
-				switch req.Method {
-				case "server/discover":
-					_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"legacy"}}`, req.ID)
-				case "initialize":
-					w.Header().Set("Mcp-Session-Id", "owned")
-					_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"legacy","version":"1"}}}`, req.ID)
+				select {
+				case <-deleted:
 				default:
-					w.WriteHeader(http.StatusAccepted)
+					t.Fatal("graceful DELETE never attempted")
 				}
-			}))
-			defer hs.Close()
-			ts := NewSessionRemoteToolset("legacy", hs.URL, "streamable", nil)
-			ts.mcpClient.(*sessionRemoteClient).base = &http.Transport{Proxy: nil}
-			require.NoError(t, ts.Start(t.Context()))
-			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
-			defer cancel()
-			err := ts.Stop(ctx)
-			if stall {
-				require.ErrorIs(t, err, context.DeadlineExceeded)
-			} else {
-				require.NoError(t, err)
-			}
-			select {
-			case <-deleted:
-			default:
-				t.Fatal("graceful DELETE never attempted")
-			}
+			})
 		})
 	}
 }

@@ -51,6 +51,7 @@ func TestCreateToolSetExperimentalEvents(t *testing.T) {
 }
 
 func TestGatewayToolsetExperimentalEventsSetter(t *testing.T) {
+	t.Parallel()
 	ts, err := NewGatewayToolset(t.Context(), "demo", "demo-server", nil, nil, environment.NewMapEnvProvider(nil), "")
 	require.NoError(t, err)
 
@@ -65,6 +66,7 @@ func TestGatewayToolsetExperimentalEventsSetter(t *testing.T) {
 }
 
 func TestExperimentalHTTPEventsDisabledByDefault(t *testing.T) {
+	t.Parallel()
 	var advertised atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -97,7 +99,8 @@ func TestExperimentalHTTPEventsDisabledByDefault(t *testing.T) {
 }
 
 func TestExperimentalStdioEventsDisabledByDefault(t *testing.T) {
-	client := newStdioCmdClient("go", []string{"run", "../../../examples/mcp-events"}, nil, "")
+	t.Parallel()
+	client := newStdioCmdClient(eventsDemoBinary(t), nil, nil, "")
 	_, err := client.Initialize(t.Context(), nil)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, client.Close(t.Context())) }()

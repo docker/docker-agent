@@ -63,6 +63,7 @@ func TestCreateToolSetExperimentalTasks(t *testing.T) {
 }
 
 func TestGatewayToolsetExperimentalTasksSetter(t *testing.T) {
+	t.Parallel()
 	ts, err := NewGatewayToolset(t.Context(), "demo", "demo-server", nil, nil, environment.NewMapEnvProvider(nil), "")
 	require.NoError(t, err)
 
@@ -77,6 +78,7 @@ func TestGatewayToolsetExperimentalTasksSetter(t *testing.T) {
 }
 
 func TestTasksStreamableHTTP(t *testing.T) {
+	t.Parallel()
 	for _, contentType := range []string{"application/json", "text/event-stream"} {
 		t.Run(contentType, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -402,6 +404,7 @@ func TestTasksStreamableHTTP(t *testing.T) {
 }
 
 func TestTasksStdioTransportAndEdgeCases(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
@@ -582,6 +585,7 @@ func TestTasksStdioTransportAndEdgeCases(t *testing.T) {
 }
 
 func TestTasksDisabledByDefaultDoesNotAdvertise(t *testing.T) {
+	t.Parallel()
 	var advertised atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -1231,6 +1235,7 @@ func TestTaskHandoffHTTPNoReplayAndRecovery(t *testing.T) {
 }
 
 func TestTaskPollDelay(t *testing.T) {
+	t.Parallel()
 	const (
 		maxDurationMs = math.MaxInt64 / int64(time.Millisecond)
 		// 18446744073710 * 1e6 wraps uint64/int64 to a small positive duration (~448µs).
@@ -1281,6 +1286,7 @@ func TestTaskPollDelay(t *testing.T) {
 }
 
 func TestTaskDeadline(t *testing.T) {
+	t.Parallel()
 	const (
 		maxDurationMs       = math.MaxInt64 / int64(time.Millisecond)
 		wrapSmallPositiveMs = int64(18446744073710)
@@ -1394,6 +1400,7 @@ func TestTaskDeadline(t *testing.T) {
 }
 
 func TestTasksTimingHintOverflow(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		const (
 			maxInt64            = int64(math.MaxInt64)
