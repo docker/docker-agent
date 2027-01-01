@@ -212,6 +212,10 @@ func TestScriptShellTool_NumberFormat(t *testing.T) {
 		{name: "decimal", value: `1766000000.25`, want: "1766000000.25"},
 		{name: "whole decimal", value: `3.0`, want: "3"},
 		{name: "exponent", value: `1e6`, want: "1000000"},
+		{name: "whole decimal above 2^53", value: `9007199254740993.0`, want: "9007199254740993"},
+		{name: "exponent above 2^53", value: `9.007199254740993e15`, want: "9007199254740993"},
+		{name: "negative exponent", value: `-2.50E-3`, want: "-0.0025"},
+		{name: "huge exponent", value: `1e1000000`, want: "1e1000000"},
 		{name: "numeric string", value: `"1e6"`, want: "1e6"},
 	}
 

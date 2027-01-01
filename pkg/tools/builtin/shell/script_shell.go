@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/big"
 	"os"
 	"os/exec"
 	"slices"
@@ -231,19 +232,35 @@ func (a *scriptArgs) UnmarshalJSON(data []byte) error {
 	return dec.Decode((*map[string]any)(a))
 }
 
-// formatArg returns the text a script sees for an argument. Numbers never use
-// an exponent, and a whole number written as 3.0 is still passed as 3.
+// formatArg returns the text a script sees for an argument. Numbers are
+// written without an exponent, and a whole number sent as 3.0 is still passed
+// as 3.
 func formatArg(value any) string {
 	n, ok := value.(json.Number)
 	if !ok {
 		return fmt.Sprintf("%v", value)
 	}
-	if strings.ContainsAny(n.String(), ".eE") {
-		if f, err := n.Float64(); err == nil {
-			return strconv.FormatFloat(f, 'f', -1, 64)
+	return expandNumber(n.String())
+}
+
+// expandNumber rewrites a JSON number in plain decimal notation, without
+// rounding any digit. An exponent too large to expand is left as written.
+func expandNumber(text string) string {
+	if !strings.ContainsAny(text, ".eE") {
+		return text
+	}
+	if i := strings.IndexAny(text, "eE"); i >= 0 {
+		exponent, err := strconv.Atoi(text[i+1:])
+		if err != nil || exponent < -512 || exponent > 512 {
+			return text
 		}
 	}
-	return n.String()
+	r, ok := new(big.Rat).SetString(text)
+	if !ok {
+		return text
+	}
+	decimals, _ := r.FloatPrec()
+	return r.FloatString(decimals)
 }
 
 func (t *ScriptToolSet) execute(ctx context.Context, rt tools.Runtime, toolConfig *latest.ScriptShellToolConfig, toolCall tools.ToolCall) (*tools.ToolCallResult, error) {
