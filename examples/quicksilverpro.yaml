@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=../agent-schema.json
+
+models:
+  quicksilverpro_model:
+    provider: quicksilverpro
+    model: deepseek-v4.1-flash-1214
+    context_window: 1048576
+
+agents:
+  root:
+    model: quicksilverpro_model
+    description: Assistant using QuickSilver Pro
+    instruction: |
+      You are a helpful assistant.
+    toolsets:
+      # File access is limited to the directory the agent runs in.
+      - type: filesystem
+        allow_list:
+          - "."
+      - type: think
