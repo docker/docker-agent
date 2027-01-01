@@ -103,12 +103,19 @@ model list into the [`cost` block](../../configuration/models/index.md#custom-to
 | `cache_read`  | `cached_input_per_1m` |
 | `cache_write` | `cache_write_per_1m`  |
 
+This covers chat completions only. A `cost` block on an embedding model has no
+effect: Docker Agent takes embedding prices only from models.dev, so AI API
+embeddings in a [RAG toolset](#embeddings) are recorded at $0 and `max_cost`
+does not limit them.
+
 Prices can change, so the result is an estimate. A monthly limit on the key
-works independently of Docker Agent.
+works independently of Docker Agent and also covers embeddings.
 
 ## Embeddings
 
-Embedding models work in a [RAG toolset](../../tools/rag/index.md):
+Embedding models work in a [RAG toolset](../../tools/rag/index.md). Set
+`vector_dimensions` to the size of the vectors the model returns, 3072 for
+`text-embedding-3-large`:
 
 ```yaml
 rag:
@@ -116,9 +123,9 @@ rag:
     docs: [./documents]
     strategies:
       - type: chunked-embeddings
-        embedding_model: aiapi-network/text-embedding-3-small
+        embedding_model: aiapi-network/text-embedding-3-large
         database: ./docs.db
-        vector_dimensions: 1536
+        vector_dimensions: 3072
 ```
 
 ## How It Works
