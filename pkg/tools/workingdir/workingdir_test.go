@@ -5,11 +5,13 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/docker/docker-agent/pkg/testutil"
 )
 
 func TestResolve(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	testutil.SetHome(t, home)
 	workspace := t.TempDir()
 	absolute := filepath.Join(t.TempDir(), "app")
 

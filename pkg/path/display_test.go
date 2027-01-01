@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/docker/docker-agent/pkg/testutil"
 )
 
 func TestRelativeTo(t *testing.T) {
@@ -19,13 +21,11 @@ func TestRelativeTo(t *testing.T) {
 
 func TestShortenHomeUsesPlatformNativeHome(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	testutil.SetHome(t, home)
 
 	assert.Equal(t, filepath.Join("~", "file.txt"), ShortenHome(filepath.Join(home, "file.txt")))
 
-	t.Setenv("HOME", "")
-	t.Setenv("USERPROFILE", "")
+	testutil.SetHome(t, "")
 	assert.Equal(t, "a/../b", ShortenHome("a/../b"))
 }
 
