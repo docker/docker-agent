@@ -13,9 +13,11 @@ import (
 //
 // Exactly one of Code (success) or Error (failure) is set.
 type PendingOAuthCallback struct {
-	Code    string
-	Error   string
-	ErrDesc string
+	Code      string
+	Error     string
+	ErrDesc   string
+	Issuer    string
+	HasIssuer bool
 }
 
 // pendingOAuthRegistry is a process-wide map: OAuth state -> channel into

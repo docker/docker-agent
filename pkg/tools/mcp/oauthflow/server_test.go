@@ -1,3 +1,5 @@
+//go:build !js
+
 package oauthflow
 
 import (
@@ -181,8 +183,7 @@ func TestCallbackHandlerResults(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			handler := &callbackHandler{result: make(chan callbackResult, 1)}
-			state := "expected"
-			handler.expectedState.Store(&state)
+			handler.expected.Store(&expectedCallback{state: "expected"})
 			response := httptest.NewRecorder()
 			handler.handleCallback(response, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/callback?"+tc.query, http.NoBody))
 			assert.Equal(t, tc.status, response.Code)
@@ -216,8 +217,7 @@ func TestCallbackHandlerRejectsBeforeStatePublished(t *testing.T) {
 func TestCallbackHandlerConcurrentDuplicates(t *testing.T) {
 	t.Parallel()
 	handler := &callbackHandler{result: make(chan callbackResult, 1)}
-	state := "expected"
-	handler.expectedState.Store(&state)
+	handler.expected.Store(&expectedCallback{state: "expected"})
 	var handlers sync.WaitGroup
 	statuses := make(chan int, 32)
 	for range 32 {
@@ -426,4 +426,166 @@ func TestRequestAuthorizationCodeCanceledTransferredListener(t *testing.T) {
 	_, _, err = RequestAuthorizationCodeOnListenerForTesting(ctx, listener, nil)
 	require.ErrorIs(t, err, context.Canceled)
 	assertCallbackListenerClosed(t, listener)
+}
+
+func TestRequestAuthorizationCodeRejectsRequireIssuerWithoutExpected(t *testing.T) {
+	t.Parallel()
+	listen, listener := captureCallbackListener(t)
+	_, _, err := requestAuthorizationCode(t.Context(), 0, func(context.Context, CallbackAddress) (AuthorizationRequest, error) {
+		return AuthorizationRequest{
+			URL:           "https://auth.example/authorize",
+			State:         "expected",
+			RequireIssuer: true,
+		}, nil
+	}, listen, func(context.Context, string) error {
+		t.Fatal("browser must not open when expected issuer is missing")
+		return nil
+	}, time.Second)
+	require.ErrorContains(t, err, "expected issuer must not be empty")
+	assertCallbackListenerClosed(t, listener())
+}
+
+func TestCallbackHandlerIssuerValidation(t *testing.T) {
+	t.Parallel()
+
+	const expectedIssuer = "https://auth.example.com/tenant"
+	const encodedIssuer = "https%3A%2F%2Fauth.example.com%2Ftenant"
+
+	tests := []struct {
+		name           string
+		expectedIssuer string
+		requireIssuer  bool
+		rawQuery       string
+		wantStatus     int
+		wantCode       string
+		wantErrContain string
+		wantNotContain string
+	}{
+		{
+			name:           "matching iss when required",
+			expectedIssuer: expectedIssuer,
+			requireIssuer:  true,
+			rawQuery:       "code=ok&state=expected&iss=" + encodedIssuer,
+			wantStatus:     http.StatusOK,
+			wantCode:       "ok",
+		},
+		{
+			name:           "matching iss when optional",
+			expectedIssuer: expectedIssuer,
+			requireIssuer:  false,
+			rawQuery:       "code=ok&state=expected&iss=" + encodedIssuer,
+			wantStatus:     http.StatusOK,
+			wantCode:       "ok",
+		},
+		{
+			name:           "missing iss rejected when required",
+			expectedIssuer: expectedIssuer,
+			requireIssuer:  true,
+			rawQuery:       "code=ok&state=expected",
+			wantStatus:     http.StatusBadRequest,
+			wantErrContain: "missing required iss",
+		},
+		{
+			name:           "missing iss accepted when optional (legacy)",
+			expectedIssuer: expectedIssuer,
+			requireIssuer:  false,
+			rawQuery:       "code=ok&state=expected",
+			wantStatus:     http.StatusOK,
+			wantCode:       "ok",
+		},
+		{
+			name:           "empty iss rejected when required",
+			expectedIssuer: expectedIssuer,
+			requireIssuer:  true,
+			rawQuery:       "code=ok&state=expected&iss=",
+			wantStatus:     http.StatusBadRequest,
+			wantErrContain: "iss parameter must not be empty",
+		},
+		{
+			name:           "empty iss rejected when optional",
+			expectedIssuer: expectedIssuer,
+			requireIssuer:  false,
+			rawQuery:       "code=ok&state=expected&iss=",
+			wantStatus:     http.StatusBadRequest,
+			wantErrContain: "iss parameter must not be empty",
+		},
+		{
+			name:           "malformed percent encoding rejected",
+			expectedIssuer: expectedIssuer,
+			requireIssuer:  true,
+			rawQuery:       "code=ok&state=expected&iss=%ZZ",
+			wantStatus:     http.StatusBadRequest,
+			wantErrContain: "malformed OAuth callback query",
+		},
+		{
+			name:           "duplicate iss rejected",
+			expectedIssuer: expectedIssuer,
+			requireIssuer:  true,
+			rawQuery:       "code=ok&state=expected&iss=" + encodedIssuer + "&iss=" + encodedIssuer,
+			wantStatus:     http.StatusBadRequest,
+			wantErrContain: "multiple iss parameters",
+		},
+		{
+			name:           "mismatching iss rejected",
+			expectedIssuer: expectedIssuer,
+			requireIssuer:  false,
+			rawQuery:       "code=ok&state=expected&iss=https%3A%2F%2Fevil.example.com",
+			wantStatus:     http.StatusBadRequest,
+			wantErrContain: "does not match expected issuer",
+		},
+		{
+			name:           "AS error with mismatching iss rejected as issuer error",
+			expectedIssuer: expectedIssuer,
+			requireIssuer:  true,
+			rawQuery:       "error=access_denied&state=expected&iss=https%3A%2F%2Fevil.example.com",
+			wantStatus:     http.StatusBadRequest,
+			wantErrContain: "does not match expected issuer",
+			wantNotContain: "access_denied",
+		},
+		{
+			name:           "AS error with missing required iss rejected as issuer error",
+			expectedIssuer: expectedIssuer,
+			requireIssuer:  true,
+			rawQuery:       "error=access_denied&state=expected",
+			wantStatus:     http.StatusBadRequest,
+			wantErrContain: "missing required iss",
+			wantNotContain: "access_denied",
+		},
+		{
+			name:           "AS error with valid matching iss returns AS error",
+			expectedIssuer: expectedIssuer,
+			requireIssuer:  true,
+			rawQuery:       "error=access_denied&error_description=nope&state=expected&iss=" + encodedIssuer,
+			wantStatus:     http.StatusBadRequest,
+			wantErrContain: "OAuth error: access_denied: nope",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			handler := &callbackHandler{result: make(chan callbackResult, 1)}
+			handler.expected.Store(&expectedCallback{
+				state:          "expected",
+				expectedIssuer: tt.expectedIssuer,
+				requireIssuer:  tt.requireIssuer,
+			})
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/callback?"+tt.rawQuery, http.NoBody)
+			handler.handleCallback(rec, req)
+			assert.Equal(t, tt.wantStatus, rec.Code)
+
+			res := <-handler.result
+			if tt.wantErrContain == "" {
+				require.NoError(t, res.err)
+				assert.Equal(t, tt.wantCode, res.code)
+				assert.Equal(t, "expected", res.state)
+				return
+			}
+			require.ErrorContains(t, res.err, tt.wantErrContain)
+			if tt.wantNotContain != "" {
+				assert.NotContains(t, res.err.Error(), tt.wantNotContain)
+			}
+		})
+	}
 }

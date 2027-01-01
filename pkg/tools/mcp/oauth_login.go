@@ -123,7 +123,12 @@ func performOAuthLogin(ctx context.Context, remote latest.Remote, requestCode fu
 		authURL := BuildAuthorizationURL(authServerMetadata.AuthorizationEndpoint, clientID, redirectURI, state,
 			oauth2.S256ChallengeFromVerifier(verifier), resourceIndicator, scopes)
 		prepared = true
-		return AuthorizationRequest{URL: authURL, State: state}, nil
+		return AuthorizationRequest{
+			URL:            authURL,
+			State:          state,
+			ExpectedIssuer: authServerMetadata.Issuer,
+			RequireIssuer:  authServerMetadata.AuthorizationResponseIssParameterSupported,
+		}, nil
 	})
 	if err != nil {
 		if !prepared {
