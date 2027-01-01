@@ -1,10 +1,12 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1084,4 +1086,126 @@ func TestHandleStream_PreservesProviderToolCallID(t *testing.T) {
 	assert.Equal(t, "local-call", res.Calls[0].ID)
 	assert.Equal(t, "gemini-call", res.Calls[0].ProviderID)
 	assert.JSONEq(t, `{"city":"Paris"}`, res.Calls[0].Function.Arguments)
+}
+
+func TestHandleStream_FinishReasonInferred(t *testing.T) {
+	tests := []struct {
+		name         string
+		build        func() *mockStream
+		wantReason   chat.FinishReason
+		wantInferred bool
+		wantStopped  bool
+		wantWarnLog  bool
+	}{
+		{
+			name: "explicit stop",
+			build: func() *mockStream {
+				return newStreamBuilder().AddContent("hello").AddStopWithUsage(1, 1).Build()
+			},
+			wantReason:   chat.FinishReasonStop,
+			wantInferred: false,
+			wantStopped:  true,
+		},
+		{
+			name: "explicit length",
+			build: func() *mockStream {
+				return newStreamBuilder().AddContent("partial").AddLengthWithUsage(1, 1).Build()
+			},
+			wantReason:   chat.FinishReasonLength,
+			wantInferred: false,
+			wantStopped:  true,
+		},
+		{
+			name: "explicit tool_calls",
+			build: func() *mockStream {
+				return newStreamBuilder().
+					AddToolCallName("call_1", "lookup").
+					AddToolCallArguments("call_1", `{}`).
+					AddToolCallStopWithUsage(1, 1).
+					Build()
+			},
+			wantReason:   chat.FinishReasonToolCalls,
+			wantInferred: false,
+			wantStopped:  false,
+		},
+		{
+			name: "explicit refusal",
+			build: func() *mockStream {
+				return newStreamBuilder().AddRefusal().Build()
+			},
+			wantReason:   chat.FinishReasonRefusal,
+			wantInferred: false,
+			wantStopped:  true,
+		},
+		{
+			name: "bare EOF with content",
+			build: func() *mockStream {
+				return newStreamBuilder().AddContent("truncated answer").Build()
+			},
+			wantReason:   chat.FinishReasonStop,
+			wantInferred: true,
+			wantStopped:  true,
+			wantWarnLog:  true,
+		},
+		{
+			name: "bare EOF with media only",
+			build: func() *mockStream {
+				return newStreamBuilder().AddMedia([]byte("img"), "image/png", "out.png").Build()
+			},
+			wantReason:   chat.FinishReasonStop,
+			wantInferred: true,
+			wantStopped:  true,
+			wantWarnLog:  true,
+		},
+		{
+			name: "bare EOF with tool calls",
+			build: func() *mockStream {
+				return newStreamBuilder().
+					AddToolCallName("call_1", "lookup").
+					AddToolCallArguments("call_1", `{}`).
+					Build()
+			},
+			wantReason:   chat.FinishReasonToolCalls,
+			wantInferred: true,
+			wantStopped:  false,
+		},
+		{
+			name: "bare EOF with no output",
+			build: func() *mockStream {
+				return newStreamBuilder().Build()
+			},
+			wantReason:   chat.FinishReasonNull,
+			wantInferred: true,
+			wantStopped:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+			t.Cleanup(func() { slog.SetDefault(prev) })
+
+			stream := tt.build()
+			a := agent.New("root", "test", agent.WithModel(&mockProvider{id: "test/mock-model", stream: stream}))
+			sess := session.New(session.WithUserMessage("go"))
+
+			res, err := handleStream(
+				t.Context(), nil, stream, a, nil, sess,
+				NewChannelSink(make(chan Event, 64)), nil, testStreamIdleTimeout,
+			)
+			require.NoError(t, err)
+
+			assert.Equal(t, tt.wantReason, res.FinishReason)
+			assert.Equal(t, tt.wantInferred, res.FinishReasonInferred)
+			assert.Equal(t, tt.wantStopped, res.Stopped)
+			if tt.wantWarnLog {
+				assert.Contains(t, logBuf.String(), "level=WARN")
+				assert.Contains(t, logBuf.String(), "without explicit finish_reason")
+			} else {
+				assert.NotContains(t, logBuf.String(), "without explicit finish_reason")
+			}
+		})
+	}
 }

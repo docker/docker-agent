@@ -37,6 +37,7 @@ export interface ChatMessage {
   cost?: number;
   unpriced?: boolean;
   finish_reason?: FinishReason;
+  finish_reason_inferred?: boolean;
   cache_control?: boolean;
   turn_scoped?: boolean;
   unstored?: boolean;

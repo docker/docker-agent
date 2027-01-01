@@ -37,24 +37,25 @@ type runPrompt struct {
 // execution so each lifecycle and turn phase can be expressed as a focused
 // method without passing a dozen parameters between helpers.
 type streamRun struct {
-	r                 *LocalRuntime
-	sess              *session.Session
-	liveEntry         *liveSessionEntry
-	resume            *checkpoint
-	events            chan Event
-	releaseRootStream func()
-	streamID          string
-	sink              EventSink
-	sessionSpan       trace.Span
-	ar                *agentRun
-	prevElicitationCh chan Event
-	rec               *runRecord
-	ls                *loopState
-	route             *routeState
-	agent             *agent.Agent
-	starting          bool
-	streamReason      string
-	finishReason      chat.FinishReason
+	r                    *LocalRuntime
+	sess                 *session.Session
+	liveEntry            *liveSessionEntry
+	resume               *checkpoint
+	events               chan Event
+	releaseRootStream    func()
+	streamID             string
+	sink                 EventSink
+	sessionSpan          trace.Span
+	ar                   *agentRun
+	prevElicitationCh    chan Event
+	rec                  *runRecord
+	ls                   *loopState
+	route                *routeState
+	agent                *agent.Agent
+	starting             bool
+	streamReason         string
+	finishReason         chat.FinishReason
+	finishReasonInferred bool
 
 	// Turn cursor: a resumed run enters its first turn at resume.Phase with
 	// resume.Answer and recorded=true; subsequent turns enter at phaseModel.
@@ -149,6 +150,7 @@ func (sr *streamRun) teardown(ctx context.Context, crash any) {
 		sr.streamID,
 		sr.streamReason,
 		sr.finishReason,
+		sr.finishReasonInferred,
 		sr.prevElicitationCh,
 		sr.events,
 		sr.releaseRootStream,
@@ -408,6 +410,7 @@ func (sr *streamRun) runIteration(ctx context.Context) bool {
 	sr.streamReason = sr.ls.exitReason
 	if ctrl == turnExit {
 		sr.finishReason = sr.ls.finishReason
+		sr.finishReasonInferred = sr.ls.finishReasonInferred
 		return false
 	}
 	return true

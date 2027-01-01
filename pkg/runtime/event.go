@@ -527,9 +527,10 @@ type Usage struct {
 type MessageUsage struct {
 	chat.Usage
 
-	Cost         float64
-	Model        string
-	FinishReason chat.FinishReason `json:"finish_reason,omitempty"`
+	Cost                 float64
+	Model                string
+	FinishReason         chat.FinishReason `json:"finish_reason,omitempty"`
+	FinishReasonInferred bool              `json:"finish_reason_inferred,omitempty"`
 	// Attempts lists each model that ran when a server fallback spread the
 	// response across models, Model being its provider-qualified ID. The
 	// embedded Usage then describes only the last one.
@@ -749,7 +750,8 @@ type StreamStoppedEvent struct {
 	SessionID string `json:"session_id,omitempty"`
 	Reason    string `json:"reason,omitempty"`
 	// FinishReason is the terminal model result, independent of content or usage.
-	FinishReason chat.FinishReason `json:"finish_reason,omitempty"`
+	FinishReason         chat.FinishReason `json:"finish_reason,omitempty"`
+	FinishReasonInferred bool              `json:"finish_reason_inferred,omitempty"`
 }
 
 func StreamStopped(sessionID, agentName, reason string) Event {

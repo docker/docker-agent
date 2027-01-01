@@ -913,6 +913,8 @@ func runStreaming(ctx context.Context, rt runtime.Runtime, sess *session.Session
 }
 ```
 
+Both `StreamStoppedEvent` and `MessageUsage` (on `TokenUsageEvent.Usage.LastMessage`) expose `FinishReasonInferred`, which is `true` only when the runtime inferred `FinishReason` because the stream ended without an explicit `finish_reason` (and omitted from JSON when `false`). Because OpenAI-compatible streams also end iteration normally on `[DONE]`, this flag cannot tell whether `[DONE]` was sent before EOF.
+
 ## Multi-Agent Teams
 
 Create agents that delegate to sub-agents:

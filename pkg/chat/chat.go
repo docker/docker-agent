@@ -128,7 +128,8 @@ type Message struct {
 	// FinishReason indicates why the model stopped generating for this message.
 	// "stop" = natural end, "tool_calls" = tool invocation, "length" = token limit.
 	// Only set for assistant messages.
-	FinishReason FinishReason `json:"finish_reason,omitempty"`
+	FinishReason         FinishReason `json:"finish_reason,omitempty"`
+	FinishReasonInferred bool         `json:"finish_reason_inferred,omitempty"`
 
 	// CacheControl marks this message as a stable prompt-cache checkpoint
 	// boundary honored by providers such as Anthropic and OpenAI. Providers
