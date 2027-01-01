@@ -2,7 +2,6 @@
 package workblock
 
 import (
-	"image/color"
 	"reflect"
 	"slices"
 	"strconv"
@@ -17,13 +16,6 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/components/spinner"
 	"github.com/docker/docker-agent/pkg/tui/core/layout"
 	"github.com/docker/docker-agent/pkg/tui/styles"
-)
-
-const (
-	foldPreviewLines = 3
-	// workPreviewLines is how many of the most recent reasoning lines a collapsed
-	// Work block shows, matching the compact thinking preview.
-	workPreviewLines = 3
 )
 
 // nestedReasoning is a reasoning child. Its tail previews the collapsed Work
@@ -90,25 +82,17 @@ type cachedItem struct {
 
 // Model is a thin display composite; source views remain owned and updated by the caller.
 type Model struct {
-	ar                                              *animation.Runtime
-	spinner                                         spinner.Spinner
-	disclosure                                      disclosure
-	fold                                            animation.Transition
-	previewFade, previewRetire                      animation.Transition
-	previewActive, previewRetired, previewSuspended bool
-	previewLines                                    []string
-	previewRevealAt                                 []time.Duration // runtime time each row began revealing; previewSettled once shown
-	previewTruncated                                bool
-	previewRows                                     int
-	items                                           []cachedItem
-	status                                          Status
-	width                                           int
-	height                                          int
-	expanded, selected                              bool
-	foldLines                                       []string
-	foldRows                                        int
-	foldFrom                                        int
-	foldSource                                      int
+	ar         *animation.Runtime
+	spinner    spinner.Spinner
+	disclosure disclosure
+	fold       foldTransition
+	preview    collapsedPreview
+	items      []cachedItem
+	status     Status
+	width      int
+	height     int
+	expanded   bool
+	selected   bool
 
 	// pendingCmd holds lease starts made outside Update until TakeAnimationCmd or Update returns them.
 	pendingCmd tea.Cmd
@@ -133,8 +117,12 @@ func New(ar *animation.Runtime) *Model {
 		panic("workblock: nil animation runtime")
 	}
 	return &Model{
-		ar: ar, spinner: spinner.New(ar, spinner.ModeSpinnerOnly, styles.SpinnerDotsAccentStyle),
-		disclosure: newDisclosure(ar), fold: ar.Transition(), previewFade: ar.Transition(), previewRetire: ar.Transition(), previewRetired: true, width: 80,
+		ar:         ar,
+		spinner:    spinner.New(ar, spinner.ModeSpinnerOnly, styles.SpinnerDotsAccentStyle),
+		disclosure: newDisclosure(ar),
+		fold:       newFoldTransition(ar),
+		preview:    newCollapsedPreview(ar),
+		width:      80,
 	}
 }
 
@@ -273,7 +261,7 @@ func (m *Model) SetStatus(status Status) {
 	m.status = status
 	m.refreshPreview()
 	m.invalidateView()
-	if m.spinning() && !wasActive && !m.previewSuspended {
+	if m.spinning() && !wasActive && !m.preview.Suspended() {
 		m.pendingCmd = tea.Batch(m.pendingCmd, m.spinner.Init())
 	}
 	if !m.spinning() && wasActive {
@@ -307,12 +295,11 @@ func (m *Model) SetExpandedImmediately(expanded bool) {
 		_ = m.disclosure.Toggle()
 	}
 	m.expanded = expanded
-	m.fold.Cancel()
-	m.foldLines = nil
-	m.foldRows = 0
+	m.fold.Stop()
 	m.disclosure.Settle()
 	m.Invalidate()
-	m.snapPreview()
+	m.preview.Snap()
+	m.invalidateView()
 }
 
 // SetExpanded uses the shared disclosure's canonical 140ms reveal.
@@ -321,11 +308,10 @@ func (m *Model) SetExpanded(expanded bool) {
 		return
 	}
 	m.expanded = expanded
-	m.fold.Cancel()
-	m.foldLines = nil
-	m.foldRows = 0
+	m.fold.Stop()
 	m.pendingCmd = tea.Batch(m.pendingCmd, m.disclosure.Toggle())
-	m.snapPreview()
+	m.preview.Snap()
+	m.invalidateView()
 }
 
 func (m *Model) Toggle() { m.SetExpanded(!m.expanded) }
@@ -343,37 +329,12 @@ func (m *Model) FoldCandidateLines(sourceIndex int, lines []string) {
 	if m.expanded || len(lines) == 0 {
 		return
 	}
-	m.foldSource = sourceIndex
-	m.foldLines = make([]string, len(lines))
-	for i, line := range lines {
-		m.foldLines[i] = ansi.Truncate(ansi.Strip(line), min(max(1, m.width-4), 120), "…")
-	}
-	m.foldFrom = len(m.foldLines)
-	m.foldRows = m.foldFrom
-	m.pendingCmd = tea.Batch(m.pendingCmd, m.fold.Start(animation.ShortDuration, animation.EaseOutCubic))
+	m.pendingCmd = tea.Batch(m.pendingCmd, m.fold.Start(sourceIndex, lines, m.width))
 	m.invalidateView()
 }
 
-func boundedExcerpt(excerpt string, width int) []string {
-	// Cap before stripping/truncating so one huge streamed line stays cheap to summarize.
-	const maxExcerptBytes = 4096
-	if len(excerpt) > maxExcerptBytes {
-		excerpt = excerpt[:maxExcerptBytes]
-		excerpt = strings.ToValidUTF8(excerpt, "�")
-	}
-	lines := strings.SplitN(strings.TrimSpace(excerpt), "\n", foldPreviewLines+1)
-	if len(lines) > foldPreviewLines {
-		lines = lines[:foldPreviewLines]
-	}
-	for i, line := range lines {
-		line = ansi.Strip(line)
-		lines[i] = ansi.Truncate(line, min(width, 120), "…")
-	}
-	return lines
-}
-
 func (m *Model) Init() tea.Cmd {
-	if m.spinning() && !m.previewSuspended {
+	if m.spinning() && !m.preview.Suspended() {
 		return m.spinner.Init()
 	}
 	return nil
@@ -381,13 +342,13 @@ func (m *Model) Init() tea.Cmd {
 
 // NeedsTick reports animation work owned by the composite.
 func (m *Model) NeedsTick() bool {
-	return (!m.previewSuspended && m.spinning()) || m.disclosure.NeedsTick() || m.fold.Running() || m.previewFade.Running() || m.previewRetire.Running()
+	return (!m.preview.Suspended() && m.spinning()) || m.disclosure.NeedsTick() || m.fold.Running() || m.preview.NeedsTick()
 }
 
 // ResumeAnimation reacquires the composite's status spinner after a pause.
 func (m *Model) ResumeAnimation() tea.Cmd {
-	m.previewSuspended = false
-	m.snapPreview()
+	m.preview.Resume()
+	m.invalidateView()
 	if m.spinning() {
 		return m.spinner.Init()
 	}
@@ -414,35 +375,11 @@ func (m *Model) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 
 func (m *Model) update(msg tea.Msg) (layout.Model, tea.Cmd) {
 	if tick, ok := msg.(animation.TickMsg); ok {
-		if m.previewRetire.Running() {
-			m.previewRetire.Tick()
-			if !m.previewRetire.Running() {
-				m.previewRetired = true
-				m.previewRows = 0
-				m.previewLines = nil
-				m.previewRevealAt = nil
-			}
-			tick.MarkDirty()
+		if m.preview.Tick(tick) {
 			m.invalidateView()
 		}
-		if m.previewFade.Running() {
-			m.previewFade.Tick()
-			tick.MarkDirty()
+		if m.fold.Tick(tick) {
 			m.invalidateView()
-		}
-		before := m.foldRows
-		if m.fold.Running() {
-			m.fold.Tick()
-			m.foldRows = int(float64(m.foldFrom)*(1-m.fold.Value()) + 0.5)
-			if m.foldRows != before {
-				tick.MarkDirty()
-				m.invalidateView()
-			}
-			if !m.fold.Running() {
-				m.foldRows = 0
-				m.foldLines = nil
-				m.invalidateView()
-			}
 		}
 		if m.disclosure.NeedsTick() {
 			m.disclosure.Tick(tick)
@@ -452,7 +389,7 @@ func (m *Model) update(msg tea.Msg) (layout.Model, tea.Cmd) {
 			}
 		}
 	}
-	if m.spinning() && !m.previewSuspended {
+	if m.spinning() && !m.preview.Suspended() {
 		_, cmd := m.spinner.Update(msg)
 		if _, ok := msg.(animation.TickMsg); ok {
 			m.invalidateView()
@@ -469,11 +406,10 @@ func (m *Model) SetSize(width, height int) tea.Cmd {
 			m.items[i].sourceWidth = -1
 		}
 		m.disclosure.Settle()
-		m.fold.Cancel()
-		m.foldRows = 0
-		m.foldLines = nil
+		m.fold.Stop()
 		m.Invalidate()
-		m.snapPreview()
+		m.preview.Snap()
+		m.invalidateView()
 	}
 	m.height = height
 	return nil
@@ -579,15 +515,11 @@ func (m *Model) View() string {
 		}
 	}
 	if !m.expanded && !m.disclosure.Visible() {
-		if preview := m.collapsedPreview(); preview != "" {
-			parts = append(parts, preview)
+		if lines := m.preview.Render(SourceContentWidth(m.width)); len(lines) > 0 {
+			parts = append(parts, strings.Join(m.insetBody(strings.Join(lines, "\n")), "\n"))
 		}
 	}
-	if m.foldRows > 0 && len(m.foldLines) > 0 {
-		for _, line := range m.foldLines[:min(m.foldRows, len(m.foldLines))] {
-			parts = append(parts, styles.MutedStyle.Render(line))
-		}
-	}
+	parts = append(parts, m.fold.Render()...)
 	m.view = strings.Join(parts, "\n") //rubocop:disable Lint/TUIViewPurity // memoized output, invalidated with Work rows
 	m.viewValid = true                 //rubocop:disable Lint/TUIViewPurity // paired with the render cache above
 	return m.view
@@ -601,10 +533,6 @@ func (m *Model) TranscriptLines() []string {
 	return m.transcriptLines
 }
 
-// refreshPreview runs on authoritative source mutations, never on View or ticks.
-// Running reveal/retirement transitions keep their deadlines across projection
-// rebuilds. Displayable history keeps its compact tail; only live reasoning
-// reserves the full preview row budget.
 func (m *Model) refreshPreview() {
 	var lines []string
 	truncated := false
@@ -617,138 +545,8 @@ func (m *Model) refreshPreview() {
 			truncated = truncated || childTruncated
 		}
 	}
-	if len(lines) > workPreviewLines {
-		truncated = true
-		lines = lines[len(lines)-workPreviewLines:]
-	}
-	revealAt := make([]time.Duration, len(lines))
-	for i := range revealAt {
-		revealAt[i] = previewSettled
-	}
-	// Match the old tail against the new head. A growing last line is the
-	// same row, not a fresh arrival; shifted rows retain their reveal clock.
-	matched := 0
-	for n := min(len(m.previewLines), len(lines)); n > 0; n-- {
-		start := len(m.previewLines) - n
-		ok := true
-		for i := range n {
-			old := m.previewLines[start+i]
-			if lines[i] != old && (start+i != len(m.previewLines)-1 || !strings.HasPrefix(lines[i], old)) {
-				ok = false
-				break
-			}
-		}
-		if ok {
-			matched = n
-			for i := range n {
-				if m.previewFade.Running() {
-					revealAt[i] = m.previewRevealAt[start+i]
-				}
-			}
-			break
-		}
-	}
-	wasActive := m.previewActive
-	m.previewActive = active && m.status.Active && len(lines) > 0
-	if len(lines) > 0 {
-		m.previewRetire.Cancel()
-		m.previewRetired = false
-		m.previewRows = len(lines)
-		if m.previewActive {
-			m.previewRows = workPreviewLines
-		}
-	} else if (wasActive || len(m.previewLines) > 0) && !m.previewRetired {
-		m.previewFade.Cancel()
-		if !m.expanded && !m.disclosure.Visible() && !m.previewSuspended && m.previewRows > 0 {
-			if !m.previewRetire.Running() {
-				m.pendingCmd = tea.Batch(m.pendingCmd, m.previewRetire.Start(animation.ShortDuration, animation.EaseOutCubic))
-			}
-		} else {
-			m.previewRetired = true
-			m.previewRows = 0
-		}
-	}
-	live := m.previewActive && !m.expanded && !m.disclosure.Visible() && !m.previewSuspended
-	if live && matched < len(lines) {
-		// Each distinct arrival gets its own full reveal; rows already in flight
-		// keep their start. The shared lease runs until the newest row's deadline.
-		now := m.ar.Now()
-		for i := matched; i < len(lines); i++ {
-			revealAt[i] = now
-		}
-		m.pendingCmd = tea.Batch(m.pendingCmd, m.previewFade.Start(animation.ShortDuration, animation.EaseOutCubic))
-	} else if !live || len(lines) == 0 {
-		m.previewFade.Cancel()
-	}
-	// Source resets and removals must not replace retiring paint.
-	// Keep only the bounded old tail through its existing retirement deadline.
-	if !m.previewActive && m.previewRetire.Running() {
-		return
-	}
-	m.previewLines, m.previewRevealAt, m.previewTruncated = lines, revealAt, truncated
-}
-
-func (m *Model) snapPreview() {
-	m.previewFade.Cancel()
-	if m.previewRetire.Running() {
-		m.previewRetire.Cancel()
-		m.previewRetired = true
-		m.previewRows = 0
-		m.previewLines = nil
-		m.previewRevealAt = nil
-	}
-	for i := range m.previewRevealAt {
-		m.previewRevealAt[i] = previewSettled
-	}
-	m.invalidateView()
-}
-
-func (m *Model) collapsedPreview() string {
-	if m.previewRetired || (len(m.previewLines) == 0 && m.previewRows == 0) {
-		return ""
-	}
-	rows := len(m.previewLines)
-	if m.previewActive || m.previewRetire.Running() {
-		// Keep live geometry stable while chunks arrive or a preview retires.
-		rows = max(rows, m.previewRows)
-	}
-	lines := make([]string, rows)
-	for i, line := range m.previewLines {
-		style := styles.MutedStyle.Italic(true)
-		if i == 0 && m.previewTruncated {
-			style = style.Faint(true)
-		}
-		if m.previewRetire.Running() {
-			style = fadePreview(style, 1-m.previewRetire.Value())
-		} else if opacity := m.previewOpacity(i); opacity < 1 {
-			style = fadePreview(style, opacity)
-		}
-		lines[i] = style.Render(ansi.Truncate(line, SourceContentWidth(m.width), ""))
-	}
-	return strings.Join(m.insetBody(strings.Join(lines, "\n")), "\n")
-}
-
-// previewSettled marks a preview row that is fully shown.
-const previewSettled time.Duration = -1
-
-// previewOpacity is a row's eased reveal on the runtime clock, read like
-// Transition.Value: it never mutates state.
-func (m *Model) previewOpacity(i int) float64 {
-	at := m.previewRevealAt[i]
-	if at == previewSettled || !m.previewFade.Running() {
-		return 1
-	}
-	progress := float64(m.ar.Now()-at) / float64(animation.ShortDuration)
-	return animation.EaseOutCubic(min(max(progress, 0), 1))
-}
-
-func fadePreview(style lipgloss.Style, opacity float64) lipgloss.Style {
-	r, g, b, _ := style.GetForeground().RGBA()
-	br, bg, bb, _ := styles.Background.RGBA()
-	blend := func(from, to uint32) uint8 {
-		return uint8((float64(from)*(1-opacity) + float64(to)*opacity) / 257)
-	}
-	return style.Foreground(color.RGBA{R: blend(br, r), G: blend(bg, g), B: blend(bb, b), A: 255})
+	cmd := m.preview.Refresh(lines, truncated, active && m.status.Active, !m.expanded && !m.disclosure.Visible())
+	m.pendingCmd = tea.Batch(m.pendingCmd, cmd)
 }
 
 func (m *Model) Height() int { return lipgloss.Height(m.View()) }
@@ -992,23 +790,20 @@ func (m *Model) Release() {
 }
 
 func (m *Model) StopAnimation() {
-	m.previewSuspended = true
-	m.snapPreview()
+	m.preview.Suspend()
 	m.pendingCmd = nil
 	m.spinner.Stop()
 	m.disclosure.Settle()
-	m.fold.Cancel()
-	m.foldRows = 0
-	m.foldLines = nil
+	m.fold.Stop()
 	m.invalidateView()
 }
 
 // PreviewLineCount counts visible preview content, not the blank rows reserved during streaming.
 func (m *Model) PreviewLineCount() int {
-	if m.expanded || m.disclosure.Visible() || m.previewRetired {
+	if m.expanded || m.disclosure.Visible() {
 		return 0
 	}
-	return len(m.previewLines)
+	return m.preview.LineCount()
 }
 
 // HeaderView renders the same header for the transcript and its sticky inset.

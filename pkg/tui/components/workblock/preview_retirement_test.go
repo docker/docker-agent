@@ -79,7 +79,7 @@ func TestRetainedReasoningSurvivesResizeExpandAndHide(t *testing.T) {
 				m.StopAnimation()
 				m.ResumeAnimation()
 			}
-			require.False(t, m.previewRetire.Running())
+			require.False(t, m.preview.retire.Running())
 			require.Zero(t, ar.ActiveCount())
 			m.SetExpandedImmediately(false)
 			require.Equal(t, 2, m.Height())
