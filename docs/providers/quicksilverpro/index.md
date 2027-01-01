@@ -10,10 +10,17 @@ canonical: https://docs.docker.com/ai/docker-agent/providers/quicksilverpro/
 
 [QuickSilver Pro](https://quicksilverpro.io/?utm_source=docker-agent) is an OpenAI-compatible API gateway
 to open-weight and closed models, with one key and a prepaid balance. Most models
-run on third-party compute partners, which also receive your prompts. See the
+run on third-party compute partners, which also receive your requests. Docker
+Agent includes QuickSilver Pro as a built-in provider in its embedded provider
+catalog.
+
+Requests contain more than what you type. Docker Agent also sends tool results
+to the model, so when an agent reads a file, its contents can go to QuickSilver
+Pro and its compute partners even if you never pasted them into the chat. The
+`allow_list` of the `filesystem` toolset limits which files the agent can read;
+it does not keep their contents local. See the
 [QuickSilver Pro privacy policy](https://quicksilverpro.io/privacy/) before you
-send sensitive data. Docker Agent includes QuickSilver Pro as a built-in
-provider in its embedded provider catalog.
+work with sensitive data.
 
 ## Setup
 
