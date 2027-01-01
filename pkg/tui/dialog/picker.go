@@ -80,6 +80,23 @@ type pickerLayout struct {
 	// ListStartOffset is the Y offset from the top of the dialog to the
 	// first row of the scrollable list area. Used for mouse hit-testing.
 	ListStartOffset int
+
+	// FitViewportWidth delegates width calculation to BaseDialog.ComputeDialogWidth
+	// so the dialog shrinks below MinWidth on narrow terminals instead of clipping.
+	FitViewportWidth bool
+}
+
+// browserPickerLayout is the shared layout for full-width browser dialogs
+// (session browser and plan browser).
+var browserPickerLayout = pickerLayout{
+	WidthPercent:     85,
+	MinWidth:         60,
+	MaxWidth:         120,
+	HeightPercent:    70,
+	MaxHeight:        30,
+	ListOverhead:     12, // title(1) + space(1) + input(1) + separator(1) + separator(1) + footer(1) + space(1) + help(1) + borders(2) + extra(2)
+	ListStartOffset:  6,  // border(1) + padding(1) + title(1) + space(1) + input(1) + separator(1)
+	FitViewportWidth: true,
 }
 
 // -----------------------------------------------------------------------------
@@ -98,6 +115,10 @@ type pickerCore struct {
 	layout     pickerLayout
 
 	selected int
+
+	// now supplies the current time for double-click detection and relative
+	// timestamps. Injectable for deterministic tests.
+	now func() time.Time
 
 	// Double-click detection
 	lastClickTime  time.Time
@@ -119,8 +140,16 @@ func newPickerCore(layout pickerLayout, placeholder string) pickerCore {
 		scrollview:     scrollview.New(scrollview.WithReserveScrollbarSpace(true)),
 		keyMap:         defaultPickerKeyMap(),
 		layout:         layout,
+		now:            time.Now,
 		lastClickIndex: -1,
 	}
+}
+
+func (p *pickerCore) currentTime() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
 }
 
 func (p *pickerCore) Init() tea.Cmd { return nil }
@@ -138,7 +167,11 @@ func (p *pickerCore) CursorInput() input.Cursor {
 // Content width subtracts horizontal chrome and reserved scrollbar columns.
 func (p *pickerCore) dialogSize() (dialogWidth, maxHeight, contentWidth int) {
 	l := p.layout
-	dialogWidth = max(min(p.Width()*l.WidthPercent/100, l.MaxWidth), l.MinWidth)
+	if l.FitViewportWidth {
+		dialogWidth = p.ComputeDialogWidth(l.WidthPercent, l.MinWidth, l.MaxWidth)
+	} else {
+		dialogWidth = max(min(p.Width()*l.WidthPercent/100, l.MaxWidth), l.MinWidth)
+	}
 	maxHeight = min(p.Height()*l.HeightPercent/100, l.MaxHeight)
 	contentWidth = dialogWidth - pickerHorizontalChrome - p.scrollview.ReservedCols()
 	return dialogWidth, maxHeight, contentWidth
@@ -237,6 +270,20 @@ func (p *pickerCore) navigate(delta, num int, lineForSelected func() int) bool {
 	return true
 }
 
+// navigateRange moves the selection by delta within [0, num-1] and ensures
+// the visual line range returned by rangeForSelected stays visible (for
+// example, keeping a section header above the first item of a group on screen).
+func (p *pickerCore) navigateRange(delta, num int, rangeForSelected func() (start, end int)) bool {
+	next := p.selected + delta
+	if next < 0 || next >= num {
+		return false
+	}
+	p.selected = next
+	start, end := rangeForSelected()
+	p.scrollview.EnsureRangeVisible(start, end)
+	return true
+}
+
 // mouseListIndex maps a mouse Y coordinate to an item index, or -1 when the
 // click is outside the list or on a non-item line. lineToItem may be nil
 // when the rendered list maps 1:1 to items.
@@ -257,7 +304,7 @@ func (p *pickerCore) mouseListIndex(y int, lineToItem func(line int) int) int {
 // recordClick stores the current click and reports whether it forms a
 // double-click on the same item. idx must be a valid item index (>= 0).
 func (p *pickerCore) recordClick(idx int) bool {
-	now := time.Now()
+	now := p.currentTime()
 	if idx == p.lastClickIndex && now.Sub(p.lastClickTime) < styles.DoubleClickThreshold {
 		p.lastClickTime = time.Time{}
 		p.lastClickIndex = -1

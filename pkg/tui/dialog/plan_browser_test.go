@@ -459,3 +459,69 @@ func TestPlanDialogMarkers(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, plans.SharedRef("release"), viewer.PlanRef())
 }
+
+func TestPlanBrowserMouseClickAndDoubleClick(t *testing.T) {
+	t.Parallel()
+	d := newTestPlanBrowser(t, testPlanListing())
+
+	now := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	d.now = func() time.Time { return now }
+
+	dialogRow, _ := d.Position()
+	listStartY := dialogRow + browserPickerLayout.ListStartOffset
+
+	// Click outside list (above) is ignored.
+	_, cmd := d.Update(tea.MouseClickMsg{X: 20, Y: 0, Button: tea.MouseLeft})
+	assert.Nil(t, cmd)
+	assert.Equal(t, 0, d.selected)
+
+	// Click below the last plan is ignored.
+	_, cmd = d.Update(tea.MouseClickMsg{X: 20, Y: listStartY + len(d.filtered), Button: tea.MouseLeft})
+	assert.Nil(t, cmd)
+	assert.Equal(t, 0, d.selected)
+
+	// Single click on second plan selects it without opening detail.
+	secondClick := tea.MouseClickMsg{X: 20, Y: listStartY + 1, Button: tea.MouseLeft}
+	_, cmd = d.Update(secondClick)
+	assert.Nil(t, cmd)
+	assert.Equal(t, 1, d.selected)
+
+	// Second click past threshold does not open detail.
+	now = now.Add(time.Second)
+	_, cmd = d.Update(secondClick)
+	assert.Nil(t, cmd)
+
+	// Second click within threshold opens detail for the clicked plan.
+	now = now.Add(100 * time.Millisecond)
+	_, cmd = d.Update(secondClick)
+	msg, ok := firstMsgOfType[messages.OpenPlanDetailMsg](collectMsgs(cmd))
+	require.True(t, ok, "double-click must open plan detail")
+	assert.Equal(t, plans.SharedRef("db-migration"), msg.Ref)
+}
+
+func TestPlanBrowserCtrlNavigation(t *testing.T) {
+	t.Parallel()
+	d := newTestPlanBrowser(t, testPlanListing())
+
+	require.Equal(t, 0, d.selected)
+	d.Update(tea.KeyPressMsg{Code: 'j', Mod: tea.ModCtrl})
+	assert.Equal(t, 1, d.selected)
+	d.Update(tea.KeyPressMsg{Code: 'k', Mod: tea.ModCtrl})
+	assert.Equal(t, 0, d.selected)
+}
+
+func TestPlanBrowserResizeUpdatesViewportAndPosition(t *testing.T) {
+	t.Parallel()
+	d := newTestPlanBrowser(t, testPlanListing())
+	d.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
+	row1, col1 := d.Position()
+	vis1 := d.scrollview.VisibleHeight()
+
+	d.Update(tea.WindowSizeMsg{Width: 140, Height: 24})
+	row2, col2 := d.Position()
+	vis2 := d.scrollview.VisibleHeight()
+
+	assert.NotEqual(t, vis1, vis2, "resize should update scrollview visible height")
+	assert.Equal(t, max(1, min(24*70/100, 30)-browserPickerLayout.ListOverhead), vis2)
+	assert.NotEqual(t, [2]int{row1, col1}, [2]int{row2, col2}, "resize should update dialog position")
+}
