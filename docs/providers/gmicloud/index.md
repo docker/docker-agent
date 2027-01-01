@@ -66,6 +66,38 @@ a model. GMI Cloud's
 [LLM API reference](https://docs.gmicloud.ai/inference-engine/api-reference/llm-api-reference)
 lists a default of 2000 for requests without one.
 
+## Thinking
+
+Docker Agent does not apply `thinking_budget` to GLM or DeepSeek models on GMI
+Cloud. The setting, including `none`, is accepted but sends nothing. To set the
+request fields yourself, use
+[`provider_opts.extra_body`](../../configuration/models/index.md#extra-request-body):
+
+```yaml
+models:
+  glm:
+    provider: gmicloud
+    model: zai-org/GLM-5.4
+    provider_opts:
+      extra_body:
+        reasoning_effort: low
+  deepseek:
+    provider: gmicloud
+    model: deepseek-ai/deepseek-v4.1-flash-1214
+    provider_opts:
+      extra_body:
+        thinking:
+          type: disabled
+```
+
+Accepted values differ by model, so check the model page:
+
+- [GLM-5.4](https://docs.gmicloud.ai/model-quickstarts/text/zai-org-glm-5-4):
+  `reasoning_effort` is `low`, `high` or `max`, and thinking cannot be disabled.
+- [DeepSeek V4.1 Flash (1214)](https://docs.gmicloud.ai/model-quickstarts/text/deepseek-ai-deepseek-v4-1-flash-1214):
+  `reasoning_effort` is `low`, `high` or `max`, and
+  `thinking: {type: disabled}` turns thinking off.
+
 ## Available Models
 
 List the models available to your key:
