@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import test from 'node:test';
@@ -256,7 +256,7 @@ test('all modes reject symlink roots, including a trailing separator', async (t)
   await setTime(target, epoch);
   const link = join(base, 'linked-root');
   if (!await makeLink(t, root, link, true)) return;
-  for (const mode of ['mark', 'prune', 'stats']) {
+  for (const mode of ['mark', 'prune', 'prune-mod', 'stats']) {
     for (const path of [link, `${link}${sep}`]) {
       await assert.rejects(run(mode, path, { marker }), /Cache root must be a directory, not a symlink/);
     }
@@ -330,7 +330,7 @@ test('missing roots, regular-file roots, and relative roots fail without creatin
   const { base, marker } = await fixture(t);
   const file = join(base, 'file');
   await writeFile(file, 'not a cache');
-  for (const mode of ['mark', 'prune', 'stats']) {
+  for (const mode of ['mark', 'prune', 'prune-mod', 'stats']) {
     await assert.rejects(run(mode, file, { marker }), /Cache root must be a directory/);
     await assert.rejects(run(mode, join(base, 'missing'), { marker }), { code: 'ENOENT' });
     await assert.rejects(run(mode, '.', { marker }), /absolute path/);
@@ -539,4 +539,205 @@ test('CLI rejects bad arguments with stderr and no stdout', async (t) => {
       return true;
     });
   }
+});
+
+test('prune-mod removes downloaded zip and temporary zip archives while keeping metadata and extracted trees', async (t) => {
+  const { root } = await fixture(t);
+  const vdir = join(root, 'cache', 'download', 'example.com', 'pkg', '@v');
+  const sumdb = join(root, 'cache', 'download', 'sumdb', 'sum.golang.org');
+  const extracted = join(root, 'example.com', 'pkg@v1.0.0', 'testdata');
+  await mkdir(vdir, { recursive: true });
+  await mkdir(sumdb, { recursive: true });
+  await mkdir(extracted, { recursive: true });
+
+  const zipFile = join(vdir, 'v1.0.0.zip');
+  const goTmpZip = join(vdir, 'v1.0.0.zip123456.tmp');
+  const tmpZip = join(vdir, 'v1.0.0.zip.tmp');
+  const keepFiles = [
+    join(vdir, 'v1.0.0.ziphash'),
+    join(vdir, 'v1.0.0.mod'),
+    join(vdir, 'v1.0.0.info'),
+    join(vdir, 'v1.0.0.lock'),
+    join(vdir, 'list'),
+    join(sumdb, 'latest'),
+    join(extracted, 'fixture.zip'),
+  ];
+  await writeFile(zipFile, 'zip-payload');
+  await chmod(zipFile, 0o444);
+  await writeFile(goTmpZip, 'go-tmp-zip');
+  await writeFile(tmpZip, 'tmp-zip');
+  for (const file of keepFiles) {
+    await writeFile(file, 'keep');
+  }
+
+  const pruned = await run('prune-mod', root);
+  assert.equal(pruned.mode, 'prune-mod');
+  assert.equal(pruned.scanned, 9);
+  assert.equal(pruned.removed, 3);
+  assert.equal(pruned.removedBytes, 'zip-payload'.length + 'go-tmp-zip'.length + 'tmp-zip'.length);
+  assert.equal(await exists(zipFile), false);
+  assert.equal(await exists(goTmpZip), false);
+  assert.equal(await exists(tmpZip), false);
+  for (const file of keepFiles) {
+    assert.equal(await readFile(file, 'utf8'), 'keep');
+  }
+
+  const second = await run('prune-mod', root);
+  assert.equal(second.removed, 0);
+  assert.equal(second.removedBytes, 0);
+});
+
+test('prune-mod succeeds cleanly when cache or cache/download does not exist', async (t) => {
+  const { root } = await fixture(t);
+  const noCache = await run('prune-mod', root);
+  assert.deepEqual(noCache, { mode: 'prune-mod', root: await realpath(root), scanned: 0, removed: 0, removedBytes: 0 });
+  await mkdir(join(root, 'cache'));
+  const noDownload = await run('prune-mod', root);
+  assert.deepEqual(noDownload, { mode: 'prune-mod', root: await realpath(root), scanned: 0, removed: 0, removedBytes: 0 });
+});
+
+test('prune-mod rejects symlink cache/download roots and ignores symlinks inside cache/download', async (t) => {
+  const { root, base } = await fixture(t);
+  const outside = join(base, 'outside');
+  await mkdir(outside);
+  const outsideZip = join(outside, 'v1.0.0.zip');
+  await writeFile(outsideZip, 'outside-zip');
+
+  // Symlink at cache/download is rejected.
+  await mkdir(join(root, 'cache'));
+  if (!await makeLink(t, outside, join(root, 'cache', 'download'), true)) return;
+  await assert.rejects(run('prune-mod', root), /Module cache download path must be a directory, not a symlink/);
+  assert.equal(await readFile(outsideZip, 'utf8'), 'outside-zip');
+  await rm(join(root, 'cache', 'download'));
+
+  // Symlink at cache is rejected.
+  await rm(join(root, 'cache'), { recursive: true });
+  if (!await makeLink(t, outside, join(root, 'cache'), true)) return;
+  await assert.rejects(run('prune-mod', root), /Module cache cache path must be a directory, not a symlink/);
+  await rm(join(root, 'cache'));
+
+  // Symlinks inside cache/download are ignored, never followed or unlinked.
+  const download = join(root, 'cache', 'download');
+  await mkdir(download, { recursive: true });
+  const dirLink = join(download, 'linked-dir');
+  const fileLink = join(download, 'linked.zip');
+  if (!await makeLink(t, outside, dirLink, true)) return;
+  if (!await makeLink(t, outsideZip, fileLink)) return;
+
+  const result = await run('prune-mod', root);
+  assert.equal(result.scanned, 0);
+  assert.equal(result.removed, 0);
+  assert.equal(await readFile(outsideZip, 'utf8'), 'outside-zip');
+  assert.equal((await lstat(dirLink)).isSymbolicLink(), true);
+  assert.equal((await lstat(fileLink)).isSymbolicLink(), true);
+});
+
+test('CLI prune-mod emits only JSON without PATH', async (t) => {
+  const { root } = await fixture(t);
+  const vdir = join(root, 'cache', 'download', 'example.com', '@v');
+  await mkdir(vdir, { recursive: true });
+  await writeFile(join(vdir, 'v1.0.0.zip'), 'archive');
+  const { stdout, stderr } = await exec(process.execPath, [script, 'prune-mod', root], {
+    env: { ...process.env, PATH: '' },
+  });
+  assert.equal(stderr, '');
+  assert.equal(stdout.trim().split('\n').length, 1);
+  const result = JSON.parse(stdout);
+  assert.equal(result.mode, 'prune-mod');
+  assert.equal(result.removed, 1);
+  assert.equal(result.removedBytes, 7);
+});
+
+test('action wrappers support mod-path alone, both path and mod-path, and reject empty inputs', async (t) => {
+  const { root, base } = await fixture(t);
+  const modRoot = join(base, 'mod cache');
+  const vdir = join(modRoot, 'cache', 'download', 'example.com', '@v');
+  await mkdir(vdir, { recursive: true });
+  await writeFile(join(vdir, 'v1.0.0.zip'), 'modzip');
+  await writeFile(join(vdir, 'v1.0.0.ziphash'), 'h1:abc');
+
+  // Neither path nor mod-path fails without publishing state.
+  const emptyState = join(base, 'empty.state');
+  await writeFile(emptyState, 'existing=1\n');
+  await assert.rejects(exec(process.execPath, [markScript], {
+    env: { ...process.env, INPUT_PATH: '', 'INPUT_MOD-PATH': '', RUNNER_TEMP: base, GITHUB_STATE: emptyState },
+  }), (error) => {
+    assert.equal(error.code, 1);
+    assert.match(error.stderr, /At least one of path or mod-path must be set/);
+    return true;
+  });
+  assert.equal(await readFile(emptyState, 'utf8'), 'existing=1\n');
+
+  // mod-path alone (matches save: false jobs on main).
+  const modOnlyStateFile = join(base, 'mod-only.state');
+  const markModOnly = await exec(process.execPath, [markScript], {
+    env: { ...process.env, INPUT_PATH: '', 'INPUT_MOD-PATH': modRoot, RUNNER_TEMP: base, GITHUB_STATE: modOnlyStateFile },
+  });
+  assert.equal(markModOnly.stderr, '');
+  assert.equal(markModOnly.stdout, '');
+  const modOnlyState = Object.fromEntries((await readFile(modOnlyStateFile, 'utf8')).trimEnd().split('\n').map((line) => {
+    const sepIndex = line.indexOf('=');
+    return [`STATE_${line.slice(0, sepIndex)}`, line.slice(sepIndex + 1)];
+  }));
+  assert.equal(modOnlyState['STATE_mod-root'], modRoot);
+  assert.equal(modOnlyState['STATE_cache-root'], undefined);
+
+  const pruneModOnly = await pruneAction(modOnlyState);
+  assert.equal(pruneModOnly.mode, 'prune-mod');
+  assert.equal(pruneModOnly.removed, 1);
+  assert.equal(await exists(join(vdir, 'v1.0.0.zip')), false);
+  assert.equal(await readFile(join(vdir, 'v1.0.0.ziphash'), 'utf8'), 'h1:abc');
+
+  // Both path and mod-path together (matches default main jobs).
+  const cold = await entry(root, 'aa1', 'a', 'cold');
+  await writeFile(join(vdir, 'v2.0.0.zip'), 'modzip2');
+  const bothStateFile = join(base, 'both.state');
+  const markBoth = await exec(process.execPath, [markScript], {
+    env: { ...process.env, INPUT_PATH: root, 'INPUT_MOD-PATH': modRoot, RUNNER_TEMP: base, GITHUB_STATE: bothStateFile },
+  });
+  assert.equal(markBoth.stderr, '');
+  assert.equal(JSON.parse(markBoth.stdout).marked, 1);
+  const bothState = Object.fromEntries((await readFile(bothStateFile, 'utf8')).trimEnd().split('\n').map((line) => {
+    const sepIndex = line.indexOf('=');
+    return [`STATE_${line.slice(0, sepIndex)}`, line.slice(sepIndex + 1)];
+  }));
+  assert.equal(bothState['STATE_cache-root'], root);
+  assert.equal(bothState['STATE_mod-root'], modRoot);
+
+  const pruneBoth = await exec(process.execPath, [pruneScript], {
+    env: { ...process.env, ...bothState },
+  });
+  assert.equal(pruneBoth.stderr, '');
+  const results = pruneBoth.stdout.trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(results.length, 2);
+  assert.equal(results[0].mode, 'prune');
+  assert.equal(results[0].removed, 1);
+  assert.equal(results[1].mode, 'prune-mod');
+  assert.equal(results[1].removed, 1);
+  assert.equal(await exists(cold), false);
+  assert.equal(await exists(join(vdir, 'v2.0.0.zip')), false);
+  assert.equal(await exists(bothState.STATE_marker), false);
+});
+
+test('failed mark wrapper with symlink mod-path does not publish state or touch build cache', async (t) => {
+  const { root, base } = await fixture(t);
+  const target = await entry(root, 'aa1');
+  await setTime(target, epoch);
+  const realMod = join(base, 'real-mod');
+  await mkdir(realMod);
+  const linkMod = join(base, 'linked-mod');
+  if (!await makeLink(t, realMod, linkMod, true)) return;
+  const stateFile = join(base, 'action state');
+  await writeFile(stateFile, 'existing=value\n');
+  await assert.rejects(exec(process.execPath, [markScript], {
+    env: { ...process.env, INPUT_PATH: root, 'INPUT_MOD-PATH': linkMod, RUNNER_TEMP: base, GITHUB_STATE: stateFile },
+  }), (error) => {
+    assert.equal(error.code, 1);
+    assert.equal(error.stdout, '');
+    assert.match(error.stderr, /Cache root must be a directory, not a symlink/);
+    return true;
+  });
+  assert.equal(await readFile(stateFile, 'utf8'), 'existing=value\n');
+  assert.equal((await lstat(target)).mtimeMs, epoch);
+  assert.equal((await readdir(base)).some((name) => name.startsWith('go-cache-')), false);
 });

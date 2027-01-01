@@ -1,9 +1,12 @@
 name: Trim Go cache
-description: Remove inherited build-cache entries that this job did not use before saving.
+description: Remove unused build-cache entries and downloaded module zip archives before saving.
 inputs:
   path:
     description: Private GOCACHE directory. No Go processes may run during this action's main or post step.
-    required: true
+    required: false
+  mod-path:
+    description: Private GOMODCACHE directory. Downloaded module zip archives under cache/download are removed before saving.
+    required: false
 runs:
   using: node24
   main: mark.mjs
