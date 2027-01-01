@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	goa2a "github.com/a2aproject/a2a-go/a2a"
-	"github.com/a2aproject/a2a-go/a2asrv"
+	goa2a "github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -109,7 +109,7 @@ func TestBackoffGate_A2ANonRetryableStatusFailsPromptly(t *testing.T) {
 func TestBackoffGate_A2ARecoversAfterBackoffWindow(t *testing.T) {
 	t.Parallel()
 
-	rpcServer := httptest.NewServer(a2asrv.NewJSONRPCHandler(a2asrv.NewHandler(testA2AHandler{})))
+	rpcServer := httptest.NewServer(a2asrv.NewJSONRPCHandler(a2asrv.NewHandler(testV1Executor{})))
 	defer rpcServer.Close()
 
 	var failing atomic.Bool
@@ -123,23 +123,7 @@ func TestBackoffGate_A2ARecoversAfterBackoffWindow(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(goa2a.AgentCard{
-			Name:               "test",
-			Description:        "test",
-			URL:                rpcServer.URL,
-			Version:            "1.0.0",
-			ProtocolVersion:    string(goa2a.Version),
-			PreferredTransport: goa2a.TransportProtocolJSONRPC,
-			Capabilities:       goa2a.AgentCapabilities{Streaming: true},
-			DefaultInputModes:  []string{"text/plain"},
-			DefaultOutputModes: []string{"text/plain"},
-			Skills: []goa2a.AgentSkill{{
-				ID:          "test",
-				Name:        "test",
-				Description: "test",
-				Tags:        []string{"test"},
-			}},
-		})
+		_ = json.NewEncoder(w).Encode(testV1Card(goa2a.NewAgentInterface(rpcServer.URL, goa2a.TransportProtocolJSONRPC)))
 	}))
 	defer cardServer.Close()
 

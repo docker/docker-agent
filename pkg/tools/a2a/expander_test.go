@@ -8,8 +8,8 @@ import (
 	"runtime"
 	"testing"
 
-	goa2a "github.com/a2aproject/a2a-go/a2a"
-	"github.com/a2aproject/a2a-go/a2asrv"
+	goa2a "github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -47,17 +47,13 @@ func TestNilExpander(t *testing.T) {
 
 func TestHeaderExpanderAtStart(t *testing.T) {
 	t.Parallel()
-	server := httptest.NewServer(a2asrv.NewJSONRPCHandler(a2asrv.NewHandler(testA2AHandler{})))
+	server := httptest.NewServer(a2asrv.NewJSONRPCHandler(a2asrv.NewHandler(testV1Executor{})))
 	t.Cleanup(server.Close)
 	expander := &recordingHeaderExpander{}
 	cardServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Empty(t, r.Header.Get("Authorization"))
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(goa2a.AgentCard{
-			Name: "test", URL: server.URL, Version: "1.0.0", ProtocolVersion: string(goa2a.Version),
-			PreferredTransport: goa2a.TransportProtocolJSONRPC, Capabilities: goa2a.AgentCapabilities{Streaming: true},
-			DefaultInputModes: []string{"text/plain"}, DefaultOutputModes: []string{"text/plain"},
-		})
+		_ = json.NewEncoder(w).Encode(testV1Card(goa2a.NewAgentInterface(server.URL, goa2a.TransportProtocolJSONRPC)))
 	}))
 	t.Cleanup(cardServer.Close)
 	tool := NewToolset("test", cardServer.URL, map[string]string{"Authorization": "template"}, WithExpander(expander), WithAllowPrivateIPs(true))

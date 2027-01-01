@@ -2,14 +2,12 @@ package a2a
 
 import (
 	"context"
-	"encoding/json"
-	"net/http"
+	"iter"
 	"net/http/httptest"
 	"testing"
 
-	goa2a "github.com/a2aproject/a2a-go/a2a"
-	"github.com/a2aproject/a2a-go/a2asrv"
-	"github.com/a2aproject/a2a-go/a2asrv/eventqueue"
+	goa2a "github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2asrv"
 
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -27,29 +25,12 @@ func TestToolSetRejectsPrivateIPForAgentCard(t *testing.T) {
 func TestToolSetStreamingWithAllowPrivateIPs(t *testing.T) {
 	t.Parallel()
 
-	server := httptest.NewServer(a2asrv.NewJSONRPCHandler(a2asrv.NewHandler(testA2AHandler{})))
+	server := httptest.NewServer(a2asrv.NewJSONRPCHandler(a2asrv.NewHandler(testV1Executor{})))
 	t.Cleanup(server.Close)
 
-	cardServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(goa2a.AgentCard{
-			Name:               "test",
-			Description:        "test",
-			URL:                server.URL,
-			Version:            "1.0.0",
-			ProtocolVersion:    string(goa2a.Version),
-			PreferredTransport: goa2a.TransportProtocolJSONRPC,
-			Capabilities:       goa2a.AgentCapabilities{Streaming: true},
-			DefaultInputModes:  []string{"text/plain"},
-			DefaultOutputModes: []string{"text/plain"},
-			Skills: []goa2a.AgentSkill{{
-				ID:          "test",
-				Name:        "test",
-				Description: "test",
-				Tags:        []string{"test"},
-			}},
-		})
-	}))
+	cardServer := httptest.NewServer(a2asrv.NewStaticAgentCardHandler(
+		testV1Card(goa2a.NewAgentInterface(server.URL, goa2a.TransportProtocolJSONRPC)),
+	))
 	t.Cleanup(cardServer.Close)
 
 	toolSet := NewToolset("test", cardServer.URL, nil, WithAllowPrivateIPs(true))
@@ -75,42 +56,15 @@ func TestToolSetStreamingWithAllowPrivateIPs(t *testing.T) {
 	}
 }
 
-type testA2AHandler struct{}
-
-func (testA2AHandler) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, queue eventqueue.Queue) error {
-	return queue.Write(ctx, goa2a.NewMessageForTask(goa2a.MessageRoleAgent, reqCtx, goa2a.TextPart{Text: "ok"}))
-}
-
-func (testA2AHandler) Cancel(context.Context, *a2asrv.RequestContext, eventqueue.Queue) error {
-	return nil
-}
-
 func TestToolSetEmptyStreamReturnsError(t *testing.T) {
 	t.Parallel()
 
 	server := httptest.NewServer(a2asrv.NewJSONRPCHandler(a2asrv.NewHandler(testEmptyA2AHandler{})))
 	t.Cleanup(server.Close)
 
-	cardServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(goa2a.AgentCard{
-			Name:               "test",
-			Description:        "test",
-			URL:                server.URL,
-			Version:            "1.0.0",
-			ProtocolVersion:    string(goa2a.Version),
-			PreferredTransport: goa2a.TransportProtocolJSONRPC,
-			Capabilities:       goa2a.AgentCapabilities{Streaming: true},
-			DefaultInputModes:  []string{"text/plain"},
-			DefaultOutputModes: []string{"text/plain"},
-			Skills: []goa2a.AgentSkill{{
-				ID:          "test",
-				Name:        "test",
-				Description: "test",
-				Tags:        []string{"test"},
-			}},
-		})
-	}))
+	cardServer := httptest.NewServer(a2asrv.NewStaticAgentCardHandler(
+		testV1Card(goa2a.NewAgentInterface(server.URL, goa2a.TransportProtocolJSONRPC)),
+	))
 	t.Cleanup(cardServer.Close)
 
 	toolSet := NewToolset("test", cardServer.URL, nil, WithAllowPrivateIPs(true))
@@ -138,12 +92,14 @@ func TestToolSetEmptyStreamReturnsError(t *testing.T) {
 
 type testEmptyA2AHandler struct{}
 
-func (testEmptyA2AHandler) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, queue eventqueue.Queue) error {
-	// Write a message with empty text so the HTTP stream closes cleanly.
-	// extractText will return "", causing the handler to return ResultError("No response from agent").
-	return queue.Write(ctx, goa2a.NewMessageForTask(goa2a.MessageRoleAgent, reqCtx, goa2a.TextPart{Text: ""}))
+func (testEmptyA2AHandler) Execute(_ context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[goa2a.Event, error] {
+	return func(yield func(goa2a.Event, error) bool) {
+		// Write a message with empty text so the HTTP stream closes cleanly.
+		// extractText will return "", causing the handler to return ResultError("No response from agent").
+		yield(goa2a.NewMessageForTask(goa2a.MessageRoleAgent, execCtx, goa2a.NewTextPart("")), nil)
+	}
 }
 
-func (testEmptyA2AHandler) Cancel(context.Context, *a2asrv.RequestContext, eventqueue.Queue) error {
-	return nil
+func (testEmptyA2AHandler) Cancel(context.Context, *a2asrv.ExecutorContext) iter.Seq2[goa2a.Event, error] {
+	return func(func(goa2a.Event, error) bool) {}
 }

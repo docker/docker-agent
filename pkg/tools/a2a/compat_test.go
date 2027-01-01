@@ -10,7 +10,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	goa2asrv "github.com/a2aproject/a2a-go/a2asrv"
 	a2av1 "github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2acompat/a2av0"
 	a2asrvv1 "github.com/a2aproject/a2a-go/v2/a2asrv"
@@ -182,7 +181,7 @@ func serveAgent(t *testing.T, cardJSON func(serverURL string) string) string {
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	mux.Handle("/invoke", goa2asrv.NewJSONRPCHandler(goa2asrv.NewHandler(testA2AHandler{})))
+	mux.Handle("/invoke", a2av0.NewJSONRPCHandler(a2asrvv1.NewHandler(testV1Executor{})))
 	mux.HandleFunc(a2asrvv1.WellKnownAgentCardPath, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, cardJSON(server.URL))
