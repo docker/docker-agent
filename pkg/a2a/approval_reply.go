@@ -31,7 +31,15 @@ func (i *approvalInterceptor) Before(ctx context.Context, callCtx *a2asrv.CallCo
 		return context.WithValue(ctx, cancelTaskIDKey{}, cancelReq.ID), nil, nil
 	}
 	sendReq, ok := req.Payload.(*a2a.SendMessageRequest)
-	if !ok || sendReq.Message == nil || !i.approvals.toolApproval() {
+	if !ok || sendReq == nil || sendReq.Message == nil {
+		return ctx, nil, nil
+	}
+	// a2a-go decodes a JSON null part as a nil *Part, which ADK's converters
+	// dereference.
+	if slices.Contains(sendReq.Message.Parts, nil) {
+		return ctx, nil, invalidReply("message parts must not be null")
+	}
+	if !i.approvals.toolApproval() {
 		return ctx, nil, nil
 	}
 	ext := toolApprovalExtension()
