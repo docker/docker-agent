@@ -62,6 +62,10 @@ CREATE INDEX IF NOT EXISTS a2a_tasks_owner_updated ON a2a_tasks (owner, updated_
 // dbFile is the database New opens inside its directory.
 const dbFile = "a2a.db"
 
+// maxPushConfigsPerTask matches a2a-go's in-memory push store cap to prevent
+// unbounded storage growth and webhook fan-out amplification.
+const maxPushConfigsPerTask = 50
+
 // DirFor returns the store directory for a session database, so servers using
 // different session databases in the same directory never share tasks.
 func DirFor(sessionDB string) string {
@@ -205,7 +209,7 @@ func validateConfig(config *a2a.PushConfig) error {
 // callbacks. It returns a copy of the stored configuration.
 func (s *Store) Save(ctx context.Context, taskID a2a.TaskID, config *a2a.PushConfig) (*a2a.PushConfig, error) {
 	if err := validateConfig(config); err != nil {
-		return nil, fmt.Errorf("%w: %w", a2a.ErrInvalidParams, err)
+		return nil, a2a.NewError(a2a.ErrInvalidParams, err.Error())
 	}
 
 	saved := *config
@@ -222,7 +226,12 @@ func (s *Store) Save(ctx context.Context, taskID a2a.TaskID, config *a2a.PushCon
 
 	const upsert = `
 INSERT INTO a2a_push_configs (task_id, config_id, url, token, tenant, auth_scheme, auth_credentials)
-VALUES (?, ?, ?, ?, ?, ?, ?)
+SELECT ?, ?, ?, ?, ?, ?, ?
+WHERE EXISTS (
+	SELECT 1 FROM a2a_push_configs WHERE task_id = ? AND config_id = ?
+) OR (
+	SELECT COUNT(*) FROM a2a_push_configs WHERE task_id = ?
+) < ?
 ON CONFLICT(task_id, config_id) DO UPDATE SET
 	url = excluded.url,
 	token = excluded.token,
@@ -230,10 +239,20 @@ ON CONFLICT(task_id, config_id) DO UPDATE SET
 	auth_scheme = excluded.auth_scheme,
 	auth_credentials = excluded.auth_credentials;`
 
-	if _, err := s.db.ExecContext(ctx, upsert,
+	res, err := s.db.ExecContext(ctx, upsert,
 		string(taskID), saved.ID, saved.URL, saved.Token, saved.Tenant, scheme, credentials,
-	); err != nil {
+		string(taskID), saved.ID,
+		string(taskID), maxPushConfigsPerTask,
+	)
+	if err != nil {
 		return nil, fmt.Errorf("failed to save push config: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("failed to save push config: %w", err)
+	}
+	if n == 0 {
+		return nil, a2a.NewError(a2a.ErrInvalidParams, fmt.Sprintf("task %s already has the maximum number of push notification configs (%d)", taskID, maxPushConfigsPerTask))
 	}
 
 	return scanCopy(&saved), nil
