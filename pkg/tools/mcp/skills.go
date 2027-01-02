@@ -57,16 +57,14 @@ const (
 // listing cache, and a size-bounded verified in-memory content cache, composing
 // skillRPC with validatedSkill. All state is cleared on session close/reconnect.
 type skillClient struct {
-	mu           sync.Mutex
-	held         map[heldSkillKey]*heldSkill
-	cache        map[skillCacheKey]cachedSkillContent
-	cacheOrder   []skillCacheKey
-	cacheBytes   int64
-	listCached   []skills.MCPSkillSummary
-	listCachedAt time.Time
-	listTTL      time.Duration
-	hasListCache bool
-	now          func() time.Time
+	mu            sync.Mutex
+	held          map[heldSkillKey]*heldSkill
+	cache         map[skillCacheKey]cachedSkillContent
+	cacheOrder    []skillCacheKey
+	cacheBytes    int64
+	listCached    []skills.MCPSkillSummary
+	listExpiresAt time.Time
+	now           func() time.Time
 }
 
 func newSkillClient(client *gomcp.Client) (*skillClient, error) {
@@ -80,6 +78,19 @@ func newSkillClient(client *gomcp.Client) (*skillClient, error) {
 	}, nil
 }
 
+func (c *skillClient) clock() func() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.now != nil {
+		return c.now
+	}
+	return time.Now
+}
+
+func (c *skillClient) currentTime() time.Time {
+	return c.clock()()
+}
+
 func (c *skillClient) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -88,22 +99,24 @@ func (c *skillClient) reset() {
 	c.cacheOrder = nil
 	c.cacheBytes = 0
 	c.listCached = nil
-	c.listCachedAt = time.Time{}
-	c.listTTL = 0
-	c.hasListCache = false
+	c.listExpiresAt = time.Time{}
+}
+
+func (c *skillClient) cachedList(now time.Time) ([]skills.MCPSkillSummary, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.listExpiresAt.IsZero() && now.Before(c.listExpiresAt) {
+		return slices.Clone(c.listCached), true
+	}
+	return nil, false
 }
 
 func (c *skillClient) listSkills(ctx context.Context, rpc skillRPC) ([]skills.MCPSkillSummary, error) {
-	now := c.now()
-	c.mu.Lock()
-	if c.hasListCache && c.listTTL > 0 && now.Sub(c.listCachedAt) < c.listTTL {
-		out := slices.Clone(c.listCached)
-		c.mu.Unlock()
-		return out, nil
+	if cached, ok := c.cachedList(c.currentTime()); ok {
+		return cached, nil
 	}
-	c.mu.Unlock()
 
-	entries, ttl, err := rpc.listSkills(ctx)
+	entries, expiresAt, err := rpc.listSkills(ctx, c.currentTime)
 	if err != nil {
 		return nil, err
 	}
@@ -117,17 +130,15 @@ func (c *skillClient) listSkills(ctx context.Context, rpc skillRPC) ([]skills.MC
 		summaries = append(summaries, validated.summary())
 	}
 
+	storedAt := c.currentTime()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if ttl > 0 {
+	if !expiresAt.IsZero() && storedAt.Before(expiresAt) {
 		c.listCached = slices.Clone(summaries)
-		c.listCachedAt = c.now()
-		c.listTTL = min(ttl, maxSkillListCacheTTL)
-		c.hasListCache = true
+		c.listExpiresAt = expiresAt
 	} else {
 		c.listCached = nil
-		c.hasListCache = false
-		c.listTTL = 0
+		c.listExpiresAt = time.Time{}
 	}
 
 	return summaries, nil
