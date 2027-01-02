@@ -15,11 +15,28 @@ type Source struct {
 	Provider Provider
 }
 
+// SourceOption customizes the default secret source chain.
+type SourceOption func([]Source) []Source
+
+// WithStoredChatGPTLogin swaps the chatgpt-login source for one that serves
+// the stored login as saved, without refreshing an expiring token or
+// rewriting the credentials file.
+func WithStoredChatGPTLogin() SourceOption {
+	return func(sources []Source) []Source {
+		for i := range sources {
+			if sources[i].Name == chatGPTLoginSourceName {
+				sources[i].Provider = NewStoredChatGPTLoginProvider()
+			}
+		}
+		return sources
+	}
+}
+
 // DefaultSources returns the ordered, labeled secret sources that make up the
 // default provider chain: OS env, run secrets, the docker agent env file
-// (<config dir>/.env, when present), credential helper (if configured),
-// and Docker Desktop. Lookup precedence is the slice order.
-func DefaultSources() []Source {
+// (<config dir>/.env, when present), the ChatGPT login, credential helper (if
+// configured), and Docker Desktop. Lookup precedence is the slice order.
+func DefaultSources(opts ...SourceOption) []Source {
 	var sources []Source
 
 	sources = append(sources,
@@ -40,7 +57,7 @@ func DefaultSources() []Source {
 	// The ChatGPT account login (created by the `docker agent setup` sign-in)
 	// serves the virtual CHATGPT_OAUTH_TOKEN variable. It sits after the
 	// explicit sources so a user-supplied value always wins.
-	sources = append(sources, Source{Name: "chatgpt-login", Provider: NewChatGPTLoginProvider()})
+	sources = append(sources, Source{Name: chatGPTLoginSourceName, Provider: NewChatGPTLoginProvider()})
 
 	// Add credential helper provider if configured. A broken user config is
 	// only logged: the rest of the source chain must keep working.
@@ -56,6 +73,9 @@ func DefaultSources() []Source {
 	// Docker Desktop provider comes after credential helper
 	sources = append(sources, Source{Name: "docker-desktop", Provider: NewDockerDesktopProvider()})
 
+	for _, opt := range opts {
+		sources = opt(sources)
+	}
 	return sources
 }
 

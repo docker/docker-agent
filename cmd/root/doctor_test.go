@@ -5,10 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/docker/cli/cli"
 	"github.com/stretchr/testify/assert"
@@ -1016,6 +1021,54 @@ agents:
 			assert.NotContains(t, output, "private-secret")
 		})
 	}
+}
+
+func TestDoctorCommand_DoesNotRefreshStoredChatGPTLogin(t *testing.T) {
+	// Not parallel: swaps the OAuth issuer to count refresh requests and
+	// overrides the credentials path.
+	home := t.TempDir()
+	isolateRootState(t, home)
+	t.Setenv("TELEMETRY_ENABLED", "true")
+
+	var refreshes atomic.Int32
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/token" {
+			refreshes.Add(1)
+		}
+		http.Error(w, "unexpected token request", http.StatusInternalServerError)
+	}))
+	t.Cleanup(issuer.Close)
+	t.Cleanup(chatgpt.SetAuthBaseURLForTests(issuer.URL))
+
+	credsPath := filepath.Join(home, "chatgpt-auth.json")
+	expiring := fmt.Sprintf(`{"access_token":"stored-access-token","refresh_token":"stored-refresh-token","expires_at":%q}`,
+		time.Now().Add(time.Minute).UTC().Format(time.RFC3339))
+	require.NoError(t, os.WriteFile(credsPath, []byte(expiring), 0o600))
+	t.Cleanup(chatgpt.SetCredentialsPathForTests(credsPath))
+	before, err := os.ReadFile(credsPath)
+	require.NoError(t, err)
+
+	stdout, err := runRootCommandWithOutput(t, "doctor", "--json")
+	require.NoError(t, err, stdout)
+
+	var report doctorReport
+	require.NoError(t, json.Unmarshal([]byte(stdout), &report))
+	var found *doctorProviderStatus
+	for i := range report.Providers {
+		if report.Providers[i].Provider == chatgpt.ProviderName {
+			found = &report.Providers[i]
+		}
+	}
+	require.NotNil(t, found)
+	assert.True(t, found.Found, "the stored login must supply the provider credential")
+	assert.Equal(t, "chatgpt-login", found.Source)
+	assert.Equal(t, "chatgpt", report.AutoModel.Provider, "the model check must use the stored login too")
+	assert.True(t, report.AutoModel.Usable)
+
+	assert.Zero(t, refreshes.Load(), "doctor must not refresh a stored login nearing expiry")
+	after, err := os.ReadFile(credsPath)
+	require.NoError(t, err)
+	assert.Equal(t, before, after, "doctor must leave the credentials file unchanged")
 }
 
 func TestDoctorEvaluatorGatewayCredentials(t *testing.T) {

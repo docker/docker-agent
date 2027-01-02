@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -35,6 +36,29 @@ type tokenResponse struct {
 // Test seam (nil in production) fired after refreshCredentials succeeds and
 // immediately before saveIfUnchanged persists the refreshed credentials.
 var onBeforePersistRefresh func()
+
+// SetAuthBaseURLForTests points the OAuth issuer at url and returns a restore
+// function, so tests can observe token requests without the network.
+func SetAuthBaseURLForTests(url string) (restore func()) {
+	if !testing.Testing() {
+		panic("SetAuthBaseURLForTests called outside of tests")
+	}
+	old := authBaseURL
+	authBaseURL = url
+	return func() { authBaseURL = old }
+}
+
+// StoredAccessToken returns the stored access token exactly as saved, without
+// refreshing it even when it is expired or close to expiry and without writing
+// the credentials file. Diagnostics that must leave stored credentials
+// untouched use it instead of [AccessToken].
+func StoredAccessToken() (string, error) {
+	creds, _, err := loadWithRaw()
+	if err != nil {
+		return "", err
+	}
+	return creds.AccessToken, nil
+}
 
 // AccessToken returns a valid access token for the ChatGPT Codex backend,
 // transparently refreshing (and persisting) it when it is expired or close

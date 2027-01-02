@@ -15,13 +15,29 @@ import (
 // provider itself) treat the browser login exactly like an API key, while
 // still allowing an explicit CHATGPT_OAUTH_TOKEN from an earlier source
 // (e.g. the OS environment) to win.
-type chatGPTLoginProvider struct{}
+// chatGPTLoginSourceName labels the stored-login source in the default chain
+// so diagnostics can report where the credential came from.
+const chatGPTLoginSourceName = "chatgpt-login"
+
+type chatGPTLoginProvider struct {
+	token func(context.Context) (string, error)
+}
 
 // NewChatGPTLoginProvider returns the provider serving CHATGPT_OAUTH_TOKEN
 // from the stored ChatGPT account login. The access token is refreshed
 // transparently when it is close to expiry.
 func NewChatGPTLoginProvider() Provider {
-	return chatGPTLoginProvider{}
+	return chatGPTLoginProvider{token: chatgpt.AccessToken}
+}
+
+// NewStoredChatGPTLoginProvider returns the provider serving
+// CHATGPT_OAUTH_TOKEN from the stored login exactly as saved: it never
+// refreshes an expiring token nor rewrites the credentials file. Diagnostics
+// that must leave stored credentials untouched use it.
+func NewStoredChatGPTLoginProvider() Provider {
+	return chatGPTLoginProvider{token: func(context.Context) (string, error) {
+		return chatgpt.StoredAccessToken()
+	}}
 }
 
 type (
@@ -46,11 +62,11 @@ func GetExplicitCredential(ctx context.Context, env Provider, name string) bool 
 	return value != ""
 }
 
-func (chatGPTLoginProvider) Get(ctx context.Context, name string) (string, bool) {
+func (p chatGPTLoginProvider) Get(ctx context.Context, name string) (string, bool) {
 	if name != chatgpt.TokenEnvVar || credentialPresenceOnly(ctx) || ctx.Value(skipChatGPTLoginKey{}) != nil {
 		return "", false
 	}
-	token, err := chatgpt.AccessToken(ctx)
+	token, err := p.token(ctx)
 	if err != nil {
 		if !errors.Is(err, chatgpt.ErrNotLoggedIn) {
 			slog.DebugContext(ctx, "ChatGPT login could not supply an access token", "error", err)

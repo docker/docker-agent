@@ -509,8 +509,9 @@ func claudeHarnessIssue(ref string, status codingharness.ClaudeCLIStatus) string
 
 // secretSources returns the labeled secret sources in the same precedence
 // order as the run-time env provider chain: --env-from-file first, then the
-// default chain. EnvFiles were already made absolute and validated by the
-// gateway-flags pre-run.
+// default chain. The stored ChatGPT login is read as-is: diagnosing must not
+// refresh an expiring token or rewrite the credentials file. EnvFiles were
+// already made absolute and validated by the gateway-flags pre-run.
 func (f *doctorFlags) secretSources() ([]environment.Source, error) {
 	if f.sourcesForTests != nil {
 		return f.sourcesForTests, nil
@@ -525,7 +526,7 @@ func (f *doctorFlags) secretSources() ([]environment.Source, error) {
 		sources = append(sources, environment.Source{Name: "env-file", Provider: envFiles})
 	}
 
-	return append(sources, environment.DefaultSources()...), nil
+	return append(sources, environment.DefaultSources(environment.WithStoredChatGPTLogin())...), nil
 }
 
 func (f *doctorFlags) listDMRModels(ctx context.Context) ([]string, error) {
