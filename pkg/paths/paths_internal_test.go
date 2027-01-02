@@ -500,6 +500,46 @@ func TestIgnoredConfigYAMLAfterDisambiguationWarns(t *testing.T) {
 	assert.Contains(t, warnings[0], filepath.Join(base, "cagent", "config"))
 }
 
+func TestIgnoredConfigYAMLWarningStopsOnceNewDirHasConfig(t *testing.T) {
+	tests := []struct {
+		name        string
+		oldFile     bool
+		newFile     bool
+		wantWarning bool
+	}{
+		{"old base only", true, false, true},
+		{"present in both", true, true, false},
+		{"new directory only", false, true, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			freshInstall(t, runtime.GOOS)
+			base := t.TempDir()
+			t.Setenv("XDG_CONFIG_HOME", base)
+			t.Setenv("XDG_DATA_HOME", base)
+
+			ignored := filepath.Join(base, "cagent", "config.yaml")
+			config := filepath.Join(base, "cagent", "config", "config.yaml")
+			for path, present := range map[string]bool{ignored: tt.oldFile, config: tt.newFile} {
+				if !present {
+					continue
+				}
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+				require.NoError(t, os.WriteFile(path, []byte("settings: {}\n"), 0o600))
+			}
+
+			warnings := ensureRoots(t)
+			if !tt.wantWarning {
+				assert.Empty(t, warnings)
+				return
+			}
+			require.Len(t, warnings, 1)
+			assert.Contains(t, warnings[0], ignored)
+			assert.Contains(t, warnings[0], filepath.Dir(config))
+		})
+	}
+}
+
 func TestXDGConfigCannotContainNativeData(t *testing.T) {
 	home := freshInstall(t, "darwin")
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "Library", "Application Support"))

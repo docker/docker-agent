@@ -155,19 +155,27 @@ func EnsureRoots() (warnings []string, err error) {
 
 // ignoredConfigWarning reports an existing config.yaml left behind when the
 // config root moved into a "config" subdirectory to stay clear of the data
-// root, instead of being read from the shared base.
+// root, instead of being read from the shared base. It stays silent once the
+// resolved config directory has a config.yaml of its own.
 func ignoredConfigWarning() string {
 	base := xdgOr("XDG_CONFIG_HOME", nativeConfigDir)
-	target := xdgConfigDir()
+	target := GetConfigDir()
 	if base == target {
 		return ""
 	}
+	if hasConfigYAML(target) {
+		return ""
+	}
 	ignored := filepath.Join(base, "config.yaml")
-	info, err := os.Stat(ignored)
-	if err != nil || !info.Mode().IsRegular() {
+	if !hasConfigYAML(base) {
 		return ""
 	}
 	return fmt.Sprintf("%s is ignored: the config directory resolves to %s", ignored, target)
+}
+
+func hasConfigYAML(dir string) bool {
+	info, err := os.Stat(filepath.Join(dir, "config.yaml"))
+	return err == nil && info.Mode().IsRegular()
 }
 
 // ResetRootsForTesting forgets the decisions made by [EnsureRoots].
