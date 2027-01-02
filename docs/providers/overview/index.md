@@ -84,6 +84,7 @@ Use this table to find a built-in provider's config key and authentication metho
 | [NiceAI](../niceai/index.md) | `niceai` | `NICEAI_API_KEY` |
 | [Nodecode](../nodecode/index.md) | `nodecode` | `NODECODE_API_KEY` |
 | [NVIDIA NIM](../nvidia/index.md) | `nvidia` | `NVIDIA_API_KEY` |
+| [OakLM](../oaklm/index.md) | `oaklm` | `OAKLM_API_KEY` |
 | [Obscurify.ai](../obscurify/index.md) | `obscurify` | `OBSCURIFY_API_KEY` |
 | [Ollama](../local/index.md) | `ollama` | None (local) |
 | [OpenCode Go](../opencode-go/index.md) | `opencode-go` | `OPENCODE_API_KEY` |
