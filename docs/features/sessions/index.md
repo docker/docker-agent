@@ -12,7 +12,7 @@ _How Docker Agent stores conversations, resumes them across runs, and tracks the
 
 Every `docker agent run` creates or resumes a **session**: the record of a conversation, including every message, tool call, sub-agent run, and cost. Sessions are what makes `/undo`, `/sessions`, `--session <id>`, and cost tracking possible — the agent itself is stateless between runs, but the session is not.
 
-A session is only persisted to disk once it has content (the first message added), so a run you cancel before sending anything never leaves an empty session behind.
+An untitled session is only persisted to disk once it has content (the first message added), so a run you cancel before sending anything never leaves an empty session behind. Passing an explicit `--title` (or setting one with `/title`) persists the session immediately so the title is preserved even before the first message.
 
 > [!NOTE]
 > Reopening a session restores conversation history. To also recover execution

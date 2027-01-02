@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/docker/docker-agent/pkg/config"
@@ -205,6 +206,7 @@ func (b *remoteBackend) CreateSession(ctx context.Context, _ *teamloader.LoadRes
 	sessTemplate := session.New(
 		session.WithToolsApproved(req.ToolsApproved),
 		session.WithSafetyPolicy(req.SafetyPolicy),
+		session.WithTitle(strings.TrimSpace(req.Title)),
 		// WorkingDir is intentionally not sent: the client checkout is not the
 		// remote server's workspace. The server establishes its own workspace
 		// provenance for the session it creates (see server.SessionManager).

@@ -87,6 +87,7 @@ type runExecFlags struct {
 	runConfig         config.RuntimeConfig
 	sessionDB         string
 	sessionID         string
+	title             string
 	recordPath        string
 	fakeResponses     string
 	fakeStreamDelay   int
@@ -214,6 +215,7 @@ func addRunOrExecFlags(cmd *cobra.Command, flags *runExecFlags) {
 	cmd.PersistentFlags().StringVar(&flags.remoteAuthToken, "remote-auth-token", "", "Bearer token for --remote (defaults to DOCKER_AGENT_REMOTE_AUTH_TOKEN)")
 	cmd.PersistentFlags().StringVarP(&flags.sessionDB, "session-db", "s", "", "Path to the session database (default: <data-dir>/session.db)")
 	cmd.PersistentFlags().StringVar(&flags.sessionID, "session", "", "Continue from a previous session by ID or relative offset (e.g., -1 for last session). An explicit ID that does not exist yet is created with that ID.")
+	cmd.PersistentFlags().StringVar(&flags.title, "title", "", "Set an explicit title for the session")
 	cmd.PersistentFlags().StringVar(&flags.resumeInstanceID, "resume-instance", "", "Resume a previously reported interactive terminal instance by ID")
 	cmd.PersistentFlags().StringVar(&flags.fakeResponses, "fake", "", "Replay AI responses from cassette file (for testing)")
 	cmd.PersistentFlags().IntVar(&flags.fakeStreamDelay, "fake-stream", 0, "Simulate streaming with delay in ms between chunks (default 15ms if no value given)")
@@ -339,6 +341,9 @@ func (f *runExecFlags) runRunCommand(cmd *cobra.Command, args []string) (command
 	}
 
 	useTUI := !f.exec && (f.forceTUI || isatty.IsTerminal(os.Stdout.Fd()))
+	if !useTUI && f.sessionReadOnly {
+		return errors.New("--session-read-only cannot be used with --exec: there is nothing to display without a TUI")
+	}
 	f.leanChanged = cmd.Flags().Changed("lean")
 
 	if f.resumeInstanceID != "" {
@@ -446,6 +451,9 @@ func (f *runExecFlags) runRunCommand(cmd *cobra.Command, args []string) (command
 }
 
 func (f *runExecFlags) runOrExec(ctx context.Context, out *cli.Printer, args []string, useTUI bool) error {
+	if !useTUI && f.sessionReadOnly {
+		return errors.New("--session-read-only cannot be used with --exec: there is nothing to display without a TUI")
+	}
 	statusOut := out
 	if f.last {
 		statusOut = f.diagnostics
@@ -1160,9 +1168,14 @@ func (f *runExecFlags) createLocalRuntimeAndSession(ctx context.Context, loadRes
 		}
 	} else {
 		sess = session.New(f.buildSessionOpts(agt, t, req)...)
-		// Session is stored lazily on first UpdateSession call (when content is added)
-		// This avoids creating empty sessions in the database
+		// Untitled sessions stay lazy until first content is added.
 		slog.DebugContext(ctx, "Using local runtime", "agent", agentName)
+	}
+
+	if title := strings.TrimSpace(req.Title); title != "" {
+		if err := localRt.UpdateSessionTitle(ctx, sess, title); err != nil {
+			return nil, nil, fmt.Errorf("updating session title: %w", err)
+		}
 	}
 
 	return localRt, sess, nil
@@ -1233,8 +1246,8 @@ func readInitialMessage(args []string) (*string, error) {
 // the run command's positional arguments, used to detect an initial message.
 func (f *runExecFlags) tuiOpts(args []string) []tui.Option {
 	var opts []tui.Option
-	// Keep saved tabs from replacing an explicit --session or a new worktree checkout.
-	if f.sessionID != "" || f.worktree || f.worktreePR != "" {
+	// Keep saved tabs from replacing an explicit --session, --title, or a new worktree checkout.
+	if f.sessionID != "" || strings.TrimSpace(f.title) != "" || f.worktree || f.worktreePR != "" {
 		opts = append(opts, tui.WithExplicitSession())
 	}
 	if f.lean {
@@ -1381,6 +1394,7 @@ func (f *runExecFlags) buildSessionOpts(agt *agent.Agent, t *team.Team, req runt
 		session.WithSafetyPolicy(effectiveNewSessionSafety(req, agt, t)),
 		session.WithHideToolResults(req.HideToolResults),
 		session.WithWorkingDir(req.WorkingDir),
+		session.WithTitle(strings.TrimSpace(req.Title)),
 	}
 }
 
@@ -1503,6 +1517,7 @@ func (f *runExecFlags) createSessionSpawner(agentSource config.Source, sessStore
 		// Create a new session
 		spawnReq := f.createSessionRequest(workingDir)
 		spawnReq.AgentName = agt.Name()
+		spawnReq.Title = ""
 		newSess := session.New(f.buildSessionOpts(agt, t, spawnReq)...)
 
 		// Create the app
