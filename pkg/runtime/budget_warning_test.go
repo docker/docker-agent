@@ -640,12 +640,12 @@ func TestPendingBudgetWarningPartialHandoffRetainsUnsentSuffix(t *testing.T) {
 			return &WarningEvent{SessionID: sess.ID, BudgetWarningID: id, budgetWarning: true}
 		}
 		first, second, concurrent := warning("first"), warning("second"), warning("concurrent")
-		budget := &budgetSet{
+		budget := &budgetSet{budgetWarningQueue: &budgetWarningQueue{
 			warnings:             configuredBudgetWarnings(),
 			localWarningDelivery: make(chan struct{}, 1),
 			postWarningDelivery:  make(chan struct{}, 1),
 			pendingWarnings:      []*WarningEvent{first, second},
-		}
+		}}
 		rt := &LocalRuntime{budget: budget}
 		ctx := WithBudgetWarningMirrors(t.Context())
 		buffer := make(chan Event, 1)

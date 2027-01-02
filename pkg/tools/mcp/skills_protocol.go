@@ -167,38 +167,49 @@ func (r skillRPC) safeError(err error) error {
 	return err
 }
 
-func (r skillRPC) listSkills(ctx context.Context) ([]skillEntry, time.Duration, error) {
+func clampSkillListTTL(ttlMs int64) time.Duration {
+	if ttlMs <= 0 {
+		return 0
+	}
+	return time.Duration(min(ttlMs, maxSkillListCacheTTL.Milliseconds())) * time.Millisecond
+}
+
+func (r skillRPC) listSkills(ctx context.Context, now func() time.Time) ([]skillEntry, time.Time, error) {
+	if now == nil {
+		now = time.Now
+	}
 	var all []skillEntry
 	var cursor *string
-	var minTTL time.Duration
-	hasTTL := false
-	allPublic := true
+	var expiresAt time.Time
+	cacheable := true
 	seen := make(map[string]bool)
 	for {
 		result, err := gomcp.CallCustomMethod[*skillListParams, *skillListResult](ctx, r.session, "skills/list", &skillListParams{Cursor: cursor})
 		if err != nil {
-			return nil, 0, r.safeError(err)
+			return nil, time.Time{}, r.safeError(err)
 		}
-		if result.CacheScope != "public" {
-			allPublic = false
-		}
-		pageTTL := max(time.Duration(result.TTLMs)*time.Millisecond, 0)
-		if !hasTTL || pageTTL < minTTL {
-			minTTL = pageTTL
-			hasTTL = true
+		receivedAt := now()
+		pageTTL := clampSkillListTTL(result.TTLMs)
+		if result.CacheScope != "public" || pageTTL <= 0 {
+			cacheable = false
+		} else if cacheable {
+			pageExpiresAt := receivedAt.Add(pageTTL)
+			if expiresAt.IsZero() || pageExpiresAt.Before(expiresAt) {
+				expiresAt = pageExpiresAt
+			}
 		}
 		all = append(all, result.Skills...)
 		if len(all) > maxSkillsListEntries {
-			return nil, 0, fmt.Errorf("MCP skills listing exceeded %d entries", maxSkillsListEntries)
+			return nil, time.Time{}, fmt.Errorf("MCP skills listing exceeded %d entries", maxSkillsListEntries)
 		}
 		if result.NextCursor == "" {
-			if !allPublic {
-				return all, 0, nil
+			if !cacheable {
+				return all, time.Time{}, nil
 			}
-			return all, minTTL, nil
+			return all, expiresAt, nil
 		}
 		if seen[result.NextCursor] {
-			return nil, 0, errors.New("MCP skills listing repeated a pagination cursor")
+			return nil, time.Time{}, errors.New("MCP skills listing repeated a pagination cursor")
 		}
 		seen[result.NextCursor] = true
 		cursor = &result.NextCursor

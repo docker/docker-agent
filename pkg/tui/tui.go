@@ -615,6 +615,7 @@ func (m *appModel) chatPageOpts() []chat.PageOption {
 		chat.WithSendMode(m.prefs.sendMode),
 		chat.WithInterruptMode(m.prefs.interruptMode),
 		chat.WithShowBanner(m.prefs.showBanner),
+		chat.WithShowLinkURLs(m.prefs.showLinkURLs),
 		chat.WithBannerInteraction(m.prefs.startupBannerAnimation),
 		chat.WithBannerSnow(m.prefs.bannerSnow),
 		chat.WithMarkdownDisplay(m.markdown),

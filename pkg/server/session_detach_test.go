@@ -311,7 +311,7 @@ func TestAttachRuntime_DetachCleansUpAttachedState(t *testing.T) {
 	_, ok = sm.runtimeSessions.Load(sess.ID)
 	assert.False(t, ok, "detach must remove the attached runtime")
 	assert.Nil(t, rt.handler, "detach must unregister the recall handler")
-	_, ok = sm.followUpInjectors.Load(sess.ID)
+	_, ok = sm.inputRouter.injectors.Load(sess.ID)
 	assert.False(t, ok, "detach must drop the follow-up injector")
 	assert.False(t, sm.HasEventSource(sess.ID), "detach must drop the event log")
 	select {
@@ -475,7 +475,7 @@ func TestDetachRuntime_StaleCleanupLeavesReplacementUsable(t *testing.T) {
 
 	assert.NotNil(t, oldRT.handler, "stale cleanup must not clear the replacement's recall handler")
 	assert.True(t, sm.HasEventSource(sess.ID), "stale cleanup must not drop the replacement's event log")
-	_, ok := sm.followUpInjectors.Load(sess.ID)
+	_, ok := sm.inputRouter.injectors.Load(sess.ID)
 	assert.True(t, ok, "stale cleanup must not drop the replacement's follow-up injector")
 	require.Len(t, sm.GetActiveSessions(), 1)
 
@@ -511,7 +511,7 @@ func TestDetachRuntime_PendingTeardownDoesNotTearDownReplacement(t *testing.T) {
 
 	assert.NotNil(t, newRT.handler, "finishing a stale detach must not clear the replacement's recall handler")
 	assert.True(t, sm.HasEventSource(sess.ID))
-	_, ok := sm.followUpInjectors.Load(sess.ID)
+	_, ok := sm.inputRouter.injectors.Load(sess.ID)
 	assert.True(t, ok)
 	require.Len(t, sm.GetActiveSessions(), 1)
 	require.NoError(t, sm.AddMessage(ctx, sess.ID, session.UserMessage("still editable")))
@@ -876,7 +876,7 @@ func TestRuntimeAttachment_RegistrationsAreScopedToTheAttachment(t *testing.T) {
 	old.RegisterEventSource(blockUntilCancelled)
 	old.RegisterFollowUpInjector(func(context.Context, string) {})
 	assert.False(t, sm.HasEventSource(sess.ID), "a detached attachment must not register an event source")
-	_, ok := sm.followUpInjectors.Load(sess.ID)
+	_, ok := sm.inputRouter.injectors.Load(sess.ID)
 	assert.False(t, ok, "a detached attachment must not register a follow-up injector")
 
 	replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
@@ -892,7 +892,7 @@ func TestRuntimeAttachment_RegistrationsAreScopedToTheAttachment(t *testing.T) {
 	got, ok := sm.eventLogReg.logs.Load(sess.ID)
 	require.True(t, ok)
 	assert.Same(t, want, got, "a stale attachment must not replace the event source")
-	inject, ok := sm.followUpInjectors.Load(sess.ID)
+	inject, ok := sm.inputRouter.injectors.Load(sess.ID)
 	require.True(t, ok)
 	inject(ctx, "hi")
 	assert.Equal(t, []string{"replacement"}, delivered)

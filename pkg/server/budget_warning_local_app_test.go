@@ -32,7 +32,7 @@ func testBudgetWarningLocalAppRevisitsOwner(t *testing.T, claimWhileAway bool) {
 	sm, requests := newOriginBudgetManager(t, 1)
 	first, err := sm.CreateSession(t.Context(), session.New(session.WithTitle("A")))
 	require.NoError(t, err)
-	rtAny, _, tm, err := sm.runtimeForSession(t.Context(), first, "agent.yaml", "root", sm.runConfig)
+	rtAny, _, tm, err := sm.factory.Build(t.Context(), first, "agent.yaml", "root", sm.sessionElicitationSink(first.ID))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, tm.StopToolSets(context.WithoutCancel(t.Context()))) })
 	rt := rtAny.(*budgetOriginRuntime)

@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/compaction"
 	"github.com/docker/docker-agent/pkg/session"
 )
 
@@ -136,7 +137,7 @@ func TestScenario_TightBudgetDropsPriorSummaryFromInput(t *testing.T) {
 	sess := session.New(session.WithMessages(items))
 
 	// context 16k: summary budget 4k, keep budget 3.2k, available ~11.8k.
-	msgs, _, _ := extractMessages(sess, nil, 16_000, "", 0)
+	msgs, _, _ := extractMessages(sess, nil, 16_000, keepTokenBudget(16_000, summaryTokenBudget(16_000), 0), compaction.Estimator{}, "", 0)
 
 	var sawOldSummary bool
 	for _, m := range msgs {

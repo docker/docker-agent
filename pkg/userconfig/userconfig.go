@@ -94,6 +94,8 @@ type Settings struct {
 	// HideSingleTab hides the composer tab strip when only one session is open
 	// and moves the new-tab action into the status bar.
 	HideSingleTab bool `yaml:"hide_single_tab,omitempty"`
+	// ShowLinkURLs prints link targets next to clickable Markdown links in the TUI.
+	ShowLinkURLs bool `yaml:"show_link_urls,omitempty"`
 	// FadeScrollEdges dims viewport edges when content is hidden.
 	// Defaults to true when not set.
 	FadeScrollEdges *bool `yaml:"fade_scroll_edges,omitempty"`
@@ -376,6 +378,11 @@ func (s *Settings) GetTopMargin() bool {
 // GetHideSingleTab returns whether the tab strip is hidden when only one session is open.
 func (s *Settings) GetHideSingleTab() bool {
 	return s != nil && s.HideSingleTab
+}
+
+// GetShowLinkURLs reports whether Markdown link targets are printed next to clickable links.
+func (s *Settings) GetShowLinkURLs() bool {
+	return s != nil && s.ShowLinkURLs
 }
 
 // GetShowBanner returns whether the startup banner is displayed, defaulting to true.

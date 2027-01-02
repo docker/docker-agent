@@ -81,6 +81,10 @@ server then POSTs each task status and artifact update to the webhook URL as an
 A2A `StreamResponse` JSON body. The config's `token` is sent in the `A2A-Notification-Token` header
 and its `authentication` as an `Authorization: Bearer` or `Basic` header.
 
+Each task accepts at most 50 push notification configs. Adding a new config
+once a task is at that limit returns `InvalidParams`; clients can update an
+existing config by ID or delete one to free a slot.
+
 Delivery is asynchronous and best effort: a slow webhook never delays the task
 or its streaming clients, but a callback can be lost. Clients that must not
 miss the outcome should fall back to `GetTask`.
@@ -90,7 +94,12 @@ miss the outcome should fall back to `GetTask`.
 - Once 64 updates are waiting for a task's webhook, new intermediate updates
   are dropped. Final updates (completed, failed, canceled, rejected,
   input-required, auth-required) are still queued and evict the oldest
-  intermediate one, so the queue may grow past 64 when final updates pile up.
+  intermediate one, so a queue may grow past 64 when final updates pile up.
+  Across all pending queues, serialized payloads are capped at 16 MiB:
+  intermediate updates that would exceed the cap are dropped, and a final
+  update evicts intermediate updates to make room (oldest-first in its own
+  queue, then oldest-first within other queues in unspecified order), or is
+  dropped if it still cannot fit.
 - Pending updates live in memory. On shutdown the server waits up to 5 seconds
   for them, then drops the rest; they are not replayed after a restart.
 - Only `307` and `308` redirects within the registered origin (same scheme,

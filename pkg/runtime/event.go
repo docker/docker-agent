@@ -465,11 +465,18 @@ type WarningEvent struct {
 	feed               budgetWarningFeed          // Exclusive feed for a mirrored warning.
 	budgetOwnerID      string                     // Logical root; SessionID can describe a foreground child.
 	budgetWarning      bool                       // Internal marker for forwarding budget warnings through child streams.
+	budgetClaim        *budgetWarningClaim        // shared by independent copies until all are accepted
 	appDelivery        bool                       // App-owned foreground warning, selected while holding budgetSet.warningMu.
 	localReservation   *localBudgetWarningReceipt // owning pending warning only, protected by budgetSet.warningMu
 	localBudgetReceipt *localBudgetWarningReceipt
 	appBudgetReceipt   *appBudgetWarningReceipt
 	appRoles           *atomic.Uint32 // required roles (low byte), acknowledged roles (next byte)
+}
+
+func (e *WarningEvent) markBudgetClaimDelivered() {
+	if e.budgetClaim != nil {
+		e.budgetClaim.pending.Add(-1)
+	}
 }
 
 // AppBudgetWarningRoles records the required delivery roles on the logical
@@ -524,13 +531,14 @@ func (e *WarningEvent) AcknowledgeAppBudgetWarning() bool {
 // WithoutAppBudgetWarningReceipts detaches ephemeral delivery callbacks
 // before a warning is retained in an event log.
 func (e *WarningEvent) WithoutAppBudgetWarningReceipts() *WarningEvent {
-	if e.localBudgetReceipt == nil && e.appBudgetReceipt == nil && e.appRoles == nil {
+	if e.localBudgetReceipt == nil && e.appBudgetReceipt == nil && e.appRoles == nil && e.budgetClaim == nil {
 		return e
 	}
 	clone := *e
 	clone.localBudgetReceipt = nil
 	clone.appBudgetReceipt = nil
 	clone.appRoles = nil
+	clone.budgetClaim = nil
 	return &clone
 }
 

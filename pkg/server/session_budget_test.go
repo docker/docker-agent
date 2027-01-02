@@ -90,7 +90,7 @@ func requireBudgetWarningBeforeStop(t *testing.T, body string) {
 func newDelegatedBudgetManager(t *testing.T, yaml string) (*SessionManager, <-chan apiRuntimeProviderRequest) {
 	t.Helper()
 	sm, requests := newWarningBudgetManager(t, yaml)
-	sm.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
+	sm.factory.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
 		if err := setBudgetDelegatingModels(ctx, tm, "root", "child"); err != nil {
 			return nil, err
 		}
@@ -335,7 +335,7 @@ budgets:
 			cleanupAPIBudgetRuntimes(t, sm)
 			models := make(map[string]*apiBudgetDelegatingModel)
 			var builds int
-			sm.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
+			sm.factory.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
 				builds++
 				for _, name := range []string{"root", "child"} {
 					a, err := tm.Agent(name)
@@ -507,7 +507,7 @@ func TestAPISessionBudget_ActiveTimeAccumulatesWithoutChargingIdle(t *testing.T)
 			cleanupAPIBudgetRuntimes(t, sm)
 			var elapsed atomic.Int64
 			var model *apiBudgetDelegatingModel
-			sm.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
+			sm.factory.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
 				a, err := tm.Agent("root")
 				if err != nil {
 					return nil, err
@@ -670,7 +670,7 @@ func testAPISessionBackgroundBudgetWarningDuringPOST(t *testing.T, attached bool
 			close(release)
 		}
 	}()
-	sm.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
+	sm.factory.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
 		for _, name := range []string{"root", "child"} {
 			a, err := tm.Agent(name)
 			if err != nil {
@@ -886,7 +886,7 @@ func TestAPISessionForegroundBudgetWarningReconnect(t *testing.T) {
 			sm, requests := newWarningBudgetManager(t, agentsYAML)
 			spent := make(chan struct{})
 			var model *apiBudgetDelegatingModel
-			sm.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
+			sm.factory.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
 				a, err := tm.Agent("root")
 				if err != nil {
 					return nil, err
@@ -903,7 +903,7 @@ func TestAPISessionForegroundBudgetWarningReconnect(t *testing.T) {
 			require.NoError(t, err)
 			var att *RuntimeAttachment
 			if tc.attached {
-				rt, _, _, err := sm.runtimeForSession(t.Context(), sess, "agent.yaml", "root", sm.runConfig)
+				rt, _, _, err := sm.factory.Build(t.Context(), sess, "agent.yaml", "root", sm.sessionElicitationSink(sess.ID))
 				require.NoError(t, err)
 				att = sm.AttachRuntime(t.Context(), sess.ID, rt, sess)
 				rs, ok := sm.runtimeSessions.Load(sess.ID)
@@ -983,7 +983,7 @@ func TestAPISessionForegroundBudgetWarningReconnect(t *testing.T) {
 // Attach and start the same App/event-source wiring used by run --listen.
 func attachBudgetApp(t *testing.T, sm *SessionManager, sess *session.Session) (*app.App, <-chan *runtime.WarningEvent, <-chan struct{}) {
 	t.Helper()
-	rt, _, sessionTeam, err := sm.runtimeForSession(t.Context(), sess, "agent.yaml", "root", sm.runConfig)
+	rt, _, sessionTeam, err := sm.factory.Build(t.Context(), sess, "agent.yaml", "root", sm.sessionElicitationSink(sess.ID))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, sessionTeam.StopToolSets(context.WithoutCancel(t.Context()))) })
 	attachment := sm.AttachRuntime(t.Context(), sess.ID, rt, sess)
@@ -1206,7 +1206,7 @@ budget:
 	entered := make(chan struct{})
 	response := make(chan []chat.MessageStreamResponse, 1)
 	var model *lateBudgetWarningModel
-	sm.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
+	sm.factory.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
 		for _, name := range []string{"root", "child"} {
 			a, err := tm.Agent(name)
 			if err != nil {
@@ -1317,7 +1317,7 @@ budget:
 		t.Cleanup(func() {
 			require.NoError(t, rt.Close())
 		})
-		sm.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
+		sm.factory.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
 			a, err := tm.Agent("root")
 			if err != nil {
 				return nil, err
@@ -1354,7 +1354,7 @@ func TestAPISessionForegroundBudgetWarningAfterRecall(t *testing.T) {
 	const agentsYAML = warningBudgetSingle
 	sm, requests := newWarningBudgetManager(t, agentsYAML)
 	var model *apiBudgetDelegatingModel
-	sm.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
+	sm.factory.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
 		a, err := tm.Agent("root")
 		if err != nil {
 			return nil, err

@@ -23,7 +23,7 @@ func TestAPIBudgetWarningBeforeAppStartup(t *testing.T) {
 	sm, requests := newOriginBudgetManager(t, 1)
 	sess, err := sm.CreateSession(t.Context(), session.New(session.WithTitle("startup")))
 	require.NoError(t, err)
-	rtAny, _, tm, err := sm.runtimeForSession(t.Context(), sess, "agent.yaml", "root", sm.runConfig)
+	rtAny, _, tm, err := sm.factory.Build(t.Context(), sess, "agent.yaml", "root", sm.sessionElicitationSink(sess.ID))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, tm.StopToolSets(context.WithoutCancel(t.Context()))) })
 	rt := rtAny.(*budgetOriginRuntime)

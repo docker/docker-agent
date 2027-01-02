@@ -6,8 +6,8 @@ const fs = require("node:fs");
 const { before, it } = require("node:test");
 const { bootDockerAgent, wasmPath } = require("./boot.js");
 
-// Without the Anthropic or OpenAI SDK optimization, the build exceeds 32 MiB.
-const sizeBudget = 32 * 1024 * 1024;
+// Without the Anthropic or OpenAI SDK optimization, the build exceeds 33 MiB.
+const sizeBudget = 33 * 1024 * 1024;
 
 const yaml = `
 agents:

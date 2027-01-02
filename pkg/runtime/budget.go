@@ -28,16 +28,17 @@ const (
 )
 
 type budgetTracker struct {
-	maxCost   float64
-	maxTokens int64
-	maxTime   time.Duration
-	mu        sync.Mutex
-	cost      float64
-	tokens    int64
-	active    time.Duration
-	unpriced  bool
-	perAgent  map[string]*agentSpend
-	warned    uint8 // three configured limits, indexed below
+	maxCost       float64
+	maxTokens     int64
+	maxTime       time.Duration
+	mu            sync.Mutex
+	cost          float64
+	tokens        int64
+	active        time.Duration
+	unpriced      bool
+	perAgent      map[string]*agentSpend
+	warned        uint8 // three configured limits, indexed below
+	warningClaims [3]*budgetWarningClaim
 }
 
 type agentSpend struct {
@@ -131,6 +132,95 @@ type agentBudgetSpend struct {
 	Cost      float64
 	Tokens    int64
 	Active    time.Duration
+}
+
+type budgetSpendState struct {
+	Cost     float64                    `json:"cost,omitempty"`
+	Tokens   int64                      `json:"tokens,omitempty"`
+	Active   time.Duration              `json:"active,omitempty"`
+	Unpriced bool                       `json:"unpriced,omitempty"`
+	Warned   uint8                      `json:"warned,omitempty"`
+	PerAgent map[string]agentSpendState `json:"per_agent,omitempty"`
+}
+
+type agentSpendState struct {
+	Cost   float64       `json:"cost,omitempty"`
+	Tokens int64         `json:"tokens,omitempty"`
+	Active time.Duration `json:"active,omitempty"`
+}
+
+func (b *budgetTracker) spendState() (budgetSpendState, bool) {
+	if !durableModelRecoveryEnabled || b == nil {
+		return budgetSpendState{}, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cost == 0 && b.tokens == 0 && b.active == 0 && !b.unpriced && len(b.perAgent) == 0 {
+		return budgetSpendState{}, false
+	}
+	warned := b.warned
+	for i, claim := range b.warningClaims {
+		if claim != nil && claim.pending.Load() != 0 {
+			warned &^= 1 << i
+		}
+	}
+	state := budgetSpendState{
+		Cost:     b.cost,
+		Tokens:   b.tokens,
+		Active:   b.active,
+		Unpriced: b.unpriced,
+		Warned:   warned,
+	}
+	if len(b.perAgent) > 0 {
+		state.PerAgent = make(map[string]agentSpendState, len(b.perAgent))
+		for name, s := range b.perAgent {
+			state.PerAgent[name] = agentSpendState{
+				Cost:   s.cost,
+				Tokens: s.tokens,
+				Active: s.active,
+			}
+		}
+	}
+	return state, true
+}
+
+func (b *budgetTracker) restoreSpend(state budgetSpendState) {
+	if !durableModelRecoveryEnabled || b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if state.Cost > 0 && !math.IsNaN(state.Cost) && !math.IsInf(state.Cost, 0) {
+		b.cost = min(math.MaxFloat64, state.Cost)
+	}
+	if state.Tokens > 0 {
+		b.tokens = state.Tokens
+	}
+	if state.Active > 0 {
+		b.active = state.Active
+	}
+	b.unpriced = state.Unpriced
+	// A raised limit below its new warning threshold becomes eligible again.
+	b.warned = state.Warned & b.warningMaskLocked()
+	for name, s := range state.PerAgent {
+		var cost float64
+		if s.Cost > 0 && !math.IsNaN(s.Cost) && !math.IsInf(s.Cost, 0) {
+			cost = min(math.MaxFloat64, s.Cost)
+		}
+		var tokens int64
+		if s.Tokens > 0 {
+			tokens = s.Tokens
+		}
+		var active time.Duration
+		if s.Active > 0 {
+			active = s.Active
+		}
+		b.perAgent[name] = &agentSpend{
+			cost:   cost,
+			tokens: tokens,
+			active: active,
+		}
+	}
 }
 
 func (b *budgetTracker) snapshot() budgetSnapshot {
@@ -248,28 +338,59 @@ func budgetCostWarningThreshold(maxCost float64) float64 {
 	return threshold
 }
 
+// limit - limit/5 rounds 80% up to the next whole token or nanosecond.
+func (b *budgetTracker) warningMaskLocked() uint8 {
+	var mask uint8
+	if b.maxCost > 0 && b.cost >= budgetCostWarningThreshold(b.maxCost) && b.cost < b.maxCost {
+		mask |= 1
+	}
+	if b.maxTokens > 0 && b.tokens >= b.maxTokens-b.maxTokens/budgetWarningRemainingDivisor && b.tokens < b.maxTokens {
+		mask |= 2
+	}
+	if b.maxTime > 0 && b.active >= b.maxTime-b.maxTime/budgetWarningRemainingDivisor && b.active < b.maxTime {
+		mask |= 4
+	}
+	return mask
+}
+
 func (b *budgetTracker) takeWarningLimits() []budgetLimit {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-
-	// limit - limit/5 rounds 80% up to the next whole token or nanosecond.
+	newlyWarned := b.warningMaskLocked() &^ b.warned
+	b.warned |= newlyWarned
 	var limits []budgetLimit
-	for i, candidate := range []struct {
-		limit budgetLimit
-		near  bool
-	}{
-		{budgetLimitCost, b.maxCost > 0 && b.cost >= budgetCostWarningThreshold(b.maxCost) && b.cost < b.maxCost},
-		{budgetLimitTokens, b.maxTokens > 0 && b.tokens >= b.maxTokens-b.maxTokens/budgetWarningRemainingDivisor && b.tokens < b.maxTokens},
-		{budgetLimitTime, b.maxTime > 0 && b.active >= b.maxTime-b.maxTime/budgetWarningRemainingDivisor && b.active < b.maxTime},
-	} {
-		bit := uint8(1 << i)
-		if !candidate.near || b.warned&bit != 0 {
-			continue
+	for i, limit := range [...]budgetLimit{budgetLimitCost, budgetLimitTokens, budgetLimitTime} {
+		if newlyWarned&(1<<i) != 0 {
+			limits = append(limits, limit)
 		}
-		b.warned |= bit
-		limits = append(limits, candidate.limit)
 	}
 	return limits
+}
+
+// A threshold claim is persisted only after all of its independent
+// notifications have been accepted. The small receipt has no wallet pointer.
+type budgetWarningClaim struct {
+	pending atomic.Int32
+}
+
+func (b *budgetTracker) beginWarningClaim(limit budgetLimit, mirrored bool) *budgetWarningClaim {
+	claim := &budgetWarningClaim{}
+	copies := int32(1)
+	if mirrored {
+		copies++
+	}
+	claim.pending.Store(copies)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	switch limit {
+	case budgetLimitCost:
+		b.warningClaims[0] = claim
+	case budgetLimitTokens:
+		b.warningClaims[1] = claim
+	case budgetLimitTime:
+		b.warningClaims[2] = claim
+	}
+	return claim
 }
 
 func (b *budgetTracker) unpricedSpend() bool {
@@ -299,9 +420,9 @@ const runBudgetName = "run"
 type budgetWarningOps struct {
 	newSet     func(*latest.BudgetConfig, map[string]latest.BudgetConfig, map[string][]string) *budgetSet
 	enforce    func(*LocalRuntime, context.Context, *session.Session, *agent.Agent, EventSink) iterationDecision
-	record     func(*LocalRuntime, *session.Session, *agent.Agent, *chat.Usage, *float64, time.Duration, EventSink, bool)
+	record     func(*LocalRuntime, context.Context, *session.Session, *agent.Agent, *chat.Usage, *float64, time.Duration, EventSink, bool)
 	emit       func(*LocalRuntime, *budgetSet, context.Context, *session.Session, *agent.Agent, EventSink) bool
-	flush      func(*LocalRuntime, *budgetSet, context.Context, string, EventSink, bool)
+	flush      func(*LocalRuntime, *budgetWarningQueue, context.Context, string, EventSink, bool)
 	context    func(*LocalRuntime, context.Context, *session.Session, warningContextMode) (context.Context, bool)
 	hint       func(context.Context) context.Context
 	compaction func(*LocalRuntime, *compactionBudget)
@@ -312,9 +433,8 @@ func configuredBudgetWarnings() *budgetWarningOps {
 }
 
 func configuredCompactionBudgetWarnings(r *LocalRuntime, c *compactionBudget) {
-	c.prepareChild = func() (Opt, func(parent *session.Session, a *agent.Agent, events EventSink)) {
-		r.ensureBudget()
-		budget := r.currentBudget()
+	c.prepareChild = func(ctx context.Context) (Opt, func(parent *session.Session, a *agent.Agent, events EventSink)) {
+		budget := r.ensureBudgetFor(ctx)
 		warnUnpriced := !budget.unpricedSpend()
 		shareBudget := func(child *LocalRuntime) {
 			withSharedBudget(budget)(child)
@@ -333,9 +453,8 @@ func configuredCompactionBudgetWarnings(r *LocalRuntime, c *compactionBudget) {
 			events.Emit(BudgetUsage(parent.ID, a.Name(), budget.snapshot()))
 		}
 	}
-	c.checkExceeded = func(a *agent.Agent, events EventSink) error {
-		r.ensureBudget()
-		if breach := r.currentBudget().exceededFor(a.Name()); breach != nil {
+	c.checkExceeded = func(ctx context.Context, a *agent.Agent, events EventSink) error {
+		if breach := r.ensureBudgetFor(ctx).exceededFor(a.Name()); breach != nil {
 			events.Emit(Warning(fmt.Sprintf("Compaction skipped: %s limit reached (used %s of %s).", breach.configPath(), breach.Used, breach.Max), a.Name()))
 			return errCompactionBudgetExceeded
 		}
@@ -348,11 +467,17 @@ func configuredCompactionBudgetWarnings(r *LocalRuntime, c *compactionBudget) {
 }
 
 type budgetSet struct {
-	warnings     *budgetWarningOps
+	*budgetWarningQueue
+
 	trackers     map[string]*budgetTracker
 	agentBudgets map[string][]string
 	order        []string
+}
 
+// Pending notices belong to the owning stream, not to a durable spend wallet.
+// A new or resumed durable run must not discard undelivered notifications.
+type budgetWarningQueue struct {
+	warnings             *budgetWarningOps
 	warningMu            sync.Mutex
 	localWarningDelivery chan struct{}   // Serialize local/App queue handoff.
 	postWarningDelivery  chan struct{}   // A POST never waits for the App/GET callback.
@@ -399,10 +524,12 @@ type namedTracker struct {
 
 func newBudgetSet(runBudget *latest.BudgetConfig, named map[string]latest.BudgetConfig, agentBudgets map[string][]string) *budgetSet {
 	s := &budgetSet{
-		trackers:             make(map[string]*budgetTracker),
-		agentBudgets:         make(map[string][]string, len(agentBudgets)),
-		localWarningDelivery: make(chan struct{}, 1),
-		postWarningDelivery:  make(chan struct{}, 1),
+		trackers:     make(map[string]*budgetTracker),
+		agentBudgets: make(map[string][]string, len(agentBudgets)),
+		budgetWarningQueue: &budgetWarningQueue{
+			localWarningDelivery: make(chan struct{}, 1),
+			postWarningDelivery:  make(chan struct{}, 1),
+		},
 	}
 	if t := newBudgetTracker(runBudget); t != nil {
 		s.trackers[runBudgetName] = t
@@ -448,12 +575,250 @@ func newBudgetSet(runBudget *latest.BudgetConfig, named map[string]latest.Budget
 	return s
 }
 
+func (s *budgetSet) spendState() map[string]budgetSpendState {
+	if !durableModelRecoveryEnabled || s == nil {
+		return nil
+	}
+	// Hold the queue lock until all claim registrations for the snapshot are
+	// complete. In-flight deliveries settle their individual atomic claims.
+	s.warningMu.Lock()
+	defer s.warningMu.Unlock()
+	var out map[string]budgetSpendState
+	for _, nt := range s.all() {
+		st, ok := nt.Tracker.spendState()
+		if !ok {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]budgetSpendState)
+		}
+		out[nt.Name] = st
+	}
+	return out
+}
+
+func (s *budgetSet) restoreSpend(spend map[string]budgetSpendState) {
+	if !durableModelRecoveryEnabled || s == nil || len(spend) == 0 {
+		return
+	}
+	for name, st := range spend {
+		if t := s.trackers[name]; t != nil {
+			t.restoreSpend(st)
+		}
+	}
+}
+
+func (s *budgetSet) hasWarningClaims() bool {
+	for _, tracker := range s.trackers {
+		tracker.mu.Lock()
+		claimed := tracker.warned != 0
+		tracker.mu.Unlock()
+		if claimed {
+			return true
+		}
+	}
+	return false
+}
+
+// Keep the same-runtime warning history even when the spend snapshot is
+// rebuilt from a checkpoint. Never copy the spend of an unfinished step.
+func (s *budgetSet) rememberWarningClaims(previous *budgetSet) {
+	for name, tracker := range s.trackers {
+		old := previous.trackers[name]
+		if old == nil {
+			continue
+		}
+		old.mu.Lock()
+		claimed, claims := old.warned, old.warningClaims
+		old.mu.Unlock()
+		tracker.mu.Lock()
+		inherited := claimed & tracker.warningMaskLocked()
+		tracker.warned |= inherited
+		for i, claim := range claims {
+			if inherited&(1<<i) != 0 && claim != nil {
+				tracker.warningClaims[i] = claim
+			}
+		}
+		tracker.mu.Unlock()
+	}
+}
+
+type liveRunBudget struct {
+	sessionID  string
+	budget     *budgetSet
+	rootActive bool
+	suspended  bool
+	bgCount    int
+	bgUsed     bool
+}
+
+type runBudgetContext struct {
+	owner  *LocalRuntime
+	budget *budgetSet
+	live   *liveRunBudget
+}
+
+type runBudgetContextKey struct{}
+
+func withRunBudget(ctx context.Context, owner *LocalRuntime, budget *budgetSet, live *liveRunBudget) context.Context {
+	if !durableModelRecoveryEnabled {
+		return ctx
+	}
+	return context.WithValue(ctx, runBudgetContextKey{}, runBudgetContext{
+		owner:  owner,
+		budget: budget,
+		live:   live,
+	})
+}
+
+func (r *LocalRuntime) runBudgetFrom(ctx context.Context) (*budgetSet, bool) {
+	if !durableModelRecoveryEnabled {
+		return nil, false
+	}
+	rc, ok := ctx.Value(runBudgetContextKey{}).(runBudgetContext)
+	if !ok || rc.owner != r.root() {
+		return nil, false
+	}
+	return rc.budget, true
+}
+
+func (r *LocalRuntime) liveRunBudgetFor(ctx context.Context) *liveRunBudget {
+	if !durableModelRecoveryEnabled {
+		return nil
+	}
+	if rc, ok := ctx.Value(runBudgetContextKey{}).(runBudgetContext); ok && rc.owner == r.root() && rc.live != nil {
+		return rc.live
+	}
+	return r.bgBudget
+}
+
+// acquireRunBudget returns the live budget entry for a durable run of sessionID.
+// When continuing on the same runtime while a background child survived (or
+// finished during) suspension, it reuses the existing tracker so the resumed
+// root and its background children keep charging one wallet.
+func (r *LocalRuntime) acquireRunBudget(sessionID string, resume *checkpoint) *liveRunBudget {
+	if !durableModelRecoveryEnabled {
+		return nil
+	}
+	r.budgetMu.Lock()
+	defer r.budgetMu.Unlock()
+
+	if resume != nil {
+		if entry := r.runBudgets[sessionID]; entry != nil && entry.bgUsed {
+			entry.rootActive = true
+			entry.suspended = false
+			return entry
+		}
+	}
+
+	budget := r.newConfiguredBudgetSetLocked()
+	if resume != nil {
+		budget.restoreSpend(resume.Budget)
+	}
+	if prev := r.runBudgets[sessionID]; prev != nil {
+		if resume != nil && budget != nil {
+			budget.rememberWarningClaims(prev.budget)
+		}
+		prev.suspended = false
+		delete(r.runBudgets, sessionID)
+	}
+	if budget == nil {
+		return nil
+	}
+	entry := &liveRunBudget{
+		sessionID:  sessionID,
+		budget:     budget,
+		rootActive: true,
+	}
+	if r.runBudgets == nil {
+		r.runBudgets = make(map[string]*liveRunBudget)
+	}
+	r.runBudgets[sessionID] = entry
+	return entry
+}
+
+// releaseRunBudget detaches the root run from entry. When keepForContinue is
+// true (suspension, crash, or unrecorded failure), keep entries used by
+// background work or with warning claims for same-runtime continuation.
+// Otherwise remove the entry when no background child holds a reference.
+func (r *LocalRuntime) releaseRunBudget(entry *liveRunBudget, keepForContinue bool) {
+	if !durableModelRecoveryEnabled || entry == nil {
+		return
+	}
+	r.budgetMu.Lock()
+	defer r.budgetMu.Unlock()
+
+	entry.rootActive = false
+	entry.suspended = keepForContinue && (entry.bgCount > 0 || entry.bgUsed || entry.budget.hasWarningClaims())
+	if !entry.suspended && entry.bgCount == 0 && r.runBudgets[entry.sessionID] == entry {
+		delete(r.runBudgets, entry.sessionID)
+	}
+}
+
+func (r *LocalRuntime) clearRunBudget(sessionID string) {
+	if !durableModelRecoveryEnabled {
+		return
+	}
+	r.budgetMu.Lock()
+	defer r.budgetMu.Unlock()
+
+	if entry := r.runBudgets[sessionID]; entry != nil {
+		entry.suspended = false
+		delete(r.runBudgets, sessionID)
+	}
+}
+
+func (r *LocalRuntime) attachBackgroundBudget(entry *liveRunBudget) {
+	if !durableModelRecoveryEnabled || entry == nil {
+		return
+	}
+	r.budgetMu.Lock()
+	defer r.budgetMu.Unlock()
+
+	entry.bgCount++
+	entry.bgUsed = true
+}
+
+func (r *LocalRuntime) detachBackgroundBudget(entry *liveRunBudget) {
+	if !durableModelRecoveryEnabled || entry == nil {
+		return
+	}
+	r.budgetMu.Lock()
+	defer r.budgetMu.Unlock()
+
+	entry.bgCount--
+	if !entry.rootActive && !entry.suspended && entry.bgCount == 0 && r.runBudgets[entry.sessionID] == entry {
+		delete(r.runBudgets, entry.sessionID)
+	}
+}
+
+func (r *LocalRuntime) budgetFor(ctx context.Context) *budgetSet {
+	if durableModelRecoveryEnabled {
+		if budget, ok := r.runBudgetFrom(ctx); ok {
+			return budget
+		}
+	}
+	return r.currentBudget()
+}
+
+func (r *LocalRuntime) ensureBudgetFor(ctx context.Context) *budgetSet {
+	if durableModelRecoveryEnabled {
+		if budget, ok := r.runBudgetFrom(ctx); ok {
+			return budget
+		}
+	}
+	r.ensureBudget()
+	return r.currentBudget()
+}
+
 func withSharedBudget(budget *budgetSet) Opt {
 	return func(r *LocalRuntime) {
 		r.budget = budget
 		r.budgetWarnings = nil
+		r.budgetWarningQueue = nil
 		if budget != nil {
 			r.budgetWarnings = budget.warnings
+			r.budgetWarningQueue = budget.budgetWarningQueue
 		}
 		r.budgetStarted = true
 	}
@@ -466,14 +831,38 @@ func (r *LocalRuntime) ensureBudget() {
 		return
 	}
 	r.budgetStarted = true
-	// A runtime that never enabled a budget must not allocate trackers or queues.
+	r.budget = r.newConfiguredBudgetSetLocked()
+}
+
+// Called with budgetMu held. Durable runs have distinct spend trackers,
+// while warnings retain the runtime's existing owner-filtered queue.
+func (r *LocalRuntime) newConfiguredBudgetSetLocked() *budgetSet {
 	if r.budgetWarnings == nil {
-		return
+		return nil
 	}
-	r.budget = r.budgetWarnings.newSet(r.budgetCfg, r.budgetsCfg, r.agentBudgets)
+	budget := r.budgetWarnings.newSet(r.budgetCfg, r.budgetsCfg, r.agentBudgets)
+	if budget == nil {
+		return nil
+	}
+	if r.budgetWarningQueue == nil {
+		budget.warnings = r.budgetWarnings
+		r.budgetWarningQueue = budget.budgetWarningQueue
+	} else {
+		budget.budgetWarningQueue = r.budgetWarningQueue
+	}
+	return budget
+}
+
+func (r *LocalRuntime) warningQueue() *budgetWarningQueue {
+	r.budgetMu.Lock()
+	defer r.budgetMu.Unlock()
+	if r.budgetWarningQueue != nil {
+		return r.budgetWarningQueue
+	}
 	if r.budget != nil {
-		r.budget.warnings = r.budgetWarnings
+		return r.budget.budgetWarningQueue
 	}
+	return nil
 }
 
 func (r *LocalRuntime) currentBudget() *budgetSet {
@@ -495,7 +884,7 @@ func (r *LocalRuntime) enforceBudget(
 }
 
 func enforceConfiguredBudget(r *LocalRuntime, ctx context.Context, sess *session.Session, a *agent.Agent, events EventSink) iterationDecision {
-	breach := r.currentBudget().exceededFor(a.Name())
+	breach := r.budgetFor(ctx).exceededFor(a.Name())
 	// A detached warning may be published concurrently with the spend that
 	// crosses the limit. Flush after observing a breach, before emitting it.
 	r.flushPendingBudgetWarnings(ctx, sess, events)
@@ -623,7 +1012,7 @@ func configuredWarningContext(r *LocalRuntime, ctx context.Context, parent *sess
 
 // emitBudgetWarnings reports newly crossed warning thresholds before a model turn.
 func (r *LocalRuntime) emitBudgetWarnings(ctx context.Context, sess *session.Session, a *agent.Agent, events EventSink) bool {
-	budget := r.currentBudget()
+	budget := r.budgetFor(ctx)
 	if budget == nil || budget.warnings == nil {
 		return false
 	}
@@ -665,6 +1054,7 @@ func emitConfiguredBudgetWarnings(r *LocalRuntime, budget *budgetSet, ctx contex
 			warning := WarningForSession(eventSessionID, message, a.Name()).(*WarningEvent)
 			warning.budgetWarning = true
 			warning.budgetOwnerID = rootID
+			warning.budgetClaim = nt.Tracker.beginWarningClaim(limit, mirrored)
 			warnings = append(warnings, claimRoutedBudgetWarning(r, budget, warning, route, owner, deferred, auxiliary, mirrored))
 		}
 	}
@@ -713,46 +1103,40 @@ func claimRoutedBudgetWarning(r *LocalRuntime, budget *budgetSet, warning *Warni
 	if mirrored || (auxiliary && api) {
 		warning.BudgetWarningID = uuid.NewV4().String()
 	}
+	local := warning
 	if mirrored {
-		// Claim both independent deliveries before spending. POST
-		// can hand off its copy while the App/GET callback is stalled.
-		local := *warning
-		local.feed = budgetWarningRecallLocal
+		// Both independent deliveries retain the same logical claim and ID.
+		localCopy := *warning
+		localCopy.feed = budgetWarningRecallLocal
 		if deferred && !owner.compaction {
-			local.feed = budgetWarningDetachedLocal
+			localCopy.feed = budgetWarningDetachedLocal
 		}
+		local = &localCopy
 		warning.feed = budgetWarningPOST
 		if direct {
 			warning.feed = budgetWarningDirect
 		}
-		postOwner := r.root()
-		if deferred {
-			postOwner = owner.runtime
-		}
-		if !postOwner.delegation.handoffPOSTBudgetWarning(warning) {
-			budget.pendingWarnings = append(budget.pendingWarnings, warning)
-		}
-		budget.pendingWarnings = append(budget.pendingWarnings, &local)
-		return &local
-	} else {
-		// A child of a managed run owes that stream its notification
-		// even without a GET/App subscription. Do not create a second
-		// local mirror.
-		postOwner := r.root()
-		if deferred {
-			postOwner = owner.runtime
-		}
-		handedOff := (api || direct) && postOwner.delegation.handoffPOSTBudgetWarning(warning)
-		if !handedOff {
-			budget.pendingWarnings = append(budget.pendingWarnings, warning)
-		}
-		return warning
 	}
+	// Publish to the managed registrar before the caller may spend again,
+	// retaining the notification locally if no registrar accepts it.
+	postOwner := r.root()
+	if deferred {
+		postOwner = owner.runtime
+	}
+	if (mirrored || api || direct) && postOwner.delegation.handoffPOSTBudgetWarning(warning) {
+		warning.markBudgetClaimDelivered()
+	} else {
+		budget.pendingWarnings = append(budget.pendingWarnings, warning)
+	}
+	if mirrored {
+		budget.pendingWarnings = append(budget.pendingWarnings, local)
+	}
+	return local
 }
 
 // deliverLocalWarnings hands off only the local/App notification. It shares
 // the local stream's ordering permit, not the POST delivery permit.
-func (s *budgetSet) deliverLocalWarnings(ctx context.Context, warnings []*WarningEvent, handler func(context.Context, *WarningEvent) bool) {
+func (s *budgetWarningQueue) deliverLocalWarnings(ctx context.Context, warnings []*WarningEvent, handler func(context.Context, *WarningEvent) bool) {
 	if handler == nil || len(warnings) == 0 {
 		return
 	}
@@ -789,7 +1173,7 @@ func (s *budgetSet) deliverLocalWarnings(ctx context.Context, warnings []*Warnin
 // A local receipt never waits for the App consumer. It reserves a pending
 // detached warning until the App acknowledges a leaf delivery or releases it.
 type localBudgetWarningReceipt struct {
-	budget  atomic.Pointer[budgetSet]
+	budget  atomic.Pointer[budgetWarningQueue]
 	warning *WarningEvent
 	claimed bool // protected by budget.warningMu, remains true after release
 }
@@ -826,9 +1210,10 @@ func (r *localBudgetWarningReceipt) finish(delivered bool) {
 	}
 }
 
-func (s *budgetSet) takePendingWarningLocked(warning *WarningEvent) {
+func (s *budgetWarningQueue) takePendingWarningLocked(warning *WarningEvent) {
 	if index := slices.Index(s.pendingWarnings, warning); index >= 0 {
 		s.pendingWarnings = slices.Delete(s.pendingWarnings, index, index+1)
+		warning.markBudgetClaimDelivered()
 	}
 }
 
@@ -882,7 +1267,7 @@ func (r *LocalRuntime) flushPendingBudgetWarnings(ctx context.Context, sess *ses
 	if sess.IsSubSession() || r.delegation.isBackground() {
 		return
 	}
-	budget := r.currentBudget()
+	budget := r.warningQueue()
 	if budget != nil && budget.warnings != nil {
 		budget.warnings.flush(r, budget, ctx, sess.ID, events, true)
 	}
@@ -893,7 +1278,7 @@ func (r *LocalRuntime) flushPendingBudgetWarnings(ctx context.Context, sess *ses
 // draining the runtime stream, before releasing the run's ownership. The
 // independent local/GET copies stay with the runtime.
 func (r *LocalRuntime) TakePOSTBudgetWarnings(sessionID string) []*WarningEvent {
-	budget := r.currentBudget()
+	budget := r.warningQueue()
 	if budget == nil {
 		return nil
 	}
@@ -905,6 +1290,7 @@ func (r *LocalRuntime) TakePOSTBudgetWarnings(sessionID string) []*WarningEvent 
 			return false
 		}
 		warnings = append(warnings, warning)
+		warning.markBudgetClaimDelivered()
 		return true
 	})
 	return warnings
@@ -912,7 +1298,7 @@ func (r *LocalRuntime) TakePOSTBudgetWarnings(sessionID string) []*WarningEvent 
 
 // flushAppBudgetWarnings is installed by the App route; a portable stream
 // never owns a UI receipt.
-func flushAppBudgetWarnings(r *LocalRuntime, ctx context.Context, budget *budgetSet, sessionID string) bool {
+func flushAppBudgetWarnings(r *LocalRuntime, ctx context.Context, budget *budgetWarningQueue, sessionID string) bool {
 	if handler, _ := r.delegation.budgetWarningDelivery(); handler != nil {
 		budget.warningMu.Lock()
 		var local []*WarningEvent
@@ -932,13 +1318,13 @@ func flushAppBudgetWarnings(r *LocalRuntime, ctx context.Context, budget *budget
 }
 
 func (r *LocalRuntime) flushOwnerBudgetWarnings(ctx context.Context, sessionID string, events EventSink) {
-	budget := r.currentBudget()
+	budget := r.warningQueue()
 	if budget != nil && budget.warnings != nil {
 		budget.warnings.flush(r, budget, ctx, sessionID, events, false)
 	}
 }
 
-func flushConfiguredBudgetWarnings(r *LocalRuntime, budget *budgetSet, ctx context.Context, sessionID string, events EventSink, rootOnly bool) {
+func flushConfiguredBudgetWarnings(r *LocalRuntime, budget *budgetWarningQueue, ctx context.Context, sessionID string, events EventSink, rootOnly bool) {
 	state := warningContext(ctx)
 	if state.background.runtime != nil || (rootOnly && state.forwarded.sessionID != "") {
 		return
@@ -980,14 +1366,15 @@ func flushConfiguredBudgetWarnings(r *LocalRuntime, budget *budgetSet, ctx conte
 			budget.warningMu.Unlock()
 			return
 		}
+		warning.markBudgetClaimDelivered()
 	}
 }
 
 const unpricedSpendWarning = "This run has a max_cost limit, but some model or evaluator spend is unknown and the runtime cannot price it, " +
 	"so that spend does not count against the limit. Set a model- or evaluator-level `cost:` block when rates are missing; requests without usage cannot be priced."
 
-func (r *LocalRuntime) recordBudget(sess *session.Session, a *agent.Agent, usage *chat.Usage, cost *float64, active time.Duration, events EventSink) {
-	r.recordBudgetSpend(sess, a, usage, cost, active, events, false)
+func (r *LocalRuntime) recordBudget(ctx context.Context, sess *session.Session, a *agent.Agent, usage *chat.Usage, cost *float64, active time.Duration, events EventSink) {
+	r.recordBudgetSpend(ctx, sess, a, usage, cost, active, events, false)
 }
 
 func budgetUsage(usage *chat.Usage, attempts []chat.UsageAttempt) *chat.Usage {
@@ -1004,14 +1391,14 @@ func budgetUsage(usage *chat.Usage, attempts []chat.UsageAttempt) *chat.Usage {
 	return total
 }
 
-func (r *LocalRuntime) recordBudgetSpend(sess *session.Session, a *agent.Agent, usage *chat.Usage, cost *float64, active time.Duration, events EventSink, unknown bool) {
+func (r *LocalRuntime) recordBudgetSpend(ctx context.Context, sess *session.Session, a *agent.Agent, usage *chat.Usage, cost *float64, active time.Duration, events EventSink, unknown bool) {
 	if r.budgetWarnings != nil {
-		r.budgetWarnings.record(r, sess, a, usage, cost, active, events, unknown)
+		r.budgetWarnings.record(r, ctx, sess, a, usage, cost, active, events, unknown)
 	}
 }
 
-func recordConfiguredBudgetSpend(r *LocalRuntime, sess *session.Session, a *agent.Agent, usage *chat.Usage, cost *float64, active time.Duration, events EventSink, unknown bool) {
-	s := r.currentBudget()
+func recordConfiguredBudgetSpend(r *LocalRuntime, ctx context.Context, sess *session.Session, a *agent.Agent, usage *chat.Usage, cost *float64, active time.Duration, events EventSink, unknown bool) {
+	s := r.budgetFor(ctx)
 	if s == nil {
 		return
 	}

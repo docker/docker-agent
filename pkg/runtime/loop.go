@@ -203,7 +203,10 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 		// Install a fresh budget for this run. Sub-sessions deliberately
 		// skip this: they share the root's tracker so a fan-out spends
 		// against one wallet rather than one allowance per child.
-		r.ensureBudget()
+		// Durable runs own their budget per runRecord instead.
+		if r.runs == nil {
+			r.ensureBudget()
+		}
 	}
 
 	// Register before the run goroutine starts so the session is listed in
@@ -256,7 +259,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	defer sr.ls.compaction.Close(ctx)
 	defer sr.emitTeamInfo(ctx)()
 
-	sr.emitInitialBudget()
+	sr.emitInitialBudget(ctx)
 	ctx = sr.withHandlerScope(ctx)
 	if !sr.prepareTools(ctx) {
 		return
@@ -629,11 +632,11 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 	}
 	budget.charge = func(ctx context.Context, failed streamResult, model provider.Provider) {
 		cost := r.failedAttemptCost(ctx, failed, model)
-		r.recordBudget(sess, a, budgetUsage(failed.Usage, failed.UsageAttempts), cost, sinceCharged(), events)
+		r.recordBudget(ctx, sess, a, budgetUsage(failed.Usage, failed.UsageAttempts), cost, sinceCharged(), events)
 	}
 	budget.admit = func() error {
 		// Failed connections and retry waits are working time too.
-		r.recordBudget(sess, a, nil, nil, sinceCharged(), events)
+		r.recordBudget(ctx, sess, a, nil, nil, sinceCharged(), events)
 		if r.enforceBudget(ctx, sess, a, events) == iterationStop {
 			return budgetAdmissionError{}
 		}
@@ -660,7 +663,7 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 		if errors.Is(err, context.Canceled) {
 			agentRunFrom(ctx).noteCanceled()
 		}
-		r.recordBudget(sess, a, nil, nil, sinceCharged(), events)
+		r.recordBudget(ctx, sess, a, nil, nil, sinceCharged(), events)
 		outcome := r.handleStreamError(ctx, sess, a, err, contextLimit, &ls.OverflowCompactions, streamSpan, events)
 		endStreamSpan()
 		if outcome == streamErrorRetry {
@@ -722,7 +725,7 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 	// bills or what after_llm_call reports. Sub-sessions reach the root
 	// run's tracker here, which is how delegated spend lands on the
 	// parent's budget. The turn's duration is attributed to this agent.
-	r.recordBudget(sess, a, budgetUsage(res.Usage, res.UsageAttempts), msgCost, sinceCharged(), events)
+	r.recordBudget(ctx, sess, a, budgetUsage(res.Usage, res.UsageAttempts), msgCost, sinceCharged(), events)
 
 	// after_llm_call hooks fire on success only; failed calls
 	// fire on_error above. The assistant text content is passed
@@ -805,6 +808,31 @@ func (r *LocalRuntime) runTools(ctx context.Context, t *turn, answer *modelAnswe
 	sess, a, ls, events := t.sess, t.a, t.ls, t.events
 	contextLimit, sessionSpan, agentTools := t.contextLimit, t.sessionSpan, t.agentTools
 
+	loopSink := &toolCallLoopSink{EventSink: events}
+	if durableModelRecoveryEnabled && t.takenUp && r.budgetFor(ctx).exceededFor(a.Name()) != nil {
+		// Finalize recorded tool calls so their pending post_tool_use hooks run
+		// without starting new tools or intercepting structured-output calls,
+		// then stop with the normal budget-exceeded message. Each recorded call
+		// runs in its own batch so one hook's stop verdict cannot cancel another's.
+		if journal := t.rec.journal(); journal != nil {
+			for _, tc := range answer.Calls {
+				if journal.Call(tc.ID).Progress != toolexec.CallRecorded {
+					continue
+				}
+				r.processToolCalls(ctx, sess, a, []tools.ToolCall{tc}, agentTools, loopSink, journal)
+				if err := t.rec.failure(); err != nil {
+					return turnExit, r.stopUnrecorded(ctx, sess, a, err, events), true
+				}
+				if ctx.Err() != nil {
+					return turnExit, turnEndReasonCanceled, true
+				}
+			}
+		}
+		if r.enforceBudget(ctx, sess, a, events) == iterationStop {
+			return turnExit, turnEndReasonBudgetExceeded, true
+		}
+	}
+
 	// Intercept internal structured-output calls before dispatch: they bypass
 	// approval and the user's tool hooks, and an exclusive valid call
 	// finalizes the turn (the answer is rewritten so the stop path runs on
@@ -812,7 +840,6 @@ func (r *LocalRuntime) runTools(ctx context.Context, t *turn, answer *modelAnswe
 	dispatchCalls, finalized := r.handleStructuredOutputCalls(ctx, sess, a, answer, agentTools, answer.Model.String(), t.rec, events)
 	answer.Validated = finalized
 
-	loopSink := &toolCallLoopSink{EventSink: events}
 	if t.takenUp {
 		own := sess.OwnMessages()
 		loopSink.recall(own[min(messageCountBeforeTools, len(own)):], answer.Calls, agentTools)

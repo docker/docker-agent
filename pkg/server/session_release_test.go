@@ -276,7 +276,7 @@ func TestRunSession_RecordsTeamForRelease(t *testing.T) {
 
 	rt := &closeTrackingRuntime{}
 	var builtTeam *team.Team
-	sm.newRuntime = func(_ context.Context, tm *team.Team, _ ...runtime.Opt) (runtime.Runtime, error) {
+	sm.factory.newRuntime = func(_ context.Context, tm *team.Team, _ ...runtime.Opt) (runtime.Runtime, error) {
 		builtTeam = tm
 		return rt, nil
 	}

@@ -47,6 +47,7 @@ const listTimeout = 5 * time.Second
 // every alias absent from the snapshot) prevents surprising side effects like
 // `docker agent models --provider ollama` issuing a real GET against localhost.
 var liveFetchProviders = map[string]bool{
+	"hips":        true,
 	"inference":   true,
 	"lunaroute":   true,
 	"opencode":    true,

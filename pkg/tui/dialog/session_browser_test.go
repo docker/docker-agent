@@ -231,7 +231,7 @@ func TestSessionBrowserMouseClickSelectsSession(t *testing.T) {
 
 	// Get the dialog position to calculate where to click
 	dialogRow, _ := d.Position()
-	listStartY := dialogRow + sessionBrowserListStartY
+	listStartY := dialogRow + browserPickerLayout.ListStartOffset
 
 	// Single-click on the second session (line index 1)
 	clickMsg := tea.MouseClickMsg{
@@ -274,7 +274,7 @@ func TestSessionBrowserDoubleClickOpensSession(t *testing.T) {
 	d.Update(tea.WindowSizeMsg{Width: 100, Height: 50})
 
 	dialogRow, _ := d.Position()
-	listStartY := dialogRow + sessionBrowserListStartY
+	listStartY := dialogRow + browserPickerLayout.ListStartOffset
 
 	// First click selects
 	clickMsg := tea.MouseClickMsg{
@@ -603,7 +603,7 @@ func TestSessionBrowserHeaderRowsNotSelectable(t *testing.T) {
 	d.Update(tea.WindowSizeMsg{Width: 100, Height: 50})
 
 	dialogRow, _ := d.Position()
-	listStartY := dialogRow + sessionBrowserListStartY
+	listStartY := dialogRow + browserPickerLayout.ListStartOffset
 
 	// Row 0 is the "This workspace" header: clicking it must not change the
 	// selection or produce a command.
@@ -648,4 +648,96 @@ func TestSessionBrowserNavigationSkipsHeaders(t *testing.T) {
 		d.Update(upKey)
 	}
 	require.Equal(t, 0, d.selected)
+}
+
+func TestSessionBrowserResizeUpdatesViewportAndPosition(t *testing.T) {
+	t.Parallel()
+	sessions := []session.Summary{
+		{ID: "1", Title: "Session 1", CreatedAt: time.Now()},
+		{ID: "2", Title: "Session 2", CreatedAt: time.Now()},
+	}
+
+	d := NewSessionBrowserDialog(sessions, "").(*sessionBrowserDialog)
+	d.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
+	row1, col1 := d.Position()
+	vis1 := d.scrollview.VisibleHeight()
+
+	d.Update(tea.WindowSizeMsg{Width: 140, Height: 24})
+	row2, col2 := d.Position()
+	vis2 := d.scrollview.VisibleHeight()
+
+	require.NotEqual(t, vis1, vis2, "resize should update scrollview visible height")
+	require.Equal(t, max(1, min(24*70/100, 30)-browserPickerLayout.ListOverhead), vis2)
+	require.NotEqual(t, [2]int{row1, col1}, [2]int{row2, col2}, "resize should update dialog position")
+}
+
+func TestSessionBrowserDoubleClickTiming(t *testing.T) {
+	t.Parallel()
+	sessions := []session.Summary{
+		{ID: "sess-1", Title: "Session 1", CreatedAt: time.Now()},
+		{ID: "sess-2", Title: "Session 2", CreatedAt: time.Now()},
+	}
+
+	d := NewSessionBrowserDialog(sessions, "").(*sessionBrowserDialog)
+	d.Update(tea.WindowSizeMsg{Width: 100, Height: 50})
+
+	now := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
+	d.now = func() time.Time { return now }
+
+	dialogRow, _ := d.Position()
+	click := tea.MouseClickMsg{
+		X:      20,
+		Y:      dialogRow + browserPickerLayout.ListStartOffset + 1,
+		Button: tea.MouseLeft,
+	}
+
+	// First click selects.
+	_, cmd := d.Update(click)
+	require.Nil(t, cmd)
+	require.Equal(t, 1, d.selected)
+
+	// Click past threshold is a fresh single click, not a double-click.
+	now = now.Add(time.Second)
+	_, cmd = d.Update(click)
+	require.Nil(t, cmd, "click past double-click threshold must not load session")
+
+	// Click within threshold loads the session.
+	now = now.Add(100 * time.Millisecond)
+	_, cmd = d.Update(click)
+	require.NotNil(t, cmd, "click within double-click threshold must load session")
+}
+
+func TestSessionBrowserNavigateUpRevealsSectionHeader(t *testing.T) {
+	t.Parallel()
+	project := filepath.Join(string(filepath.Separator), "work", "project")
+	sessions := append(workspaceTestSessions(), session.Summary{
+		ID:        "nodir-2",
+		Title:     "Another away session",
+		CreatedAt: time.Now().Add(-4 * time.Hour),
+	})
+	d := NewSessionBrowserDialog(sessions, project).(*sessionBrowserDialog)
+	// 7 rows total (2 headers + 5 sessions), height 22 -> maxHeight 15 -> visLines 3,
+	// so max scroll offset is 4 (rows 4..6 visible, header at row 3 off-screen).
+	d.Update(tea.WindowSizeMsg{Width: 100, Height: 22})
+	require.Equal(t, 3, d.scrollview.VisibleHeight())
+	require.Len(t, d.rows, 7)
+
+	// Move to the last session (index 4, row 6), pushing header at row 3 off-screen.
+	downKey := tea.KeyPressMsg{Code: tea.KeyDown}
+	for range 4 {
+		d.Update(downKey)
+	}
+	require.Equal(t, 4, d.selected)
+	require.Equal(t, 4, d.scrollview.ScrollOffset(), "header at row 3 must be scrolled off-screen")
+
+	// Move up to index 3 (row 5): already visible in rows 4..6, offset stays 4.
+	d.Update(tea.KeyPressMsg{Code: tea.KeyUp})
+	require.Equal(t, 3, d.selected)
+	require.Equal(t, 4, d.scrollview.ScrollOffset())
+
+	// Move up to index 2 (row 4, first "Other locations" session): row 4 is already
+	// visible at offset 4, so offset only moves to 3 because the section header is included.
+	d.Update(tea.KeyPressMsg{Code: tea.KeyUp})
+	require.Equal(t, 2, d.selected)
+	require.Equal(t, 3, d.scrollview.ScrollOffset())
 }

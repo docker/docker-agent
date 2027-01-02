@@ -339,7 +339,7 @@ func newServer(ctx context.Context, t *team.Team, agentFilename, agentName strin
 		a2asrv.NewJSONRPCHandler(a2asrv.NewHandler(executor,
 			a2asrv.WithTaskStore(deps.tasks),
 			a2asrv.WithPushNotifications(deps.pushConfigs, deps.pushSender),
-			a2asrv.WithCallInterceptors(enforcer, &approvalInterceptor{approvals: approvals}),
+			a2asrv.WithCallInterceptors(a2asrv.NewErrorSanitizer(), enforcer, &approvalInterceptor{approvals: approvals}),
 		)),
 		"a2a.message",
 	)

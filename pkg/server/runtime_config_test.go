@@ -160,12 +160,12 @@ func newAPIRuntimeForSession(t *testing.T, sm *SessionManager, sess *session.Ses
 	t.Helper()
 
 	var loadedTeam *team.Team
-	sm.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
+	sm.factory.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
 		loadedTeam = tm
 		t.Cleanup(func() { require.NoError(t, tm.StopToolSets(context.WithoutCancel(t.Context()))) })
 		return runtime.New(ctx, tm, opts...)
 	}
-	run, _, _, err := sm.runtimeForSession(t.Context(), sess, "agent.yaml", selected, sm.runConfig)
+	run, _, _, err := sm.factory.Build(t.Context(), sess, "agent.yaml", selected, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, run.Close()) })
 	require.NotNil(t, loadedTeam)

@@ -1,0 +1,1367 @@
+package session
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/docker/docker-agent/pkg/chat"
+)
+
+// querier is an interface that abstracts *sql.DB and *sql.Tx for query operations.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// SQLiteSessionStore implements Store using SQLite
+type SQLiteSessionStore struct {
+	db *sql.DB
+}
+
+// Canonical sessions-table column order shared by SELECT/scanSession and
+// INSERT/sessionRowArgs so adding a column requires updating one place.
+const (
+	sessionSelectColumns      = `id, origin, tools_approved, safety_policy, input_tokens, output_tokens, title, title_source, title_version, title_auto_attempts, title_refined, cost, send_user_message, max_iterations, working_dir, created_at, starred, permissions, agent_model_overrides, agent_model_override_revs, custom_models_used, thinking, parent_id, instruction_context, attributes`
+	sessionInsertPlaceholders = `?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?`
+	sessionInsertPrefix       = `INSERT INTO sessions (` + sessionSelectColumns + `) VALUES (` + sessionInsertPlaceholders + `)`
+)
+
+// sessionPersistedFields holds the encoded form of a Session's JSON-bearing
+// columns plus the SQL representation of parent_id (nil for the empty
+// string, which keeps the foreign key constraint happy).
+type sessionPersistedFields struct {
+	PermissionsJSON            string
+	AgentModelOverridesJSON    string
+	AgentModelOverrideRevsJSON string
+	CustomModelsUsedJSON       string
+	InstructionContextJSON     string
+	AttributesJSON             string
+	ParentID                   any // string or nil
+}
+
+// sessionPersistedFieldsOf marshals the JSON-bearing columns of session and
+// derives the SQL parent_id value. INSERT/UPDATE call sites use this helper
+// so the marshaling rules ("" / "{}" / "[]" defaults, NULL parent_id) live
+// in one place.
+func sessionPersistedFieldsOf(session *Session) (sessionPersistedFields, error) {
+	var f sessionPersistedFields
+
+	attributes := session.AttributesSnapshot()
+	f.AttributesJSON = "{}"
+	if len(attributes) > 0 {
+		attributesBytes, err := json.Marshal(attributes)
+		if err != nil {
+			return f, err
+		}
+		f.AttributesJSON = string(attributesBytes)
+	}
+
+	if session.Permissions != nil {
+		permBytes, err := json.Marshal(session.Permissions)
+		if err != nil {
+			return f, err
+		}
+		f.PermissionsJSON = string(permBytes)
+	}
+
+	f.AgentModelOverridesJSON = "{}"
+	if len(session.AgentModelOverrides) > 0 {
+		overridesBytes, err := json.Marshal(session.AgentModelOverrides)
+		if err != nil {
+			return f, err
+		}
+		f.AgentModelOverridesJSON = string(overridesBytes)
+	}
+
+	f.AgentModelOverrideRevsJSON = "{}"
+	if len(session.modelOverrideRev) > 0 {
+		revsBytes, err := json.Marshal(session.modelOverrideRev)
+		if err != nil {
+			return f, err
+		}
+		f.AgentModelOverrideRevsJSON = string(revsBytes)
+	}
+
+	f.CustomModelsUsedJSON = "[]"
+	if len(session.CustomModelsUsed) > 0 {
+		customBytes, err := json.Marshal(session.CustomModelsUsed)
+		if err != nil {
+			return f, err
+		}
+		f.CustomModelsUsedJSON = string(customBytes)
+	}
+
+	if session.InstructionContext != nil {
+		contextBytes, err := json.Marshal(session.InstructionContext)
+		if err != nil {
+			return f, err
+		}
+		f.InstructionContextJSON = string(contextBytes)
+	}
+
+	// Use NULL for empty parent_id to avoid foreign key constraint issues.
+	if session.ParentID != "" {
+		f.ParentID = session.ParentID
+	}
+
+	return f, nil
+}
+
+// sessionRowArgs returns the positional arguments matching sessionSelectColumns.
+func sessionRowArgs(snapshot *Session, fields sessionPersistedFields) []any {
+	return []any{
+		snapshot.ID, snapshot.Origin, snapshot.ToolsApproved, string(snapshot.SafetyPolicy),
+		snapshot.InputTokens, snapshot.OutputTokens,
+		snapshot.Title, string(snapshot.titleMeta.source), snapshot.titleMeta.version,
+		snapshot.titleMeta.autoAttempts, snapshot.titleMeta.refined,
+		snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations,
+		snapshot.WorkingDir, snapshot.CreatedAt.Format(time.RFC3339), snapshot.Starred,
+		fields.PermissionsJSON, fields.AgentModelOverridesJSON, fields.AgentModelOverrideRevsJSON,
+		fields.CustomModelsUsedJSON, false, fields.ParentID,
+		fields.InstructionContextJSON, fields.AttributesJSON,
+	}
+}
+
+// NewSQLiteSessionStoreFromDB wraps an already-open *sql.DB in a session store,
+// running the bootstrap schema and migrations against it. The caller retains
+// ownership of db: it is not closed on error, and Store.Close() will close it
+// when the store is closed.
+//
+// This is intended primarily for tests that want to use an in-memory database
+// (sql.Open("sqlite", ":memory:")) or pre-seed a database with non-default
+// state. Production callers should use sqlitestore.New.
+func NewSQLiteSessionStoreFromDB(ctx context.Context, db *sql.DB) (*SQLiteSessionStore, error) {
+	if db == nil {
+		return nil, errors.New("db is nil")
+	}
+	if err := setupAndMigrate(ctx, db); err != nil {
+		return nil, err
+	}
+	return &SQLiteSessionStore{db: db}, nil
+}
+
+// setupAndMigrate creates the bootstrap sessions table (if missing) and runs
+// all pending schema migrations. The bootstrap schema only declares the
+// columns the very first migration expects to find; later columns are added
+// by subsequent ALTER TABLE migrations.
+func setupAndMigrate(ctx context.Context, db *sql.DB) error {
+	_, err := db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS sessions (
+			id TEXT PRIMARY KEY,
+			messages TEXT,
+			created_at TEXT
+		)
+	`)
+	if err != nil {
+		return err
+	}
+
+	migrationManager := NewMigrationManager(db)
+	return migrationManager.InitializeMigrations(ctx)
+}
+
+// parseCreatedAt parses a created_at column value. A corrupt timestamp in a
+// single row must not make every session unloadable, so parse failures are
+// logged and the zero time is returned instead of an error.
+func parseCreatedAt(createdAtStr string) time.Time {
+	t, err := time.Parse(time.RFC3339, createdAtStr)
+	if err != nil {
+		slog.Warn("Invalid created_at in session database, using zero time", "value", createdAtStr, "error", err)
+		return time.Time{}
+	}
+	return t
+}
+
+// AddSession adds a new session to the store, including any messages
+func (s *SQLiteSessionStore) AddSession(ctx context.Context, session *Session) error {
+	if session.ID == "" {
+		return ErrEmptyID
+	}
+
+	// Use a transaction to insert session and its items
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := s.addSessionTx(ctx, tx, session); err != nil {
+		return err
+	}
+
+	// Imported sessions can contain prompts that never passed through AddMessage.
+	session.normalizePromptIDs()
+	for position, item := range session.MessagesSnapshot() {
+		if err := s.addItemTx(ctx, tx, session.ID, position, item); err != nil {
+			return fmt.Errorf("adding item at position %d: %w", position, err)
+		}
+	}
+
+	return tx.Commit()
+}
+
+// scanSession scans a single row into a Session struct.
+// Note: Messages are loaded separately from session_items table.
+// The thinking column is read but discarded — it is kept in the schema for
+// backward compatibility with older docker-agent versions that wrote it.
+func scanSession(scanner interface {
+	Scan(dest ...any) error
+},
+) (*Session, error) {
+	var (
+		sess                       Session
+		safetyPolicy               sql.NullString
+		titleSource                string
+		workingDir                 sql.NullString
+		permissionsJSON            sql.NullString
+		parentID                   sql.NullString
+		agentModelOverridesJSON    string
+		agentModelOverrideRevsJSON string
+		customModelsUsedJSON       string
+		instructionContextJSON     sql.NullString
+		attributesJSON             sql.NullString
+		createdAtStr               string
+		thinking                   bool // discarded
+	)
+
+	err := scanner.Scan(
+		&sess.ID, &sess.Origin, &sess.ToolsApproved, &safetyPolicy, &sess.InputTokens, &sess.OutputTokens,
+		&sess.Title, &titleSource, &sess.titleMeta.version, &sess.titleMeta.autoAttempts, &sess.titleMeta.refined,
+		&sess.Cost, &sess.SendUserMessage, &sess.MaxIterations,
+		&workingDir, &createdAtStr, &sess.Starred, &permissionsJSON,
+		&agentModelOverridesJSON, &agentModelOverrideRevsJSON, &customModelsUsedJSON, &thinking, &parentID, &instructionContextJSON, &attributesJSON,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	sess.titleMeta.source = normalizeTitleSource(sess.Title, TitleSource(titleSource))
+
+	sess.CreatedAt = parseCreatedAt(createdAtStr)
+	sess.SafetyPolicy = SafetyPolicy(safetyPolicy.String)
+	sess.WorkingDir = workingDir.String
+	sess.ParentID = parentID.String
+
+	if permissionsJSON.Valid && permissionsJSON.String != "" {
+		sess.Permissions = &PermissionsConfig{}
+		if err := json.Unmarshal([]byte(permissionsJSON.String), sess.Permissions); err != nil {
+			return nil, err
+		}
+	}
+
+	if agentModelOverridesJSON != "" && agentModelOverridesJSON != "{}" {
+		if err := json.Unmarshal([]byte(agentModelOverridesJSON), &sess.AgentModelOverrides); err != nil {
+			return nil, err
+		}
+	}
+
+	if agentModelOverrideRevsJSON != "" && agentModelOverrideRevsJSON != "{}" {
+		if err := json.Unmarshal([]byte(agentModelOverrideRevsJSON), &sess.modelOverrideRev); err != nil {
+			return nil, err
+		}
+		advanceModelOverrideRev(sess.modelOverrideRev)
+	}
+
+	if customModelsUsedJSON != "" && customModelsUsedJSON != "[]" {
+		if err := json.Unmarshal([]byte(customModelsUsedJSON), &sess.CustomModelsUsed); err != nil {
+			return nil, err
+		}
+	}
+
+	if instructionContextJSON.Valid && instructionContextJSON.String != "" {
+		sess.InstructionContext = &InstructionContextState{
+			Initial: make(map[string]InstructionValue),
+			Current: make(map[string]InstructionValue),
+		}
+		if err := json.Unmarshal([]byte(instructionContextJSON.String), sess.InstructionContext); err != nil {
+			return nil, err
+		}
+	}
+
+	sess.Attributes, err = decodeAttributes(attributesJSON)
+	if err != nil {
+		return nil, fmt.Errorf("unmarshaling session attributes: %w", err)
+	}
+
+	return &sess, nil
+}
+
+func decodeAttributes(value sql.NullString) (map[string]string, error) {
+	if !value.Valid || strings.TrimSpace(value.String) == "" {
+		return nil, nil
+	}
+	var attributes map[string]string
+	if err := json.Unmarshal([]byte(value.String), &attributes); err != nil {
+		return nil, err
+	}
+	if len(attributes) == 0 {
+		return nil, nil
+	}
+	return attributes, nil
+}
+
+// GetSession retrieves a session by ID
+func (s *SQLiteSessionStore) GetSession(ctx context.Context, id string) (*Session, error) {
+	if id == "" {
+		return nil, ErrEmptyID
+	}
+	return s.loadSession(ctx, s.db, id)
+}
+
+// sessionItemRow holds the raw data from a session_items row
+type sessionItemRow struct {
+	id             int64
+	position       int
+	itemType       string
+	agentName      sql.NullString
+	messageJSON    sql.NullString
+	implicit       bool
+	subsessionID   sql.NullString
+	summaryText    sql.NullString
+	firstKeptEntry int
+	cost           float64
+	model          string
+	usageJSON      string
+	unpriced       bool
+	compactionID   string
+}
+
+// loadSessionItems loads all items for a session from session_items.
+// Used both as the public read path and recursively from loadSession when
+// resolving sub-sessions (q is s.db in both cases today).
+func (s *SQLiteSessionStore) loadSessionItems(ctx context.Context, q querier, sessionID string) ([]Item, error) {
+	rows, err := q.QueryContext(ctx,
+		`SELECT id, position, item_type, agent_name, message_json, implicit, subsession_id, summary_text, COALESCE(first_kept_entry, 0), cost, COALESCE(model, ''), COALESCE(usage_json, ''), unpriced, COALESCE(compaction_id, '')
+		 FROM session_items WHERE session_id = ? ORDER BY position`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	// First, collect all raw row data so we can close the result set
+	// before making any recursive calls (SQLite doesn't allow concurrent queries)
+	var rawRows []sessionItemRow
+	for rows.Next() {
+		var row sessionItemRow
+		if err := rows.Scan(&row.id, &row.position, &row.itemType, &row.agentName, &row.messageJSON, &row.implicit, &row.subsessionID, &row.summaryText, &row.firstKeptEntry, &row.cost, &row.model, &row.usageJSON, &row.unpriced, &row.compactionID); err != nil {
+			return nil, err
+		}
+		rawRows = append(rawRows, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if len(rawRows) == 0 {
+		return nil, nil
+	}
+
+	// Now process the collected rows, making recursive calls as needed
+	var items []Item
+	for _, row := range rawRows {
+		switch row.itemType {
+		case "message":
+			var chatMsg chat.Message
+			if err := json.Unmarshal([]byte(row.messageJSON.String), &chatMsg); err != nil {
+				return nil, fmt.Errorf("unmarshaling message at position %d: %w", row.position, err)
+			}
+			msg := &Message{AgentName: row.agentName.String, Message: chatMsg, Implicit: row.implicit}
+			if !row.implicit && chatMsg.Role == chat.MessageRoleUser && chatMsg.MessageID == "" {
+				msg.ID = row.id
+			}
+			items = append(items, NewMessageItem(msg))
+
+		case "subsession":
+			// Skip if subsession_id is NULL (can happen if the sub-session was deleted
+			// and the foreign key set the reference to NULL)
+			if !row.subsessionID.Valid || row.subsessionID.String == "" {
+				slog.WarnContext(ctx, "Skipping subsession item with NULL reference", "session_id", sessionID, "position", row.position)
+				continue
+			}
+			// Recursively load sub-session
+			subSession, err := s.loadSession(ctx, q, row.subsessionID.String)
+			if err != nil {
+				if errors.Is(err, ErrNotFound) {
+					// Sub-session was deleted but item reference remains (orphaned reference)
+					slog.WarnContext(ctx, "Skipping orphaned subsession reference", "session_id", sessionID, "subsession_id", row.subsessionID.String)
+					continue
+				}
+				return nil, fmt.Errorf("getting sub-session %s: %w", row.subsessionID.String, err)
+			}
+			items = append(items, Item{SubSession: subSession})
+
+		case "summary":
+			item := Item{CompactionID: row.compactionID, Summary: row.summaryText.String, FirstKeptEntry: row.firstKeptEntry, Cost: row.cost, Model: row.model, Unpriced: row.unpriced}
+			if row.compactionID == "" {
+				item.RowID = row.id
+			}
+			if row.usageJSON != "" {
+				var usage chat.Usage
+				if err := json.Unmarshal([]byte(row.usageJSON), &usage); err != nil {
+					return nil, fmt.Errorf("unmarshaling summary usage at position %d: %w", row.position, err)
+				}
+				item.Usage = &usage
+			}
+			if row.messageJSON.Valid && row.messageJSON.String != "" {
+				var compaction chat.CompactionResult
+				if err := json.Unmarshal([]byte(row.messageJSON.String), &compaction); err != nil {
+					return nil, fmt.Errorf("unmarshaling summary compaction at position %d: %w", row.position, err)
+				}
+				item.Compaction = &compaction
+			}
+			items = append(items, item)
+
+		case "auxiliary_usage":
+			var record AuxiliaryUsage
+			if err := json.Unmarshal([]byte(row.messageJSON.String), &record); err != nil {
+				return nil, fmt.Errorf("unmarshaling auxiliary usage at position %d: %w", row.position, err)
+			}
+			items = append(items, Item{AuxiliaryUsage: &record})
+
+		case "evaluation":
+			var evaluation Evaluation
+			if err := json.Unmarshal([]byte(row.messageJSON.String), &evaluation); err != nil {
+				return nil, fmt.Errorf("unmarshaling evaluation at position %d: %w", row.position, err)
+			}
+			items = append(items, Item{Evaluation: &evaluation})
+
+		case "routing_decision":
+			var decision RoutingDecision
+			if err := json.Unmarshal([]byte(row.messageJSON.String), &decision); err != nil {
+				return nil, fmt.Errorf("unmarshaling routing decision at position %d: %w", row.position, err)
+			}
+			items = append(items, Item{RoutingDecision: &decision})
+
+		case "error":
+			var e Error
+			if row.messageJSON.Valid && row.messageJSON.String != "" {
+				if err := json.Unmarshal([]byte(row.messageJSON.String), &e); err != nil {
+					return nil, fmt.Errorf("unmarshaling error at position %d: %w", row.position, err)
+				}
+			}
+			items = append(items, Item{Error: &e})
+
+		case "termination":
+			var term Termination
+			if row.messageJSON.Valid && row.messageJSON.String != "" {
+				if err := json.Unmarshal([]byte(row.messageJSON.String), &term); err != nil {
+					return nil, fmt.Errorf("unmarshaling termination at position %d: %w", row.position, err)
+				}
+			}
+			items = append(items, Item{Termination: &term})
+		}
+	}
+
+	return items, nil
+}
+
+func (s *SQLiteSessionStore) GetSessionByOrigin(ctx context.Context, id, origin string) (*Session, error) {
+	if id == "" {
+		return nil, ErrEmptyID
+	}
+	row := s.db.QueryRowContext(ctx,
+		"SELECT "+sessionSelectColumns+" FROM sessions WHERE id = ? AND origin = ?", id, origin)
+	return s.loadSessionRow(ctx, s.db, row)
+}
+
+// loadSession retrieves a session by ID using the supplied querier.
+func (s *SQLiteSessionStore) loadSession(ctx context.Context, q querier, id string) (*Session, error) {
+	row := q.QueryRowContext(ctx,
+		"SELECT "+sessionSelectColumns+" FROM sessions WHERE id = ?", id)
+	return s.loadSessionRow(ctx, q, row)
+}
+
+func (s *SQLiteSessionStore) loadSessionRow(ctx context.Context, q querier, row *sql.Row) (*Session, error) {
+	sess, err := scanSession(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+
+	sess.Messages, err = s.loadSessionItems(ctx, q, sess.ID)
+	if err != nil {
+		return nil, fmt.Errorf("loading session items: %w", err)
+	}
+
+	return sess, nil
+}
+
+// GetSessions retrieves all root sessions (excludes sub-sessions)
+func (s *SQLiteSessionStore) GetSessions(ctx context.Context) ([]*Session, error) {
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT "+sessionSelectColumns+" FROM sessions WHERE parent_id IS NULL OR parent_id = '' ORDER BY created_at DESC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	// Collect sessions first to close the rows before loading items
+	var sessions []*Session
+	for rows.Next() {
+		session, err := scanSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		sessions = append(sessions, session)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// Load messages for each session
+	for _, session := range sessions {
+		items, err := s.loadSessionItems(ctx, s.db, session.ID)
+		if err != nil {
+			return nil, fmt.Errorf("loading items for session %s: %w", session.ID, err)
+		}
+		session.Messages = items
+	}
+
+	return sessions, nil
+}
+
+// GetSessionSummaries retrieves lightweight session metadata for listing (excludes sub-sessions).
+// This is much faster than GetSessions as it doesn't load message content.
+func (s *SQLiteSessionStore) GetSessionSummaries(ctx context.Context) ([]Summary, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT s.id, s.title, s.created_at, s.starred, s.cost, s.working_dir, s.attributes,
+		        (SELECT COUNT(*) FROM session_items si WHERE si.session_id = s.id AND si.item_type = 'message')
+		 FROM sessions s
+		 WHERE s.parent_id IS NULL OR s.parent_id = ''
+		 ORDER BY s.created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var summaries []Summary
+	for rows.Next() {
+		var (
+			summary        Summary
+			createdAtStr   string
+			workingDir     sql.NullString
+			attributesJSON sql.NullString
+		)
+		if err := rows.Scan(&summary.ID, &summary.Title, &createdAtStr, &summary.Starred, &summary.Cost, &workingDir, &attributesJSON, &summary.NumMessages); err != nil {
+			return nil, err
+		}
+		summary.CreatedAt = parseCreatedAt(createdAtStr)
+		summary.WorkingDir = workingDir.String
+		summary.Attributes, err = decodeAttributes(attributesJSON)
+		if err != nil {
+			return nil, fmt.Errorf("unmarshaling session attributes for %s: %w", summary.ID, err)
+		}
+		summaries = append(summaries, summary)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return summaries, nil
+}
+
+// DeleteSession deletes a session by ID
+func (s *SQLiteSessionStore) DeleteSession(ctx context.Context, id string) error {
+	if id == "" {
+		return ErrEmptyID
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := deleteSessionTreeTx(ctx, tx, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// deleteSessionTreeTx deletes a session and its descendants. It reports
+// ErrNotFound when there is no such session.
+func deleteSessionTreeTx(ctx context.Context, tx *sql.Tx, id string) error {
+	// These tables carry no foreign keys because media may be recorded before
+	// the lazily persisted session row exists, so prune them explicitly.
+	// Prune descendants' non-FK media before cascading away their ancestry.
+	const subtree = `WITH RECURSIVE subtree(id) AS (
+		SELECT id FROM sessions WHERE id = ?
+		UNION
+		SELECT sessions.id FROM sessions JOIN subtree ON sessions.parent_id = subtree.id
+	) `
+	if _, err := tx.ExecContext(ctx, subtree+"DELETE FROM generated_media_blobs WHERE session_id IN (SELECT id FROM subtree)", id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, subtree+"DELETE FROM generated_media_manifest WHERE session_id IN (SELECT id FROM subtree)", id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, subtree+"DELETE FROM think_scratchpad WHERE session_id IN (SELECT id FROM subtree) OR root_id IN (SELECT id FROM subtree)", id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, subtree+"DELETE FROM todo_lists WHERE session_id IN (SELECT id FROM subtree) OR root_id IN (SELECT id FROM subtree)", id); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE id = ?", id)
+	if err != nil {
+		return err
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+
+	if rowsAffected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateSession updates an existing session's metadata, or creates it if it doesn't exist (upsert).
+// Only metadata is modified - use AddMessage, AddSubSession, AddSummary for items.
+// Messages are persisted separately via events to avoid duplication.
+func (s *SQLiteSessionStore) UpdateSession(ctx context.Context, session *Session) error {
+	if session.ID == "" {
+		return ErrEmptyID
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := s.updateSessionTx(ctx, tx, session); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteSessionStore) updateSessionTx(ctx context.Context, tx *sql.Tx, session *Session) error {
+	session.mu.RLock()
+	snapshot := session.storeSnapshotLocked(session.persistenceCostLocked())
+	session.mu.RUnlock()
+
+	if err := mergeNewerStoredModelOverridesTx(ctx, tx, snapshot); err != nil {
+		return err
+	}
+
+	fields, err := sessionPersistedFieldsOf(snapshot)
+	if err != nil {
+		return err
+	}
+
+	result, err := tx.ExecContext(ctx,
+		sessionInsertPrefix+`
+		 ON CONFLICT(id) DO UPDATE SET
+		   title = CASE
+		     WHEN sessions.title_source = 'manual' AND excluded.title_source != 'manual' THEN sessions.title
+		     WHEN excluded.title_source = 'manual' AND sessions.title_source != 'manual' THEN excluded.title
+		     WHEN sessions.title_version > excluded.title_version THEN sessions.title
+		     WHEN sessions.title_version = excluded.title_version AND sessions.title_source = 'manual' AND TRIM(sessions.title) != '' AND TRIM(excluded.title) = '' THEN sessions.title
+		     ELSE excluded.title
+		   END,
+		   title_source = CASE
+		     WHEN sessions.title_source = 'manual' OR excluded.title_source = 'manual' THEN 'manual'
+		     WHEN sessions.title_version > excluded.title_version THEN sessions.title_source
+		     ELSE excluded.title_source
+		   END,
+		   title_version = MAX(sessions.title_version, excluded.title_version),
+		   title_auto_attempts = MAX(sessions.title_auto_attempts, excluded.title_auto_attempts),
+		   title_refined = MAX(sessions.title_refined, excluded.title_refined),
+		   tools_approved = excluded.tools_approved,
+		   safety_policy = excluded.safety_policy,
+		   input_tokens = excluded.input_tokens,
+		   output_tokens = excluded.output_tokens,
+		   cost = excluded.cost,
+		   send_user_message = excluded.send_user_message,
+		   max_iterations = excluded.max_iterations,
+		   working_dir = excluded.working_dir,
+		   starred = excluded.starred,
+		   permissions = excluded.permissions,
+		   agent_model_overrides = excluded.agent_model_overrides,
+		   agent_model_override_revs = excluded.agent_model_override_revs,
+		   custom_models_used = excluded.custom_models_used,
+		   thinking = excluded.thinking,
+		   parent_id = excluded.parent_id,
+		   instruction_context = excluded.instruction_context,
+		   attributes = excluded.attributes
+		 WHERE sessions.origin = excluded.origin`,
+		sessionRowArgs(snapshot, fields)...)
+	if err != nil {
+		return err
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rowsAffected == 0 {
+		return fmt.Errorf("update session %q: %w", session.ID, ErrOriginMismatch)
+	}
+
+	// Note: Messages are NOT persisted here. They are persisted via events
+	// (UserMessageEvent, MessageAddedEvent, etc.) to avoid duplication.
+
+	return nil
+}
+
+// SetSessionStarred sets the starred status of a session.
+func (s *SQLiteSessionStore) SetSessionStarred(ctx context.Context, id string, starred bool) error {
+	if id == "" {
+		return ErrEmptyID
+	}
+
+	result, err := s.db.ExecContext(ctx, "UPDATE sessions SET starred = ? WHERE id = ?", starred, id)
+	if err != nil {
+		return err
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+
+	if rowsAffected == 0 {
+		return ErrNotFound
+	}
+
+	return nil
+}
+
+// closeDrainTimeout bounds how long Close waits for in-use connections.
+const closeDrainTimeout = 5 * time.Second
+
+// Close closes the database connection, waiting for in-flight statements to
+// release it so the file can be removed immediately afterwards. sql.DB.Close
+// only closes idle connections; a background persistence write still holding
+// one keeps the file open on Windows until it returns.
+//
+// Mirrors sqliteutil.CloseDB; duplicated so pkg/session stays free of the
+// SQLite driver (see pkg/session/sqlitestore).
+func (s *SQLiteSessionStore) Close() error {
+	err := s.db.Close()
+	deadline := time.Now().Add(closeDrainTimeout)
+	for s.db.Stats().OpenConnections > 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	return err
+}
+
+const storedUserMessage = `SELECT id FROM session_items
+	WHERE session_id = ? AND item_type = 'message' AND NOT COALESCE(implicit, 0)
+	AND json_extract(message_json, '$.role') = 'user'
+	AND (id = ? OR NULLIF(json_extract(message_json, '$.message_id'), '') = ?)
+	ORDER BY position DESC LIMIT 1`
+
+// AddMessage adds a message to a session at the next position and returns its item ID.
+func (s *SQLiteSessionStore) AddMessage(ctx context.Context, sessionID string, msg *Message) (int64, error) {
+	if sessionID == "" {
+		return 0, ErrEmptyID
+	}
+
+	msgJSON, err := json.Marshal(msg.Message)
+	if err != nil {
+		return 0, fmt.Errorf("marshaling message: %w", err)
+	}
+
+	// Insert a new message at the next position
+	result, err := s.db.ExecContext(ctx,
+		`INSERT INTO session_items (session_id, position, item_type, agent_name, message_json, implicit)
+		 VALUES (?, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?), 'message', ?, ?, ?)`,
+		sessionID, sessionID, msg.AgentName, string(msgJSON), msg.Implicit)
+	if err != nil {
+		return 0, fmt.Errorf("inserting message: %w", err)
+	}
+
+	id, err := result.LastInsertId()
+	if err != nil {
+		return 0, fmt.Errorf("getting last insert id: %w", err)
+	}
+
+	slog.DebugContext(ctx, "[STORE] AddMessage", "session_id", sessionID, "message_id", id, "role", msg.Message.Role, "agent", msg.AgentName)
+	return id, nil
+}
+
+// AddRunPrompt records the initial prompt only once across repeated runs.
+func (s *SQLiteSessionStore) AddRunPrompt(ctx context.Context, sessionID string, msg *Message) (int64, error) {
+	if sessionID == "" {
+		return 0, ErrEmptyID
+	}
+	promptID, rowID := msg.userMessageKey()
+	if promptID == "" && rowID == 0 {
+		return s.AddMessage(ctx, sessionID, msg)
+	}
+	data, err := json.Marshal(msg.Message)
+	if err != nil {
+		return 0, fmt.Errorf("marshaling prompt: %w", err)
+	}
+	return s.addUserMessage(ctx, sessionID, promptID, rowID, string(data), msg.AgentName)
+}
+
+// Check and insert in one statement so writers cannot append the same prompt twice.
+func (s *SQLiteSessionStore) addUserMessage(ctx context.Context, sessionID, promptID string, rowID int64, messageJSON, agentName string) (int64, error) {
+	var id int64
+	err := s.db.QueryRowContext(ctx,
+		`INSERT INTO session_items (session_id, position, item_type, agent_name, message_json, implicit)
+		 SELECT ?, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?), 'message', ?, ?, 0
+		 WHERE NOT EXISTS (`+storedUserMessage+`) RETURNING id`,
+		sessionID, sessionID, agentName, messageJSON, sessionID, rowID, promptID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = s.db.QueryRowContext(ctx, storedUserMessage, sessionID, rowID, promptID).Scan(&id)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("storing user message: %w", err)
+	}
+	return id, nil
+}
+
+// UpdateMessage updates a message belonging to sessionID by its ID.
+func (s *SQLiteSessionStore) UpdateMessage(ctx context.Context, sessionID string, messageID int64, msg *Message) error {
+	if sessionID == "" {
+		return ErrEmptyID
+	}
+	msgJSON, err := json.Marshal(msg.Message)
+	if err != nil {
+		return fmt.Errorf("marshaling message: %w", err)
+	}
+
+	result, err := s.db.ExecContext(ctx,
+		`UPDATE session_items SET message_json = ?, implicit = ? WHERE session_id = ? AND id = ?`,
+		string(msgJSON), msg.Implicit, sessionID, messageID)
+	if err != nil {
+		return fmt.Errorf("updating message: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("checking rows affected: %w", err)
+	}
+
+	if rowsAffected == 0 {
+		return ErrNotFound
+	}
+
+	return nil
+}
+
+// AddSubSession atomically stores a completed sub-session snapshot and its parent link.
+func (s *SQLiteSessionStore) AddSubSession(ctx context.Context, parentSessionID string, subSession *Session) error {
+	if parentSessionID == "" || subSession.ID == "" {
+		return ErrEmptyID
+	}
+	snapshot := subSession.Clone()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	if err := s.saveSubSessionTx(ctx, tx, parentSessionID, snapshot); err != nil {
+		return err
+	}
+
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO session_items (session_id, position, item_type, subsession_id)
+		 SELECT ?, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?), 'subsession', ?
+		 WHERE NOT EXISTS (SELECT 1 FROM session_items WHERE session_id = ? AND item_type = 'subsession' AND subsession_id = ?)`,
+		parentSessionID, parentSessionID, snapshot.ID, parentSessionID, snapshot.ID)
+	if err != nil {
+		return fmt.Errorf("inserting subsession reference: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	subSession.mu.Lock()
+	defer subSession.mu.Unlock()
+	if subSession.ParentID != parentSessionID {
+		subSession.ParentID = parentSessionID
+	}
+	return nil
+}
+
+func (s *SQLiteSessionStore) saveSubSessionTx(ctx context.Context, tx *sql.Tx, parentID string, subSession *Session) error {
+	if subSession.ID == "" {
+		return ErrEmptyID
+	}
+	if subSession.ID == parentID {
+		return fmt.Errorf("session %q cannot be its own parent", subSession.ID)
+	}
+	var storedID, origin string
+	var storedParent sql.NullString
+	err := tx.QueryRowContext(ctx, "SELECT id, origin, parent_id FROM sessions WHERE id = ?", subSession.ID).Scan(&storedID, &origin, &storedParent)
+	subSession.ParentID = parentID
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		if err := s.addSessionTx(ctx, tx, subSession); err != nil {
+			return fmt.Errorf("inserting sub-session: %w", err)
+		}
+	case err != nil:
+		return fmt.Errorf("reading sub-session: %w", err)
+	default:
+		if origin != subSession.Origin {
+			return fmt.Errorf("update sub-session %q: %w", subSession.ID, ErrOriginMismatch)
+		}
+		if storedParent.String != parentID {
+			return fmt.Errorf("sub-session %q belongs to another parent: %w", subSession.ID, ErrAlreadyExists)
+		}
+		if err := s.validateSubSessionItems(ctx, tx, storedID, subSession); err != nil {
+			return err
+		}
+		if err := s.updateSessionTx(ctx, tx, subSession); err != nil {
+			return err
+		}
+		// Metadata writes and compaction may have persisted only part of this history.
+		if _, err := tx.ExecContext(ctx, "DELETE FROM session_items WHERE session_id = ?", subSession.ID); err != nil {
+			return fmt.Errorf("replacing sub-session items: %w", err)
+		}
+	}
+	for i, item := range subSession.Messages {
+		if err := s.addItemTx(ctx, tx, subSession.ID, i, item); err != nil {
+			return fmt.Errorf("inserting sub-session item %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// Refuse a stale completion snapshot rather than erase independently persisted work.
+func (s *SQLiteSessionStore) validateSubSessionItems(ctx context.Context, tx *sql.Tx, sessionID string, subSession *Session) error {
+	stored, err := s.loadSessionItems(ctx, tx, sessionID)
+	if err != nil {
+		return err
+	}
+	next := 0
+	for _, item := range stored {
+		key, err := subSessionItemKey(item)
+		if err != nil {
+			return err
+		}
+		matched := false
+		for next < len(subSession.Messages) {
+			candidate, err := subSessionItemKey(subSession.Messages[next])
+			if err != nil {
+				return err
+			}
+			next++
+			if candidate == key {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return fmt.Errorf("sub-session %q has stored history missing from completion snapshot: %w", subSession.ID, ErrAlreadyExists)
+		}
+	}
+	return nil
+}
+
+func subSessionItemKey(item Item) (string, error) {
+	if item.SubSession != nil {
+		// Each child's history is checked separately when it is saved.
+		return "subsession:" + item.SubSession.ID, nil
+	}
+	if item.Message != nil {
+		message := *item.Message
+		message.ID = 0
+		item.Message = &message
+	}
+	encoded, err := json.Marshal(item)
+	return string(encoded), err
+}
+
+// mergeNewerStoredModelOverridesTx preserves any per-agent model override
+// already committed in SQLite with a strictly higher revision than snapshot's
+// incoming revision (including agents absent from snapshot.modelOverrideRev),
+// so an out-of-order write cannot overwrite or erase a newer host selection.
+func mergeNewerStoredModelOverridesTx(ctx context.Context, tx *sql.Tx, snapshot *Session) error {
+	var existingOverridesJSON, existingRevsJSON string
+	err := tx.QueryRowContext(ctx,
+		`SELECT agent_model_overrides, agent_model_override_revs FROM sessions WHERE id = ? AND origin = ?`,
+		snapshot.ID, snapshot.Origin,
+	).Scan(&existingOverridesJSON, &existingRevsJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if existingRevsJSON == "" || existingRevsJSON == "{}" {
+		return nil
+	}
+	var existingRevs map[string]uint64
+	if err := json.Unmarshal([]byte(existingRevsJSON), &existingRevs); err != nil {
+		return err
+	}
+	var existingOverrides map[string]string
+	if existingOverridesJSON != "" && existingOverridesJSON != "{}" {
+		if err := json.Unmarshal([]byte(existingOverridesJSON), &existingOverrides); err != nil {
+			return err
+		}
+	}
+	for name, existingRev := range existingRevs {
+		if existingRev <= snapshot.modelOverrideRev[name] {
+			continue
+		}
+		if snapshot.modelOverrideRev == nil {
+			snapshot.modelOverrideRev = make(map[string]uint64)
+		}
+		snapshot.modelOverrideRev[name] = existingRev
+		if ref, ok := existingOverrides[name]; ok {
+			if snapshot.AgentModelOverrides == nil {
+				snapshot.AgentModelOverrides = make(map[string]string)
+			}
+			snapshot.AgentModelOverrides[name] = ref
+		} else {
+			delete(snapshot.AgentModelOverrides, name)
+		}
+	}
+	return nil
+}
+
+// addSessionTx inserts a session within a transaction.
+func (s *SQLiteSessionStore) addSessionTx(ctx context.Context, tx *sql.Tx, session *Session) error {
+	session.mu.RLock()
+	snapshot := session.storeSnapshotLocked(session.persistenceCostLocked())
+	session.mu.RUnlock()
+
+	fields, err := sessionPersistedFieldsOf(snapshot)
+	if err != nil {
+		return err
+	}
+
+	_, err = tx.ExecContext(ctx, sessionInsertPrefix, sessionRowArgs(snapshot, fields)...)
+	return err
+}
+
+// addItemTx inserts a session item within a transaction.
+func (s *SQLiteSessionStore) addItemTx(ctx context.Context, tx *sql.Tx, sessionID string, position int, item Item) error {
+	switch {
+	case item.Message != nil:
+		msgJSON, err := json.Marshal(item.Message.Message)
+		if err != nil {
+			return fmt.Errorf("marshaling message: %w", err)
+		}
+		_, err = tx.ExecContext(ctx,
+			`INSERT INTO session_items (session_id, position, item_type, agent_name, message_json, implicit)
+			 VALUES (?, ?, 'message', ?, ?, ?)`,
+			sessionID, position, item.Message.AgentName, string(msgJSON), item.Message.Implicit)
+		return err
+
+	case item.SubSession != nil:
+		subSession := item.SubSession
+		if err := s.saveSubSessionTx(ctx, tx, sessionID, subSession); err != nil {
+			return err
+		}
+
+		_, err := tx.ExecContext(ctx,
+			`INSERT INTO session_items (session_id, position, item_type, subsession_id)
+			 VALUES (?, ?, 'subsession', ?)`,
+			sessionID, position, subSession.ID)
+		return err
+
+	case item.Summary != "":
+		usageJSON, compactionJSON, err := summaryColumns(item)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx,
+			`INSERT INTO session_items (session_id, position, item_type, summary_text, first_kept_entry, cost, model, usage_json, message_json, unpriced, compaction_id)
+			 VALUES (?, ?, 'summary', ?, ?, ?, ?, ?, ?, ?, ?)`,
+			sessionID, position, item.Summary, item.FirstKeptEntry, item.Cost, item.Model, usageJSON, compactionJSON, item.Unpriced, item.CompactionID)
+		return err
+
+	case item.AuxiliaryUsage != nil:
+		data, err := json.Marshal(item.AuxiliaryUsage)
+		if err != nil {
+			return fmt.Errorf("marshaling auxiliary usage: %w", err)
+		}
+		_, err = tx.ExecContext(ctx,
+			`INSERT INTO session_items (session_id, position, item_type, message_json) VALUES (?, ?, 'auxiliary_usage', ?)`,
+			sessionID, position, string(data))
+		return err
+
+	case item.Evaluation != nil:
+		evaluationJSON, err := json.Marshal(item.Evaluation)
+		if err != nil {
+			return fmt.Errorf("marshaling evaluation: %w", err)
+		}
+		_, err = tx.ExecContext(ctx,
+			`INSERT INTO session_items (session_id, position, item_type, message_json)
+			 VALUES (?, ?, 'evaluation', ?)`,
+			sessionID, position, string(evaluationJSON))
+		return err
+
+	case item.RoutingDecision != nil:
+		decisionJSON, err := json.Marshal(item.RoutingDecision)
+		if err != nil {
+			return fmt.Errorf("marshaling routing decision: %w", err)
+		}
+		_, err = tx.ExecContext(ctx,
+			`INSERT INTO session_items (session_id, position, item_type, message_json)
+			 VALUES (?, ?, 'routing_decision', ?)`,
+			sessionID, position, string(decisionJSON))
+		return err
+
+	case item.Error != nil:
+		errJSON, err := json.Marshal(item.Error)
+		if err != nil {
+			return fmt.Errorf("marshaling error: %w", err)
+		}
+		_, err = tx.ExecContext(ctx,
+			`INSERT INTO session_items (session_id, position, item_type, message_json)
+			 VALUES (?, ?, 'error', ?)`,
+			sessionID, position, string(errJSON))
+		return err
+
+	case item.Termination != nil:
+		// Terminations reuse the message_json column like error items;
+		// item_type discriminates the row, so no schema migration is needed.
+		termJSON, err := json.Marshal(item.Termination)
+		if err != nil {
+			return fmt.Errorf("marshaling termination: %w", err)
+		}
+		_, err = tx.ExecContext(ctx,
+			`INSERT INTO session_items (session_id, position, item_type, message_json)
+			 VALUES (?, ?, 'termination', ?)`,
+			sessionID, position, string(termJSON))
+		return err
+
+	default:
+		return nil // Empty item, skip
+	}
+}
+
+// PersistCompaction commits the compaction metadata and summary row in one
+// transaction so a reload cannot observe only half of the continuation state.
+func (s *SQLiteSessionStore) PersistCompaction(ctx context.Context, compacted *Session, inputTokens, outputTokens int64, item Item) error {
+	if compacted.ID == "" {
+		return ErrEmptyID
+	}
+	usageJSON, compactionJSON, err := summaryColumns(item)
+	if err != nil {
+		return err
+	}
+	snapshot, resultingCost := compactionSessionSnapshot(compacted, inputTokens, outputTokens, item)
+	fields, err := sessionPersistedFieldsOf(snapshot)
+	if err != nil {
+		return err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	result, err := tx.ExecContext(ctx,
+		sessionInsertPrefix+`
+		ON CONFLICT(id) DO UPDATE SET
+			input_tokens = excluded.input_tokens,
+			output_tokens = excluded.output_tokens,
+			cost = excluded.cost
+		WHERE sessions.origin = excluded.origin`,
+		sessionRowArgs(snapshot, fields)...)
+	if err != nil {
+		return err
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rowsAffected == 0 {
+		return fmt.Errorf("persist compaction %q: %w", snapshot.ID, ErrOriginMismatch)
+	}
+
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO session_items (session_id, position, item_type, summary_text, first_kept_entry, cost, model, usage_json, message_json, unpriced, compaction_id)
+		 VALUES (?, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?), 'summary', ?, ?, ?, ?, ?, ?, ?, ?)`,
+		snapshot.ID, snapshot.ID, item.Summary, item.FirstKeptEntry, item.Cost, item.Model, usageJSON, compactionJSON, item.Unpriced, item.CompactionID)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	compacted.applyCompaction(inputTokens, outputTokens, resultingCost, item)
+	return nil
+}
+
+// AddSummary adds a summary item to a session at the next position.
+func (s *SQLiteSessionStore) AddSummary(ctx context.Context, sessionID string, item Item) error {
+	if sessionID == "" {
+		return ErrEmptyID
+	}
+
+	usageJSON, compactionJSON, err := summaryColumns(item)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO session_items (session_id, position, item_type, summary_text, first_kept_entry, cost, model, usage_json, message_json, unpriced, compaction_id)
+		 VALUES (?, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?), 'summary', ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sessionID, sessionID, item.Summary, item.FirstKeptEntry, item.Cost, item.Model, usageJSON, compactionJSON, item.Unpriced, item.CompactionID)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// summaryColumns serializes a summary item's usage and native compaction for
+// the usage_json and message_json columns. Nil maps to the empty string and
+// NULL respectively so old rows and plain LLM summaries look the same on load.
+func summaryColumns(item Item) (usageJSON string, compactionJSON sql.NullString, err error) {
+	if item.Usage != nil {
+		b, err := json.Marshal(item.Usage)
+		if err != nil {
+			return "", sql.NullString{}, fmt.Errorf("marshaling summary usage: %w", err)
+		}
+		usageJSON = string(b)
+	}
+	if item.Compaction != nil {
+		b, err := json.Marshal(item.Compaction)
+		if err != nil {
+			return "", sql.NullString{}, fmt.Errorf("marshaling summary compaction: %w", err)
+		}
+		compactionJSON = sql.NullString{String: string(b), Valid: true}
+	}
+	return usageJSON, compactionJSON, nil
+}
+
+// AddError appends a recorded error item to a session at the next position.
+// The error payload is stored as JSON in the message_json column, reusing the
+// existing schema (item_type discriminates the row).
+func (s *SQLiteSessionStore) AddError(ctx context.Context, sessionID string, e *Error) error {
+	if sessionID == "" {
+		return ErrEmptyID
+	}
+
+	errJSON, err := json.Marshal(e)
+	if err != nil {
+		return fmt.Errorf("marshaling error: %w", err)
+	}
+
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO session_items (session_id, position, item_type, message_json)
+		 VALUES (?, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?), 'error', ?)`,
+		sessionID, sessionID, string(errJSON))
+	return err
+}
+
+// AddEvaluation stores the payload in message_json, including nullable cost.
+func (s *SQLiteSessionStore) AddEvaluation(ctx context.Context, sessionID string, e *Evaluation) error {
+	if sessionID == "" {
+		return ErrEmptyID
+	}
+	if e == nil {
+		return nil
+	}
+	evaluationJSON, err := json.Marshal(e)
+	if err != nil {
+		return fmt.Errorf("marshaling evaluation: %w", err)
+	}
+	// Deduplicate in the same statement so concurrent deliveries cannot race.
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO session_items (session_id, position, item_type, message_json)
+		 SELECT ?, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?), 'evaluation', ?
+		 WHERE NOT EXISTS (SELECT 1 FROM session_items WHERE session_id = ? AND item_type = 'evaluation' AND json_extract(message_json, '$.id') = ?)`,
+		sessionID, sessionID, string(evaluationJSON), sessionID, e.ID)
+	return err
+}
+
+// AddRoutingDecision appends a control-decision record once per decision ID.
+func (s *SQLiteSessionStore) AddRoutingDecision(ctx context.Context, sessionID string, decision *RoutingDecision) error {
+	if sessionID == "" {
+		return ErrEmptyID
+	}
+	if decision == nil {
+		return nil
+	}
+	decisionJSON, err := json.Marshal(decision)
+	if err != nil {
+		return fmt.Errorf("marshaling routing decision: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO session_items (session_id, position, item_type, message_json)
+		 SELECT ?, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?), 'routing_decision', ?
+		 WHERE NOT EXISTS (SELECT 1 FROM session_items WHERE session_id = ? AND item_type = 'routing_decision' AND json_extract(message_json, '$.id') = ?)`,
+		sessionID, sessionID, string(decisionJSON), sessionID, decision.ID)
+	return err
+}
+
+// UpdateSessionTokens updates only token/cost fields.
+func (s *SQLiteSessionStore) UpdateSessionTokens(ctx context.Context, sessionID string, inputTokens, outputTokens int64, cost float64) error {
+	if sessionID == "" {
+		return ErrEmptyID
+	}
+	_, err := s.db.ExecContext(ctx,
+		"UPDATE sessions SET input_tokens = ?, output_tokens = ?, cost = ? WHERE id = ?",
+		inputTokens, outputTokens, cost, sessionID)
+	return err
+}
+
+// UpdateSessionTitle updates only the title, marking it as manual and bumping version.
+func (s *SQLiteSessionStore) UpdateSessionTitle(ctx context.Context, sessionID, title string) error {
+	if sessionID == "" {
+		return ErrEmptyID
+	}
+	_, err := s.db.ExecContext(ctx,
+		"UPDATE sessions SET title = ?, title_source = ?, title_version = title_version + 1 WHERE id = ?",
+		title, string(TitleSourceManual), sessionID)
+	return err
+}
+
+func (s *SQLiteSessionStore) UpdateTitleState(ctx context.Context, id, origin string, change TitleChange) (TitleState, bool, error) {
+	if id == "" {
+		return TitleState{}, false, ErrEmptyID
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return TitleState{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var storedOrigin string
+	var state TitleState
+	err = tx.QueryRowContext(ctx,
+		`SELECT origin, title, title_source, title_version, title_auto_attempts, title_refined
+         FROM sessions WHERE id = ?`, id,
+	).Scan(&storedOrigin, &state.Title, &state.Source, &state.Version, &state.AutoAttempts, &state.Refined)
+	if errors.Is(err, sql.ErrNoRows) {
+		return TitleState{}, false, ErrNotFound
+	}
+	if err != nil {
+		return TitleState{}, false, err
+	}
+	if storedOrigin != origin {
+		return TitleState{}, false, ErrOriginMismatch
+	}
+	state.Source = normalizeTitleSource(state.Title, state.Source)
+	next := state
+	if !change(&next) {
+		return state, false, nil
+	}
+	_, err = tx.ExecContext(ctx,
+		`UPDATE sessions SET title = ?, title_source = ?, title_version = ?, title_auto_attempts = ?, title_refined = ? WHERE id = ?`,
+		next.Title, next.Source, next.Version, next.AutoAttempts, next.Refined, id)
+	if err != nil {
+		return TitleState{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return TitleState{}, false, err
+	}
+	return next, true, nil
+}

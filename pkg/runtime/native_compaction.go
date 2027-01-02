@@ -112,7 +112,7 @@ func (c *compactionCoordinator) compactNatively(ctx context.Context, sess *sessi
 
 	agentTools = toolsForProvider(ctx, native, agentTools)
 	if c.deps.budget.checkExceeded != nil {
-		if err := c.deps.budget.checkExceeded(a, events); err != nil {
+		if err := c.deps.budget.checkExceeded(ctx, a, events); err != nil {
 			return nil, err
 		}
 	}
@@ -130,7 +130,7 @@ func (c *compactionCoordinator) compactNatively(ctx context.Context, sess *sessi
 	}
 	if res == nil {
 		if c.deps.budget.recordNative != nil {
-			c.deps.budget.recordNative(sess, a, nil, nil, now().Sub(started), events)
+			c.deps.budget.recordNative(ctx, sess, a, nil, nil, now().Sub(started), events)
 		}
 		return nil, nil
 	}
@@ -147,7 +147,7 @@ func (c *compactionCoordinator) compactNatively(ctx context.Context, sess *sessi
 	}
 	messageCost := compactionCost(res, m, modelID, native.BaseConfig())
 	if c.deps.budget.recordNative != nil {
-		c.deps.budget.recordNative(sess, a, &res.Usage, messageCost, now().Sub(started), events)
+		c.deps.budget.recordNative(ctx, sess, a, &res.Usage, messageCost, now().Sub(started), events)
 	}
 	if strings.TrimSpace(res.Summary) == "" {
 		slog.WarnContext(ctx, "Compaction skipped: native compaction produced no summary",

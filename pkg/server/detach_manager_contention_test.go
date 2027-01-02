@@ -60,7 +60,7 @@ func TestAttachedPostEOFIndependentOfOtherColdSource(t *testing.T) {
 		slow := &gatedColdConfig{config.NewBytesSource("slow.yaml", nil), make(chan struct{}), make(chan struct{})}
 		sm := NewSessionManager(ctx, nil, store, 0, &config.RuntimeConfig{})
 		sm.Sources = config.Sources{"slow.yaml": slow, "warm.yaml": config.NewBytesSource("warm.yaml", []byte(plainConfig))}
-		sm.newRuntime = func(context.Context, *team.Team, ...runtime.Opt) (runtime.Runtime, error) {
+		sm.factory.newRuntime = func(context.Context, *team.Team, ...runtime.Opt) (runtime.Runtime, error) {
 			return &closeTrackingRuntime{}, nil
 		}
 		rt := &gatedAttachedPostRuntime{started: make(chan struct{}), output: make(chan runtime.Event)}

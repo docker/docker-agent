@@ -136,7 +136,7 @@ func newAttachedForegroundBudget(t *testing.T) (*SessionManager, *session.Sessio
 	sm := newAPIRuntimeConfigManager(t, rc, agentsYAML+fmt.Sprintf(apiBudgetModelsYAML, rc.ModelsGateway))
 	spent := make(chan struct{})
 	var model *apiBudgetDelegatingModel
-	sm.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
+	sm.factory.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
 		a, err := tm.Agent("root")
 		if err != nil {
 			return nil, err
@@ -151,7 +151,7 @@ func newAttachedForegroundBudget(t *testing.T) (*SessionManager, *session.Sessio
 	}
 	sess, err := sm.CreateSession(t.Context(), session.New(session.WithTitle("delete attached while flushing")))
 	require.NoError(t, err)
-	rt, _, tm, err := sm.runtimeForSession(t.Context(), sess, "agent.yaml", "root", sm.runConfig)
+	rt, _, tm, err := sm.factory.Build(t.Context(), sess, "agent.yaml", "root", sm.sessionElicitationSink(sess.ID))
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		require.NoError(t, rt.Close())

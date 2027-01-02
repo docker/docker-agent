@@ -199,6 +199,52 @@ func TestNewScript_NumberArg(t *testing.T) {
 	assert.Equal(t, "hello\nhello\nhello\n", strings.ReplaceAll(result.Output, "\r\n", "\n"))
 }
 
+func TestScriptShellTool_NumberFormat(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, value, want string
+	}{
+		{name: "zero", value: `0`, want: "0"},
+		{name: "million", value: `1000000`, want: "1000000"},
+		{name: "above 2^53", value: `9007199254740993`, want: "9007199254740993"},
+		{name: "negative", value: `-1234567`, want: "-1234567"},
+		{name: "decimal", value: `1766000000.25`, want: "1766000000.25"},
+		{name: "whole decimal", value: `3.0`, want: "3"},
+		{name: "exponent", value: `1e6`, want: "1000000"},
+		{name: "whole decimal above 2^53", value: `9007199254740993.0`, want: "9007199254740993"},
+		{name: "exponent above 2^53", value: `9.007199254740993e15`, want: "9007199254740993"},
+		{name: "negative exponent", value: `-2.50E-3`, want: "-0.0025"},
+		{name: "huge exponent", value: `1e1000000`, want: "1e1000000"},
+		{name: "numeric string", value: `"1e6"`, want: "1e6"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			tool, err := NewScript(map[string]latest.ScriptShellToolConfig{
+				"show": {
+					Cmd:  printEnvValueCmd("id"),
+					Args: map[string]any{"id": map[string]any{"type": "number"}},
+				},
+			}, os.Environ())
+			require.NoError(t, err)
+
+			allTools, err := tool.Tools(t.Context())
+			require.NoError(t, err)
+			require.Len(t, allTools, 1)
+
+			result, err := allTools[0].Handler(t.Context(), tools.ToolCall{
+				Function: tools.FunctionCall{Arguments: `{"id": ` + tt.value + `}`},
+			}, tools.NopRuntime{})
+			require.NoError(t, err)
+			require.False(t, result.IsError, "unexpected error: %s", result.Output)
+			assert.Equal(t, tt.want, result.Output)
+		})
+	}
+}
+
 func TestScriptShellTool_DropsUndeclaredArgs(t *testing.T) {
 	t.Parallel()
 	// The command lists the spawned process's full environment. With base

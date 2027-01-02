@@ -69,7 +69,10 @@ const openAINewValidator = `func RegisterFieldValidator[T any, V string | bool |
 type FieldValidator = validationEntry
 
 func NewFieldValidator[T any, V string | bool | int | float64](fieldName string, values ...V) FieldValidator {
-	parentType := reflect.TypeFor[T]()`
+	return newFieldValidator(reflect.TypeFor[T](), fieldName, values...)
+}
+
+func newFieldValidator[V string | bool | int | float64](parentType reflect.Type, fieldName string, values ...V) FieldValidator {`
 
 const openAILazyRegistry = `package apijson
 

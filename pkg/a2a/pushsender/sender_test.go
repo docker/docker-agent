@@ -3,6 +3,7 @@ package pushsender
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -11,9 +12,12 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -512,4 +516,581 @@ func TestRedactURL(t *testing.T) {
 	assert.Equal(t, "https://hook.example:8443", RedactURL("https://u:p@hook.example:8443/a/b?sig=x#frag"))
 	assert.Equal(t, "<invalid url>", RedactURL("/relative?sig=x"))
 	assert.Equal(t, "<invalid url>", RedactURL("https://hook.example/%zz"))
+}
+
+func serializedSize(t *testing.T, ev a2a.Event) int {
+	t.Helper()
+	b, err := json.Marshal(a2a.StreamResponse{Event: ev})
+	require.NoError(t, err)
+	return len(b)
+}
+
+func artifactEvent(taskID a2a.TaskID, id, pad string) a2a.Event {
+	return &a2a.TaskArtifactUpdateEvent{
+		TaskID:    taskID,
+		ContextID: "ctx",
+		Artifact:  &a2a.Artifact{ID: a2a.ArtifactID(id), Name: pad},
+	}
+}
+
+func paddedStatusEvent(state a2a.TaskState, pad string) a2a.Event {
+	return &a2a.TaskStatusUpdateEvent{
+		TaskID:    "t1",
+		ContextID: "ctx-" + pad,
+		Status:    a2a.TaskStatus{State: state},
+	}
+}
+
+func eventLabel(sr a2a.StreamResponse) string {
+	switch ev := sr.Event.(type) {
+	case *a2a.TaskArtifactUpdateEvent:
+		return string(ev.Artifact.ID)
+	case *a2a.TaskStatusUpdateEvent:
+		return string(ev.Status.State)
+	default:
+		return "unknown"
+	}
+}
+
+func waitSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-t.Context().Done():
+		t.Fatalf("context canceled waiting for %s: %v", what, t.Context().Err())
+	case <-timer.C:
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+func receiveString(t *testing.T, ch <-chan string, what string) string {
+	t.Helper()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case v := <-ch:
+		return v
+	case <-t.Context().Done():
+		t.Fatalf("context canceled waiting for %s: %v", what, t.Context().Err())
+		return ""
+	case <-timer.C:
+		t.Fatalf("timed out waiting for %s", what)
+		return ""
+	}
+}
+
+func TestMaxPendingBytesDropsIntermediateKeepsExisting(t *testing.T) {
+	t.Parallel()
+
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	received := make(chan string, 8)
+	var first sync.Once
+	webhook := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		first.Do(func() {
+			started <- struct{}{}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		})
+		if r.Context().Err() != nil {
+			return
+		}
+		var sr a2a.StreamResponse
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&sr)) {
+			return
+		}
+		received <- eventLabel(sr)
+	}))
+	t.Cleanup(func() {
+		releaseOnce()
+		webhook.Close()
+	})
+
+	d0 := artifactEvent("t1", "a0", "")
+	d1 := artifactEvent("t1", "a1", "payload")
+	d2 := artifactEvent("t1", "a2", "payload")
+	d3 := artifactEvent("t1", "a3", "payload")
+
+	logger, logs := testLogger()
+	s := New(Config{
+		AllowPrivateNetworks: true,
+		MaxPendingBytes:      serializedSize(t, d1) + serializedSize(t, d2),
+		Logger:               logger,
+	})
+	cfg := &a2a.PushConfig{ID: "c1", TaskID: "t1", URL: webhook.URL + "/hook?sig=secret"}
+
+	require.NoError(t, s.SendPush(t.Context(), cfg, d0))
+	waitSignal(t, started, "first delivery to start")
+
+	require.NoError(t, s.SendPush(t.Context(), cfg, d1))
+	require.NoError(t, s.SendPush(t.Context(), cfg, d2))
+	require.NoError(t, s.SendPush(t.Context(), cfg, d3))
+
+	releaseOnce()
+	closeSender(t, s)
+	close(received)
+
+	var got []string
+	for id := range received {
+		got = append(got, id)
+	}
+	assert.Equal(t, []string{"a0", "a1", "a2"}, got)
+	assert.Contains(t, logs.String(), "pending byte limit reached")
+	assert.NotContains(t, logs.String(), "secret")
+}
+
+func TestMaxPendingBytesDropsOversizedWithoutEvicting(t *testing.T) {
+	t.Parallel()
+
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	received := make(chan string, 8)
+	var first sync.Once
+	webhook := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		first.Do(func() {
+			started <- struct{}{}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		})
+		if r.Context().Err() != nil {
+			return
+		}
+		var sr a2a.StreamResponse
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&sr)) {
+			return
+		}
+		received <- eventLabel(sr)
+	}))
+	t.Cleanup(func() {
+		releaseOnce()
+		webhook.Close()
+	})
+
+	d0 := artifactEvent("t1", "a0", "")
+	d1 := artifactEvent("t1", "a1", "small")
+	oversized := paddedStatusEvent(a2a.TaskStateCompleted, strings.Repeat("x", 512))
+	maxBytes := serializedSize(t, d1) + 64
+	require.Greater(t, serializedSize(t, oversized), maxBytes)
+
+	logger, logs := testLogger()
+	s := New(Config{
+		AllowPrivateNetworks: true,
+		MaxPendingBytes:      maxBytes,
+		Logger:               logger,
+	})
+	cfg := &a2a.PushConfig{ID: "c1", TaskID: "t1", URL: webhook.URL + "/hook?sig=secret"}
+
+	require.NoError(t, s.SendPush(t.Context(), cfg, d0))
+	waitSignal(t, started, "first delivery to start")
+
+	require.NoError(t, s.SendPush(t.Context(), cfg, d1))
+	require.NoError(t, s.SendPush(t.Context(), cfg, oversized))
+
+	releaseOnce()
+	closeSender(t, s)
+	close(received)
+
+	var got []string
+	for id := range received {
+		got = append(got, id)
+	}
+	assert.Equal(t, []string{"a0", "a1"}, got)
+	assert.Contains(t, logs.String(), "payload exceeds pending byte limit")
+	assert.NotContains(t, logs.String(), "secret")
+}
+
+func TestMaxPendingBytesFinalEvictsIntermediates(t *testing.T) {
+	t.Parallel()
+
+	t.Run("same queue", func(t *testing.T) {
+		t.Parallel()
+
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		releaseOnce := sync.OnceFunc(func() { close(release) })
+		received := make(chan string, 8)
+		var first sync.Once
+		webhook := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			first.Do(func() {
+				started <- struct{}{}
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+			})
+			if r.Context().Err() != nil {
+				return
+			}
+			var sr a2a.StreamResponse
+			if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&sr)) {
+				return
+			}
+			received <- eventLabel(sr)
+		}))
+		t.Cleanup(func() {
+			releaseOnce()
+			webhook.Close()
+		})
+
+		d0 := artifactEvent("t1", "d0", "")
+		inter1 := artifactEvent("t1", "i1", strings.Repeat("a", 128))
+		inter2 := artifactEvent("t1", "i2", strings.Repeat("b", 128))
+		finalEv := statusEvent(a2a.TaskStateCompleted)
+		require.LessOrEqual(t, serializedSize(t, finalEv), serializedSize(t, inter1))
+
+		s := New(Config{
+			AllowPrivateNetworks: true,
+			MaxPendingBytes:      serializedSize(t, inter1) + serializedSize(t, inter2),
+		})
+		cfg := &a2a.PushConfig{ID: "c1", TaskID: "t1", URL: webhook.URL}
+
+		require.NoError(t, s.SendPush(t.Context(), cfg, d0))
+		waitSignal(t, started, "first delivery to start")
+
+		require.NoError(t, s.SendPush(t.Context(), cfg, inter1))
+		require.NoError(t, s.SendPush(t.Context(), cfg, inter2))
+		require.NoError(t, s.SendPush(t.Context(), cfg, finalEv))
+
+		releaseOnce()
+		closeSender(t, s)
+		close(received)
+
+		var got []string
+		for id := range received {
+			got = append(got, id)
+		}
+		assert.Equal(t, []string{"d0", "i2", string(a2a.TaskStateCompleted)}, got)
+	})
+
+	t.Run("cross queue", func(t *testing.T) {
+		t.Parallel()
+
+		started1 := make(chan struct{}, 1)
+		started2 := make(chan struct{}, 1)
+		release := make(chan struct{})
+		releaseOnce := sync.OnceFunc(func() { close(release) })
+		received1 := make(chan string, 8)
+		received2 := make(chan string, 8)
+		var first1, first2 sync.Once
+		webhook := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			var sr a2a.StreamResponse
+			if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&sr)) {
+				return
+			}
+			label := eventLabel(sr)
+			switch r.URL.Path {
+			case "/q1":
+				first1.Do(func() {
+					started1 <- struct{}{}
+					select {
+					case <-release:
+					case <-r.Context().Done():
+					}
+				})
+				if r.Context().Err() != nil {
+					return
+				}
+				received1 <- label
+			case "/q2":
+				first2.Do(func() {
+					started2 <- struct{}{}
+					select {
+					case <-release:
+					case <-r.Context().Done():
+					}
+				})
+				if r.Context().Err() != nil {
+					return
+				}
+				received2 <- label
+			}
+		}))
+		t.Cleanup(func() {
+			releaseOnce()
+			webhook.Close()
+		})
+
+		d01 := artifactEvent("t1", "d0-1", "")
+		d02 := artifactEvent("t2", "d0-2", "")
+		final1 := paddedStatusEvent(a2a.TaskStateInputRequired, "f1")
+		inter2 := artifactEvent("t2", "i2", strings.Repeat("p", 128))
+		final2 := paddedStatusEvent(a2a.TaskStateCompleted, "f2")
+		require.LessOrEqual(t, serializedSize(t, final2), serializedSize(t, inter2))
+
+		s := New(Config{
+			AllowPrivateNetworks: true,
+			MaxPendingBytes:      serializedSize(t, final1) + serializedSize(t, inter2),
+		})
+		cfg1 := &a2a.PushConfig{ID: "c1", TaskID: "t1", URL: webhook.URL + "/q1"}
+		cfg2 := &a2a.PushConfig{ID: "c2", TaskID: "t2", URL: webhook.URL + "/q2"}
+
+		require.NoError(t, s.SendPush(t.Context(), cfg1, d01))
+		require.NoError(t, s.SendPush(t.Context(), cfg2, d02))
+		waitSignal(t, started1, "q1 first delivery to start")
+		waitSignal(t, started2, "q2 first delivery to start")
+
+		require.NoError(t, s.SendPush(t.Context(), cfg1, final1))
+		require.NoError(t, s.SendPush(t.Context(), cfg2, inter2))
+		require.NoError(t, s.SendPush(t.Context(), cfg1, final2))
+
+		releaseOnce()
+		closeSender(t, s)
+		close(received1)
+		close(received2)
+
+		var got1, got2 []string
+		for id := range received1 {
+			got1 = append(got1, id)
+		}
+		for id := range received2 {
+			got2 = append(got2, id)
+		}
+		assert.Equal(t, []string{"d0-1", string(a2a.TaskStateInputRequired), string(a2a.TaskStateCompleted)}, got1)
+		assert.Equal(t, []string{"d0-2"}, got2)
+	})
+
+	t.Run("insufficient intermediates leaves state intact", func(t *testing.T) {
+		t.Parallel()
+
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		releaseOnce := sync.OnceFunc(func() { close(release) })
+		received := make(chan string, 8)
+		var first sync.Once
+		webhook := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			first.Do(func() {
+				started <- struct{}{}
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+			})
+			if r.Context().Err() != nil {
+				return
+			}
+			var sr a2a.StreamResponse
+			if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&sr)) {
+				return
+			}
+			received <- eventLabel(sr)
+		}))
+		t.Cleanup(func() {
+			releaseOnce()
+			webhook.Close()
+		})
+
+		d0 := artifactEvent("t1", "d0", "")
+		final1 := paddedStatusEvent(a2a.TaskStateInputRequired, strings.Repeat("a", 256))
+		inter1 := artifactEvent("t1", "i1", "small")
+		final2 := paddedStatusEvent(a2a.TaskStateCompleted, strings.Repeat("b", 256))
+
+		maxBytes := serializedSize(t, final1) + serializedSize(t, inter1)
+		require.LessOrEqual(t, serializedSize(t, final2), maxBytes)
+		require.Greater(t, serializedSize(t, final1)+serializedSize(t, final2), maxBytes)
+
+		logger, logs := testLogger()
+		s := New(Config{
+			AllowPrivateNetworks: true,
+			MaxPendingBytes:      maxBytes,
+			Logger:               logger,
+		})
+		cfg := &a2a.PushConfig{ID: "c1", TaskID: "t1", URL: webhook.URL}
+
+		require.NoError(t, s.SendPush(t.Context(), cfg, d0))
+		waitSignal(t, started, "first delivery to start")
+
+		require.NoError(t, s.SendPush(t.Context(), cfg, final1))
+		require.NoError(t, s.SendPush(t.Context(), cfg, inter1))
+		require.NoError(t, s.SendPush(t.Context(), cfg, final2))
+
+		releaseOnce()
+		closeSender(t, s)
+		close(received)
+
+		var got []string
+		for id := range received {
+			got = append(got, id)
+		}
+		assert.Equal(t, []string{"d0", string(a2a.TaskStateInputRequired), "i1"}, got)
+		assert.Contains(t, logs.String(), "pending byte limit reached")
+	})
+}
+
+func TestPendingBytesAccountingResetsAfterDrainAndAbandon(t *testing.T) {
+	t.Parallel()
+
+	t.Run("normal drain", func(t *testing.T) {
+		t.Parallel()
+
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		releaseOnce := sync.OnceFunc(func() { close(release) })
+		received := make(chan string, 8)
+		var first sync.Once
+		webhook := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			first.Do(func() {
+				started <- struct{}{}
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+			})
+			if r.Context().Err() != nil {
+				return
+			}
+			var sr a2a.StreamResponse
+			if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&sr)) {
+				return
+			}
+			received <- eventLabel(sr)
+		}))
+		t.Cleanup(func() {
+			releaseOnce()
+			webhook.Close()
+		})
+
+		d0 := artifactEvent("t1", "a0", "same-size")
+		d1 := artifactEvent("t1", "a1", "same-size")
+		d2 := artifactEvent("t1", "a2", "same-size")
+
+		logger, logs := testLogger()
+		s := New(Config{
+			AllowPrivateNetworks: true,
+			MaxPendingBytes:      serializedSize(t, d1),
+			Logger:               logger,
+		})
+		cfg := &a2a.PushConfig{ID: "c1", TaskID: "t1", URL: webhook.URL}
+
+		require.NoError(t, s.SendPush(t.Context(), cfg, d0))
+		waitSignal(t, started, "first delivery to start")
+
+		require.NoError(t, s.SendPush(t.Context(), cfg, d1))
+		releaseOnce()
+
+		assert.Equal(t, "a0", receiveString(t, received, "a0 delivery"))
+		assert.Equal(t, "a1", receiveString(t, received, "a1 delivery"))
+
+		require.NoError(t, s.SendPush(t.Context(), cfg, d2))
+		closeSender(t, s)
+
+		assert.Equal(t, "a2", receiveString(t, received, "a2 delivery"))
+		assert.Empty(t, logs.String())
+
+		s.mu.Lock()
+		pendingBytes := s.pendingBytes
+		s.mu.Unlock()
+		assert.Zero(t, pendingBytes)
+	})
+
+	t.Run("close abandons queued deliveries", func(t *testing.T) {
+		t.Parallel()
+
+		logger, logs := testLogger()
+		s := New(Config{AllowPrivateNetworks: true, MaxConcurrent: 1, Logger: logger})
+		// Hold the sole semaphore slot across Close so drain cannot deliver and
+		// must abandon the remaining queued payloads when baseCtx is canceled.
+		s.sem <- struct{}{}
+		defer func() { <-s.sem }()
+
+		cfg := &a2a.PushConfig{ID: "c2", TaskID: "t2", URL: "http://127.0.0.1:1/hook"}
+		for _, id := range []string{"b1", "b2", "b3"} {
+			require.NoError(t, s.SendPush(t.Context(), cfg, artifactEvent("t2", id, "queued")))
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		err := s.Close(ctx)
+		require.ErrorIs(t, err, context.Canceled)
+
+		assert.Contains(t, logs.String(), "Dropping push notifications on shutdown")
+		s.mu.Lock()
+		pendingBytes := s.pendingBytes
+		queueCount := len(s.queues)
+		s.mu.Unlock()
+		assert.Zero(t, pendingBytes)
+		assert.Zero(t, queueCount)
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestMaxPendingBytesCountsSlotWaitingDeliveriesAcrossQueues(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		d1 := artifactEvent("t1", "a1", "payload")
+		d2 := artifactEvent("t2", "a2", "payload")
+		d3 := artifactEvent("t3", "a3", "payload")
+		maxBytes := serializedSize(t, d1) + serializedSize(t, d2)
+
+		var (
+			mu  sync.Mutex
+			got []string
+		)
+		logger, logs := testLogger()
+		s := New(Config{
+			AllowPrivateNetworks: true,
+			MaxConcurrent:        1,
+			MaxPendingBytes:      maxBytes,
+			Logger:               logger,
+		})
+		s.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			var sr a2a.StreamResponse
+			if assert.NoError(t, json.NewDecoder(r.Body).Decode(&sr)) {
+				mu.Lock()
+				got = append(got, eventLabel(sr))
+				mu.Unlock()
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})
+
+		// Occupy the sole HTTP slot directly so both drains block on s.sem.
+		s.sem <- struct{}{}
+		releaseSlot := sync.OnceFunc(func() { <-s.sem })
+		defer releaseSlot()
+
+		cfg1 := &a2a.PushConfig{ID: "c1", TaskID: "t1", URL: "http://webhook.example/q1"}
+		cfg2 := &a2a.PushConfig{ID: "c2", TaskID: "t2", URL: "http://webhook.example/q2"}
+		cfg3 := &a2a.PushConfig{ID: "c3", TaskID: "t3", URL: "http://webhook.example/q3"}
+
+		require.NoError(t, s.SendPush(t.Context(), cfg1, d1))
+		require.NoError(t, s.SendPush(t.Context(), cfg2, d2))
+		// Wait until both drain goroutines are durably blocked on s.sem.
+		synctest.Wait()
+
+		// Both slot-waiting deliveries must still count against MaxPendingBytes, so
+		// a third queue's intermediate delivery is rejected.
+		require.NoError(t, s.SendPush(t.Context(), cfg3, d3))
+
+		s.mu.Lock()
+		pendingWhileBlocked := s.pendingBytes
+		s.mu.Unlock()
+		assert.Equal(t, maxBytes, pendingWhileBlocked)
+
+		releaseSlot()
+		closeSender(t, s)
+
+		mu.Lock()
+		delivered := slices.Clone(got)
+		mu.Unlock()
+		assert.ElementsMatch(t, []string{"a1", "a2"}, delivered)
+		assert.Contains(t, logs.String(), "pending byte limit reached")
+
+		s.mu.Lock()
+		pendingAfterClose := s.pendingBytes
+		s.mu.Unlock()
+		assert.Zero(t, pendingAfterClose)
+	})
 }

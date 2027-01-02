@@ -79,21 +79,23 @@ The same applies to the run-wide `budget`: every sub-session inside a run (trans
 
 Compaction model calls also count towards the run-wide budget and the compacted agent's named budgets, including when a dedicated compaction model is configured. An exhausted budget skips LLM-based compaction; a hook-supplied summary can still be applied without spending tokens.
 
-## Scope: a budget spans the session
+## Scope: session vs. durable run
 
-Spend accumulates for the life of the **session**, across every message you send — it does not reset each time you hit enter.
+On a non-durable runtime (such as the CLI TUI or `docker agent serve api`),
+spend accumulates in memory for the life of the loaded **session**, across every
+message you send — it does not reset each time you hit enter. Starting a new
+session, restarting the server, or otherwise reconstructing the runtime starts a
+fresh budget, even when resuming stored conversation history and cost totals.
 
-Starting a new session starts a fresh budget. It is a per-session ceiling, not a lifetime quota across sessions.
+On a [durable runtime](../../guides/durable-runtime-recovery/index.md#what-survives-a-restart),
+a budget is scoped to a single **run**: checkpoints save and restore that run's
+spend across suspensions and restarts up to the last saved checkpoint (spend
+from an unfinished step may be lost), while each new run on the conversation
+starts fresh.
 
-The native runtime in `docker agent serve api` enforces both run-wide and named
-budgets across requests while that session's runtime remains loaded. Agent
-switches and delegated sub-sessions share the configured wallets; unrelated
-sessions have independent allowances.
-
-Budget counters are in-memory, not persistent quotas. Restarting the API server
-or otherwise reconstructing a runtime starts fresh counters, even when resuming
-stored conversation history and cost totals. External `harness:` execution does
-not use the native budget-enforcement loop.
+In both cases, agent switches and delegated sub-sessions share the configured
+wallets, and unrelated sessions have independent allowances. External `harness:`
+execution does not use the native budget-enforcement loop.
 
 > [!NOTE]
 > `max_time` measures the time the agents spend **working** — the sum of their turn durations — not wall-clock time since the session opened.

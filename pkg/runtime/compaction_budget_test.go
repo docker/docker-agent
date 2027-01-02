@@ -194,7 +194,7 @@ func TestCompactionExhaustedBudgetPreservesHistory(t *testing.T) {
 		WithModelStore(mockModelStoreWithCostAndLimit{limit: 100_000, cost: modelsdev.Cost{Input: 10, Output: 20}}))
 	require.NoError(t, err)
 	rt.ensureBudget()
-	rt.recordBudget(session.New(), worker, nil, new(0.001), 0, &collectSink{})
+	rt.recordBudget(t.Context(), session.New(), worker, nil, new(0.001), 0, &collectSink{})
 	sess := twoMessageSession()
 	before := sess.MessagesSnapshot()
 	sink := &collectSink{}
@@ -298,7 +298,7 @@ func TestCompactionHookSummaryAllowedWithExhaustedBudget(t *testing.T) {
 		return &hooks.Output{HookSpecificOutput: &hooks.HookSpecificOutput{Summary: "free summary"}}, nil
 	}))
 	rt.ensureBudget()
-	rt.recordBudget(session.New(), root, nil, new(0.001), 0, &collectSink{})
+	rt.recordBudget(t.Context(), session.New(), root, nil, new(0.001), 0, &collectSink{})
 	sess := twoMessageSession()
 	rt.Summarize(t.Context(), sess, "", &collectSink{})
 	require.Len(t, sess.Messages, 3)

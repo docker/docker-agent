@@ -2,6 +2,7 @@ package a2a
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -12,9 +13,12 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/a2a/a2astore"
+	"github.com/docker/docker-agent/pkg/a2a/pushsender"
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/servesafety"
 	"github.com/docker/docker-agent/pkg/session"
@@ -252,4 +256,68 @@ func TestCorsMiddlewareConfigMixedLiteralAndPattern(t *testing.T) {
 		actual := request(http.MethodPost, map[string]string{"Origin": origin, "Authorization": "Bearer secret"})
 		require.Equal(t, origin, actual.Header().Get("Access-Control-Allow-Origin"), "actual response for %s", origin)
 	}
+}
+
+type failingTaskStore struct {
+	taskstore.Store
+
+	failID a2a.TaskID
+	err    error
+}
+
+func (s *failingTaskStore) Get(ctx context.Context, taskID a2a.TaskID) (*taskstore.StoredTask, error) {
+	if taskID == s.failID {
+		return nil, s.err
+	}
+	return s.Store.Get(ctx, taskID)
+}
+
+func TestServer_SanitizesInternalErrors(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	store, err := a2astore.New(ctx, t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+	sender := pushsender.New(pushsender.Config{AllowPrivateNetworks: true})
+	t.Cleanup(func() { _ = sender.Close(ctx) })
+
+	deps := taskDeps{
+		tasks: &failingTaskStore{
+			Store:  store.Tasks(a2asrv.NewTaskStoreAuthenticator()),
+			failID: "boom-task",
+			err:    errors.New("sqlite: /var/secret/a2a.db: disk I/O error"),
+		},
+		pushConfigs: store,
+		pushSender:  sender,
+	}
+
+	_, endpoint := serveA2A(t, deps)
+	client := newA2AClient(t, endpoint)
+
+	// Internal store error must be sanitized without leaking internal details.
+	_, err = client.GetTask(ctx, &a2a.GetTaskRequest{ID: "boom-task"})
+	require.ErrorIs(t, err, a2a.ErrInternalError)
+	assert.NotContains(t, err.Error(), "/var/secret/a2a.db")
+	assert.NotContains(t, err.Error(), "disk I/O error")
+
+	// Standard A2A sentinel errors must still surface.
+	_, err = client.GetTask(ctx, &a2a.GetTaskRequest{ID: "missing-task"})
+	require.ErrorIs(t, err, a2a.ErrTaskNotFound)
+
+	// Create a real task, then trigger a validation *a2a.Error from a2astore.Store.Save.
+	res, err := client.SendMessage(ctx, &a2a.SendMessageRequest{
+		Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hello")),
+	})
+	require.NoError(t, err)
+	task, ok := res.(*a2a.Task)
+	require.True(t, ok, "expected *a2a.Task, got %T", res)
+
+	_, err = client.CreateTaskPushConfig(ctx, &a2a.PushConfig{
+		TaskID: task.ID,
+		URL:    "ftp://hook.example/cb",
+	})
+	require.ErrorIs(t, err, a2a.ErrInvalidParams)
+	assert.Contains(t, err.Error(), "http or https")
 }

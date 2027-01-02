@@ -14,15 +14,16 @@ import (
 
 // One job belongs to one stream; only its owner may apply a result.
 type backgroundCompaction struct {
-	cancel   context.CancelFunc
-	release  func()
-	done     chan struct{}
-	snapshot *session.Session
-	agent    *agent.Agent
-	result   *compactor.Result
-	applied  bool
-	events   []Event
-	mu       sync.Mutex
+	cancel       context.CancelFunc
+	release      func()
+	done         chan struct{}
+	snapshot     *session.Session
+	maxFirstKept int
+	agent        *agent.Agent
+	result       *compactor.Result
+	applied      bool
+	events       []Event
+	mu           sync.Mutex
 }
 
 func (b *backgroundCompaction) Emit(e Event) {
@@ -108,16 +109,16 @@ func (b *backgroundCompaction) poll(ctx context.Context, c *compactionCoordinato
 		}
 	}
 	if valid && ctx.Err() == nil {
-		if b.result.FirstKeptEntry <= 0 || b.result.FirstKeptEntry > len(original) {
-			b.result.FirstKeptEntry = len(original)
+		firstKeptLimit := len(original)
+		if b.maxFirstKept > 0 && b.maxFirstKept < firstKeptLimit {
+			firstKeptLimit = b.maxFirstKept
 		}
-		// A boundary equal to the snapshot length preserves every newly appended item.
-		// Include that tail in pressure accounting rather than resetting to summary-only usage.
-		for _, item := range items[b.result.FirstKeptEntry:] {
-			if item.Message != nil {
-				b.result.InputTokens += compaction.EstimateMessageTokens(&item.Message.Message)
-			}
+		if b.result.FirstKeptEntry <= 0 || b.result.FirstKeptEntry > firstKeptLimit {
+			b.result.FirstKeptEntry = firstKeptLimit
 		}
+		// Include the preserved tail (newly appended items and any excluded pending prompt)
+		// in pressure accounting rather than resetting to summary-only usage.
+		b.result.InputTokens += estimateConversationTailTokens(items, b.result.FirstKeptEntry)
 		outcome = c.applyResult(ctx, sess, b.agent, b.result, compactionReasonThreshold, events)
 		b.applied = outcome == CompactionOutcomeApplied
 		convModel := c.sessionModel(ctx, sess, b.agent)
@@ -131,27 +132,56 @@ func (b *backgroundCompaction) poll(ctx context.Context, c *compactionCoordinato
 }
 
 func (c *compactionCoordinator) startBackground(ctx context.Context, sess *session.Session, a *agent.Agent) *backgroundCompaction {
+	return c.startBackgroundJob(ctx, sess, a, false)
+}
+
+func (c *compactionCoordinator) startBackgroundJob(ctx context.Context, sess *session.Session, a *agent.Agent, excludePendingUser bool) *backgroundCompaction {
 	if !c.acquire(sess.ID) {
 		return nil
 	}
 	snapshot := sess.Clone()
 	snapshot.AgentName = a.Name()
+	input := snapshot
+	var maxFirstKept int
+	var reserveTokens int64
+	var estimator compaction.Estimator
+	if excludePendingUser {
+		pending := inspectPendingUserTurn(sess, 0)
+		if !pending.hasPriorHistory {
+			c.release(sess.ID)
+			return nil
+		}
+		if len(pending.pendingIndices) > 0 {
+			input = cloneExcludingConversationItems(sess, pending.pendingIndices)
+			input.AgentName = a.Name()
+			maxFirstKept = pending.startItem
+			reserveTokens = pending.tokens
+			estimator = pending.estimator
+		}
+	}
 	jobCtx, cancel := context.WithCancel(ctx)
 	if c.deps.budget.warningContext != nil {
 		jobCtx, _ = c.deps.budget.warningContext(jobCtx, sess, warningCompactionBackground)
 	}
-	b := &backgroundCompaction{snapshot: snapshot, agent: a, cancel: cancel, done: make(chan struct{}), release: func() { c.release(sess.ID) }}
+	b := &backgroundCompaction{
+		snapshot:     snapshot,
+		maxFirstKept: maxFirstKept,
+		agent:        a,
+		cancel:       cancel,
+		done:         make(chan struct{}),
+		release:      func() { c.release(sess.ID) },
+	}
 	done := b.done
 	go func() {
 		defer close(done)
-		skip, msg, prompt := c.deps.hooks.preCompact(jobCtx, snapshot, a, preCompactSourceFor(compactionReasonThreshold), b)
+		skip, msg, prompt := c.deps.hooks.preCompact(jobCtx, input, a, preCompactSourceFor(compactionReasonThreshold), b)
 		if skip {
 			if msg != "" {
 				b.Emit(Warning(msg, a.Name()))
 			}
 			return
 		}
-		b.result = c.generate(jobCtx, snapshot, a, prompt, compactionReasonThreshold, b)
+		b.result = c.generate(jobCtx, input, a, prompt, compactionReasonThreshold, b, reserveTokens, estimator)
 	}()
 	return b
 }

@@ -13,27 +13,18 @@ import (
 	"time"
 	"uuid"
 
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/trace"
-
 	"github.com/docker/docker-agent/pkg/api"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/concurrent"
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
-	"github.com/docker/docker-agent/pkg/config/legacy"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/eventmerge"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/sessiontitle"
 	"github.com/docker/docker-agent/pkg/team"
-	"github.com/docker/docker-agent/pkg/teamloader"
-	loaderdefaults "github.com/docker/docker-agent/pkg/teamloader/defaults"
 	"github.com/docker/docker-agent/pkg/tools"
-	"github.com/docker/docker-agent/pkg/version"
 )
 
 type activeRuntimes struct {
@@ -68,9 +59,8 @@ type SessionManager struct {
 	attachmentsOnce sync.Once
 	eventLogReg     *eventLogRegistry
 	sessionStore    session.Store
+	factory         *runtimeFactory
 	Sources         config.Sources
-
-	runConfig *config.RuntimeConfig
 
 	// sessionWorkingDirRoot, when non-empty, confines the user-supplied
 	// working_dir of POST /api/sessions to that directory (see
@@ -78,11 +68,6 @@ type SessionManager struct {
 	// from runConfig.WorkingDir or the process cwd broke long-lived daemons
 	// that open arbitrary host workspaces and was reverted (#3788).
 	sessionWorkingDirRoot string
-
-	// newRuntime, when non-nil, replaces runtime.New as the runtime
-	// constructor in runtimeForSession. Test seam: lets a build fail
-	// deterministically after the team has been loaded.
-	newRuntime func(context.Context, *team.Team, ...runtime.Opt) (runtime.Runtime, error)
 
 	// beforeRunModelSwitch is a test seam for the RunSession lock boundary.
 	beforeRunModelSwitch func()
@@ -99,8 +84,6 @@ type SessionManager struct {
 
 	// beforePersistActiveSession is a test seam for the persistence lock boundary.
 	beforePersistActiveSession func()
-
-	refreshInterval time.Duration
 
 	// streamCoalesceWindow merges streaming deltas served over HTTP (see
 	// WithStreamCoalesceWindow). Zero disables merging.
@@ -119,30 +102,7 @@ type SessionManager struct {
 	sessionReady     chan struct{}
 	sessionReadyOnce sync.Once
 
-	// pendingSafetyDefaults tracks sessions created by CreateSession in this
-	// process without any user/API safety choice. The author-declared YAML
-	// defaults (selected agent safety, then runtime.safety) are only known
-	// once the team is loaded, so they are applied when the first runtime is
-	// built for such a session (see applyAuthorSafetyDefault) and the ID is
-	// dropped. Older persisted sessions resumed with an empty mode never
-	// appear here and are never re-defaulted.
-	pendingSafetyDefaults *concurrent.Map[string, struct{}]
-
-	// followUpInjectors routes follow-ups and idle recalls for an attached
-	// session to its owner instead of queues that are only drained mid-stream.
-	// The injector starts a real turn whose events reach the owner and every
-	// SSE subscriber. Keyed by session ID; set via RegisterFollowUpInjector.
-	followUpInjectors *concurrent.Map[string, FollowUpInjector]
-
-	// recallInjectors routes background recalls for an attached session to its
-	// owner with error propagation so a full recall backlog can be retried.
-	// Keyed by session ID; set via RegisterRecallInjector.
-	recallInjectors *concurrent.Map[string, RecallInjector]
-
-	// followUpKeys deduplicates follow-up requests per session by their
-	// caller-supplied Idempotency-Key, so a retried request that already
-	// landed is not delivered twice. Created lazily per session.
-	followUpKeys *concurrent.Map[string, *idempotencyCache]
+	inputRouter *turnInputRouter
 
 	titleJobs sessiontitle.Coordinator
 }
@@ -151,18 +111,6 @@ type SessionManager struct {
 // callback is invoked from request goroutines (e.g. an SSE handler), so it
 // must be safe to call concurrently across requests.
 type EventSource func(ctx context.Context, send func(any))
-
-// FollowUpInjector delivers a follow-up or idle recall message to the
-// session's owner as if a user had submitted it, starting a real turn.
-// Registered by the attached control plane via
-// [SessionManager.RegisterFollowUpInjector].
-type FollowUpInjector func(ctx context.Context, content string)
-
-// RecallInjector delivers a background recall message to the session's owner
-// and returns an error if the owner cannot accept it (e.g. its recall backlog
-// is full) so the caller can retry later. Registered via
-// [SessionManager.RegisterRecallInjector].
-type RecallInjector func(ctx context.Context, content string) error
 
 // SessionManagerOpt configures a SessionManager created by NewSessionManager.
 type SessionManagerOpt func(*SessionManager)
@@ -193,26 +141,20 @@ func WithStreamCoalesceWindow(window time.Duration) SessionManagerOpt {
 
 // NewSessionManager creates a new session manager.
 func NewSessionManager(ctx context.Context, sources config.Sources, sessionStore session.Store, refreshInterval time.Duration, runConfig *config.RuntimeConfig, opts ...SessionManagerOpt) *SessionManager {
-	loaders := make(config.Sources)
-	for name, source := range sources {
-		loaders[name] = newSourceLoader(ctx, source, refreshInterval)
-	}
+	factory := newRuntimeFactory(ctx, sources, sessionStore, refreshInterval, runConfig)
 
 	sm := &SessionManager{
-		runtimeSessions:       concurrent.NewMap[string, *activeRuntimes](),
-		deletedSessions:       concurrent.NewMap[string, *deletedSession](),
-		eventLogReg:           newEventLogRegistry(),
-		followUpInjectors:     concurrent.NewMap[string, FollowUpInjector](),
-		recallInjectors:       concurrent.NewMap[string, RecallInjector](),
-		followUpKeys:          concurrent.NewMap[string, *idempotencyCache](),
-		pendingSafetyDefaults: concurrent.NewMap[string, struct{}](),
-		sessionStore:          sessionStore,
-		Sources:               loaders,
-		refreshInterval:       refreshInterval,
-		streamCoalesceWindow:  eventmerge.DefaultWindow,
-		runConfig:             runConfig,
-		sessionReady:          make(chan struct{}),
+		runtimeSessions:      concurrent.NewMap[string, *activeRuntimes](),
+		deletedSessions:      concurrent.NewMap[string, *deletedSession](),
+		eventLogReg:          newEventLogRegistry(),
+		inputRouter:          newTurnInputRouter(),
+		sessionStore:         sessionStore,
+		factory:              factory,
+		Sources:              factory.sources,
+		streamCoalesceWindow: eventmerge.DefaultWindow,
+		sessionReady:         make(chan struct{}),
 	}
+	factory.sourcesPtr = &sm.Sources
 	sm.attachmentCoord()
 
 	for _, opt := range opts {
@@ -233,28 +175,12 @@ func (sm *SessionManager) attachmentCoord() *attachmentCoordinator {
 				sm.titleJobs.CancelOwner(sessionID, rs)
 			},
 			detachResources: func(sessionID string) {
-				if sm.followUpInjectors != nil {
-					sm.followUpInjectors.Delete(sessionID)
-				}
-				if sm.recallInjectors != nil {
-					sm.recallInjectors.Delete(sessionID)
-				}
-				if sm.followUpKeys != nil {
-					sm.followUpKeys.Delete(sessionID)
-				}
+				sm.inputRouter.Drop(sessionID)
 				sm.detachEventLog(sessionID)
 			},
 			dropResources: func(sessionID string) {
 				sm.dropEventLog(sessionID)
-				if sm.followUpInjectors != nil {
-					sm.followUpInjectors.Delete(sessionID)
-				}
-				if sm.recallInjectors != nil {
-					sm.recallInjectors.Delete(sessionID)
-				}
-				if sm.followUpKeys != nil {
-					sm.followUpKeys.Delete(sessionID)
-				}
+				sm.inputRouter.Drop(sessionID)
 			},
 			markReady: sm.markReady,
 			onDetachDrain: func() {
@@ -338,7 +264,7 @@ func (sm *SessionManager) appendTitleEvent(rs *activeRuntimes, id string, event 
 }
 
 // sessionElicitationSink returns the OnElicitationRequest handler that
-// runtimeForSession registers on every API/server-created runtime: it
+// runtimeFactory.Build registers on every API/server-created runtime: it
 // appends the event to sessionID's (lazily created) event log, giving
 // out-of-band elicitations — chiefly from detached background jobs — a
 // session-scoped route to any client streaming GET /api/sessions/:id/events,
@@ -376,7 +302,7 @@ func (sm *SessionManager) LastEventSeq(sessionID string) (uint64, bool) {
 // messages through fn (which feeds them to the TUI App so a real turn starts)
 // instead of the runtime follow-up queue. Used by the --listen control plane.
 func (sm *SessionManager) RegisterFollowUpInjector(sessionID string, fn FollowUpInjector) {
-	sm.followUpInjectors.Store(sessionID, fn)
+	sm.inputRouter.RegisterInjector(sessionID, fn)
 }
 
 // RegisterRecallInjector registers fn as the error-returning recall delivery
@@ -384,14 +310,7 @@ func (sm *SessionManager) RegisterFollowUpInjector(sessionID string, fn FollowUp
 // [SessionManager.RegisterFollowUpInjector] so backpressure propagates to the
 // caller.
 func (sm *SessionManager) RegisterRecallInjector(sessionID string, fn RecallInjector) {
-	if sm.recallInjectors == nil {
-		return
-	}
-	if fn == nil {
-		sm.recallInjectors.Delete(sessionID)
-		return
-	}
-	sm.recallInjectors.Store(sessionID, fn)
+	sm.inputRouter.RegisterRecallInjector(sessionID, fn)
 }
 
 type recallHandlerSetter interface {
@@ -708,7 +627,7 @@ func (sm *SessionManager) CreateSession(ctx context.Context, sessionTemplate *se
 	// Copy model-related fields from the template so callers can pin a
 	// specific model when creating a session over the API. The runtime
 	// will pick these up the first time it is built for the session
-	// (see runtimeForSession). Callers that want a model to also appear
+	// (see runtimeFactory.Build). Callers that want a model to also appear
 	// in the picker history should include it in CustomModelsUsed.
 	overrides, customModels := sessionTemplate.ModelStateSnapshot()
 	sess.ReplaceModelState(overrides, customModels)
@@ -723,7 +642,7 @@ func (sm *SessionManager) CreateSession(ctx context.Context, sessionTemplate *se
 	// Mark the session so the first runtime build applies them exactly once
 	// (see applyAuthorSafetyDefault); a template-supplied choice stands as-is.
 	if sess.GetSafetyPolicy() == "" {
-		sm.pendingSafetyDefaults.Store(sess.ID, struct{}{})
+		sm.factory.MarkPendingSafetyDefault(sess.ID)
 	}
 
 	return sess, nil
@@ -975,7 +894,7 @@ func (sm *SessionManager) finishSessionDeletion(ctx context.Context, sessionID s
 	runDone := sm.deletePostRun(sessionID)
 	if sessionRuntime != nil {
 		// Server-owned runtimes (done == nil) carry the manager's own
-		// elicitation sink (see runtimeForSession); clear it so a detached
+		// elicitation sink (see runtimeFactory.Build); clear it so a detached
 		// background job that elicits after this point hits the runtime's
 		// headless fast-decline path ("no sink means no UI") and terminates,
 		// instead of parking a waiter forever on a request nobody can answer
@@ -1022,12 +941,8 @@ func (sm *SessionManager) finishSessionDeletion(ctx context.Context, sessionID s
 		}()
 	}
 	sm.dropEventLog(sessionID)
-	sm.followUpInjectors.Delete(sessionID)
-	if sm.recallInjectors != nil {
-		sm.recallInjectors.Delete(sessionID)
-	}
-	sm.followUpKeys.Delete(sessionID)
-	sm.pendingSafetyDefaults.Delete(sessionID)
+	sm.inputRouter.Drop(sessionID)
+	sm.factory.ClearPendingSafetyDefault(sessionID)
 }
 
 // WaitStopped blocks until the session's runtime stream goroutine has fully
@@ -1061,11 +976,6 @@ func (sm *SessionManager) WaitStopped(ctx context.Context, sessionID string, tim
 
 // ErrSessionBusy is returned when a session is already processing a request.
 var ErrSessionBusy = errors.New("session is already processing a request")
-
-var (
-	ErrAgentNotFound          = errors.New("agent source not found")
-	ErrAgentSourceUnavailable = errors.New("agent source unavailable")
-)
 
 // RunSession runs a session with the given messages.
 //
@@ -1107,7 +1017,7 @@ func (sm *SessionManager) runSession(ctx context.Context, sessionID, agentFilena
 		if apps {
 			opts = append(opts, runtime.WithMCPApps())
 		}
-		rt, titleGen, sessionTeam, err = sm.runtimeForSession(ctx, sess, agentFilename, currentAgent, sm.runConfig, opts...)
+		rt, titleGen, sessionTeam, err = sm.factory.Build(ctx, sess, agentFilename, currentAgent, sm.sessionElicitationSink(sess.ID), opts...)
 		if err != nil {
 			sm.mux.Unlock()
 			cancel()
@@ -1454,21 +1364,8 @@ func (sm *SessionManager) ResumeSession(ctx context.Context, sessionID, confirma
 // calls finish but before the next LLM call. Returns an error if the session
 // is not actively running or if the steer buffer is full.
 func (sm *SessionManager) SteerSession(ctx context.Context, sessionID string, messages []api.Message) error {
-	rt, exists := sm.runtimeSessions.Load(sessionID)
-	if !exists || rt.state.isClosing() {
-		return ErrSessionNotRunning
-	}
-
-	for _, msg := range messages {
-		if err := rt.runtime.Steer(ctx, runtime.QueuedMessage{
-			Content:      msg.Content,
-			MultiContent: msg.MultiContent,
-		}); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	rt, _ := sm.runtimeSessions.Load(sessionID)
+	return sm.inputRouter.Steer(ctx, rt, messages)
 }
 
 // FollowUpSession enqueues user messages for end-of-turn processing in a
@@ -1492,163 +1389,124 @@ func (sm *SessionManager) SteerSession(ctx context.Context, sessionID string, me
 // still enqueued but are not consumed until the next RunSession starts a
 // stream; the returned boolean indicates whether a stream is active.
 func (sm *SessionManager) FollowUpSession(ctx context.Context, sessionID string, messages []api.Message, idempotencyKey string) (streaming, duplicate bool, err error) {
-	rt, exists := sm.runtimeSessions.Load(sessionID)
-	if !exists || rt.state.isClosing() {
-		return false, false, ErrSessionNotRunning
-	}
-
-	if idempotencyKey != "" {
-		cache, _ := sm.followUpKeys.LoadOrStore(sessionID, newIdempotencyCache(defaultIdempotencyCapacity))
-		if cache.reserve(idempotencyKey) {
-			return false, true, nil
-		}
-		// Roll the reservation back if we end up returning an error, so the
-		// caller can safely retry a failed request with the same key.
-		defer func() {
-			if err != nil {
-				cache.release(idempotencyKey)
-			}
-		}()
-	}
-
-	// Attached session: hand the follow-up to its owner (the TUI App) so a
-	// real turn starts and events reach all subscribers.
-	if inject, ok := sm.followUpInjectors.Load(sessionID); ok {
-		for _, msg := range messages {
-			inject(ctx, msg.Content)
-		}
-		return true, false, nil
-	}
-
-	for _, msg := range messages {
-		if err := rt.runtime.FollowUp(ctx, runtime.QueuedMessage{
-			Content:      msg.Content,
-			MultiContent: msg.MultiContent,
-		}); err != nil {
-			return false, false, err
-		}
-	}
-
-	streaming = sm.attachmentCoord().isStreaming(sessionID, rt)
-
-	return streaming, false, nil
+	rt, _ := sm.runtimeSessions.Load(sessionID)
+	return sm.inputRouter.FollowUp(
+		ctx,
+		sessionID,
+		rt,
+		func() bool { return sm.attachmentCoord().isStreaming(sessionID, rt) },
+		messages,
+		idempotencyKey,
+	)
 }
 
 func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, msg runtime.QueuedMessage) error {
-	if sm.recallInjectors != nil {
-		if inject, ok := sm.recallInjectors.Load(sessionID); ok {
-			return inject(runtime.WithRecall(ctx, msg.Recall), msg.Content)
+	return sm.inputRouter.Recall(ctx, sessionID, msg, func(ctx context.Context, msg runtime.QueuedMessage) error {
+		rt, exists := sm.runtimeSessions.Load(sessionID)
+		if !exists || rt.state.isClosing() {
+			return ErrSessionNotRunning
 		}
-	}
-	if inject, ok := sm.followUpInjectors.Load(sessionID); ok {
-		inject(runtime.WithRecall(ctx, msg.Recall), msg.Content)
-		return nil
-	}
-
-	rt, exists := sm.runtimeSessions.Load(sessionID)
-	if !exists || rt.state.isClosing() {
-		return ErrSessionNotRunning
-	}
-	if !rt.state.tryAcquireStreamAtSnapshotBoundary() {
-		return rt.runtime.Steer(ctx, msg)
-	}
-
-	runCtx, runCancel := context.WithCancel(runtime.WithRecallBudgetWarnings(context.WithoutCancel(ctx)))
-	var (
-		sess      *session.Session
-		recallErr error
-	)
-	rt.state.withMetadataLock(func() func(*session.Session) {
-		if !sm.attachmentCoord().isActive(sessionID, rt) {
-			recallErr = ErrSessionNotRunning
-			return nil
+		if !rt.state.tryAcquireStreamAtSnapshotBoundary() {
+			return rt.runtime.Steer(ctx, msg)
 		}
-		sess = rt.session
-		if sess == nil {
-			var err error
-			sess, err = sm.sessionStore.GetSession(ctx, sessionID)
-			if err != nil {
+
+		runCtx, runCancel := context.WithCancel(runtime.WithRecallBudgetWarnings(context.WithoutCancel(ctx)))
+		var (
+			sess      *session.Session
+			recallErr error
+		)
+		rt.state.withMetadataLock(func() func(*session.Session) {
+			if !sm.attachmentCoord().isActive(sessionID, rt) {
+				recallErr = ErrSessionNotRunning
+				return nil
+			}
+			sess = rt.session
+			if sess == nil {
+				var err error
+				sess, err = sm.sessionStore.GetSession(ctx, sessionID)
+				if err != nil {
+					recallErr = err
+					return nil
+				}
+			}
+			if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
 				recallErr = err
 				return nil
 			}
-		}
-		if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
-			recallErr = err
-			return nil
-		}
-		// The write above covers metadata only. Append once it can no longer
-		// fail: the caller retries a failed recall.
-		recalled := session.UserMessage(msg.Content, msg.MultiContent...)
-		recalled.Message.Recall = msg.Recall
-		sess.AddMessage(recalled)
-		rt.session = sess
-		// Same rule as RunSession: never clobber an attached runtime's
-		// attach-lifetime cancel with a per-stream cancel.
-		if rt.done == nil {
-			rt.cancel = runCancel
-		}
-		return nil
-	})
-	if recallErr != nil {
-		sm.attachmentCoord().releaseStream(sessionID, rt)
-		runCancel()
-		return recallErr
-	}
-
-	sm.ensureEventLog(sessionID)
-	_, skipMirroredElicitation := rt.runtime.(elicitationSinkMirror)
-	// An automatic recall is a GET/local run, not a POST consumer.
-	// Its warning must use the local ordering permit.
-	go func() {
-		defer sm.attachmentCoord().releaseStream(sessionID, rt)
-		defer runCancel()
-		// Merge before appending so replay sequence numbers name merged events.
-		// The log must still get the events emitted while the run is torn
-		// down, hence the uncancelled context.
-		stream := eventmerge.Coalesce(context.WithoutCancel(runCtx), rt.runtime.RunStream(runCtx, sess), sm.streamCoalesceWindow)
-		var warnings []*runtime.WarningEvent
-		for event := range stream {
-			// Already appended exactly once via the OnElicitationRequest
-			// sink (see runtimeForSession); skip the best-effort RunStream
-			// mirror copy so the event log doesn't carry the same request
-			// twice (#3584).
-			if _, isElicitation := event.(*runtime.ElicitationRequestEvent); isElicitation && skipMirroredElicitation {
-				continue
+			// The write above covers metadata only. Append once it can no longer
+			// fail: the caller retries a failed recall.
+			recalled := session.UserMessage(msg.Content, msg.MultiContent...)
+			recalled.Message.Recall = msg.Recall
+			sess.AddMessage(recalled)
+			rt.session = sess
+			// Same rule as RunSession: never clobber an attached runtime's
+			// attach-lifetime cancel with a per-stream cancel.
+			if rt.done == nil {
+				rt.cancel = runCancel
 			}
-			if warning, ok := event.(*runtime.WarningEvent); ok && rt.isPostBudgetWarning(warning) {
-				if warning.IsBudgetWarningLocalCopy() {
-					// The callback did not deliver this local mirror;
-					// recall now owns it. Its POST copy is independent.
-					sm.appendSessionEvent(sessionID, warning)
+			return nil
+		})
+		if recallErr != nil {
+			sm.attachmentCoord().releaseStream(sessionID, rt)
+			runCancel()
+			return recallErr
+		}
+
+		sm.ensureEventLog(sessionID)
+		_, skipMirroredElicitation := rt.runtime.(elicitationSinkMirror)
+		// An automatic recall is a GET/local run, not a POST consumer.
+		// Its warning must use the local ordering permit.
+		go func() {
+			defer sm.attachmentCoord().releaseStream(sessionID, rt)
+			defer runCancel()
+			// Merge before appending so replay sequence numbers name merged events.
+			// The log must still get the events emitted while the run is torn
+			// down, hence the uncancelled context.
+			stream := eventmerge.Coalesce(context.WithoutCancel(runCtx), rt.runtime.RunStream(runCtx, sess), sm.streamCoalesceWindow)
+			var warnings []*runtime.WarningEvent
+			for event := range stream {
+				// Already appended exactly once via the OnElicitationRequest
+				// sink (see runtimeFactory.Build); skip the best-effort RunStream
+				// mirror copy so the event log doesn't carry the same request
+				// twice (#3584).
+				if _, isElicitation := event.(*runtime.ElicitationRequestEvent); isElicitation && skipMirroredElicitation {
 					continue
 				}
-				// Recall has no POST consumer. Preserve the warning for
-				// the next POST, with the same identity as the GET copy.
-				if warning.BudgetWarningID == "" {
-					mirrored := *warning
-					mirrored.BudgetWarningID = uuid.NewV4().String()
-					warning = &mirrored
-					sm.appendSessionEvent(sessionID, warning)
+				if warning, ok := event.(*runtime.WarningEvent); ok && rt.isPostBudgetWarning(warning) {
+					if warning.IsBudgetWarningLocalCopy() {
+						// The callback did not deliver this local mirror;
+						// recall now owns it. Its POST copy is independent.
+						sm.appendSessionEvent(sessionID, warning)
+						continue
+					}
+					// Recall has no POST consumer. Preserve the warning for
+					// the next POST, with the same identity as the GET copy.
+					if warning.BudgetWarningID == "" {
+						mirrored := *warning
+						mirrored.BudgetWarningID = uuid.NewV4().String()
+						warning = &mirrored
+						sm.appendSessionEvent(sessionID, warning)
+					}
+					warnings = append(warnings, warning)
+					continue
 				}
-				warnings = append(warnings, warning)
-				continue
+				if _, app := event.(*runtime.MCPAppEvent); app {
+					continue // Host-only payloads never enter the replay log.
+				}
+				sm.appendSessionEvent(sessionID, event)
 			}
-			if _, app := event.(*runtime.MCPAppEvent); app {
-				continue // Host-only payloads never enter the replay log.
+			for _, warning := range warnings {
+				if !rt.state.isDeleted() {
+					sm.retainPOSTWarningFor(sessionID, nil, warning)
+				}
 			}
-			sm.appendSessionEvent(sessionID, event)
-		}
-		for _, warning := range warnings {
-			if !rt.state.isDeleted() {
-				sm.retainPOSTWarningFor(sessionID, nil, warning)
+			if err := sm.persistActiveSession(context.WithoutCancel(ctx), sessionID, rt, sess); err != nil && !errors.Is(err, ErrSessionNotRunning) {
+				slog.WarnContext(ctx, "Failed to persist recalled session", "session_id", sessionID, "error", err)
 			}
-		}
-		if err := sm.persistActiveSession(context.WithoutCancel(ctx), sessionID, rt, sess); err != nil && !errors.Is(err, ErrSessionNotRunning) {
-			slog.WarnContext(ctx, "Failed to persist recalled session", "session_id", sessionID, "error", err)
-		}
-	}()
+		}()
 
-	return nil
+		return nil
+	})
 }
 
 // ResumeElicitation resumes an elicitation request. elicitationID is
@@ -1675,7 +1533,7 @@ func (sm *SessionManager) ToggleToolApproval(ctx context.Context, sessionID stri
 	if active && rt.session != nil {
 		sess := rt.session
 		sm.mux.Unlock()
-		return sm.updateActiveSession(ctx, sessionID, rt, sess, func() {
+		err := sm.updateActiveSession(ctx, sessionID, rt, sess, func() {
 			sess.ToggleYolo()
 		}, func() {
 			sess.ToggleYolo()
@@ -1683,6 +1541,10 @@ func (sm *SessionManager) ToggleToolApproval(ctx context.Context, sessionID stri
 			policy, prior := sess.GetSafetyPolicy(), sess.GetPriorSafetyPolicy()
 			return func(s *session.Session) { s.RestoreSafetyState(policy, prior) }
 		})
+		if err == nil {
+			sm.factory.ClearPendingSafetyDefault(sessionID)
+		}
+		return err
 	}
 	defer sm.mux.Unlock()
 
@@ -1691,7 +1553,11 @@ func (sm *SessionManager) ToggleToolApproval(ctx context.Context, sessionID stri
 		return err
 	}
 	sess.ToggleYolo()
-	return sm.sessionStore.UpdateSession(ctx, sess)
+	if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
+		return err
+	}
+	sm.factory.ClearPendingSafetyDefault(sessionID)
+	return nil
 }
 
 // SetSessionSafetyPolicy updates the SafetyPolicy for a session.
@@ -1705,7 +1571,7 @@ func (sm *SessionManager) SetSessionSafetyPolicy(ctx context.Context, sessionID 
 		sess := rt.session
 		sm.mux.Unlock()
 		var oldPolicy, oldPrior session.SafetyPolicy
-		return sm.updateActiveSession(ctx, sessionID, rt, sess, func() {
+		err := sm.updateActiveSession(ctx, sessionID, rt, sess, func() {
 			oldPolicy, oldPrior = sess.GetSafetyPolicy(), sess.GetPriorSafetyPolicy()
 			sess.SetSafetyPolicy(policy)
 		}, func() {
@@ -1713,6 +1579,10 @@ func (sm *SessionManager) SetSessionSafetyPolicy(ctx context.Context, sessionID 
 		}, func() func(*session.Session) {
 			return func(s *session.Session) { s.SetSafetyPolicy(policy) }
 		})
+		if err == nil {
+			sm.factory.ClearPendingSafetyDefault(sessionID)
+		}
+		return err
 	}
 	defer sm.mux.Unlock()
 
@@ -1721,7 +1591,11 @@ func (sm *SessionManager) SetSessionSafetyPolicy(ctx context.Context, sessionID 
 		return err
 	}
 	sess.SetSafetyPolicy(policy)
-	return sm.sessionStore.UpdateSession(ctx, sess)
+	if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
+		return err
+	}
+	sm.factory.ClearPendingSafetyDefault(sessionID)
+	return nil
 }
 
 // UpdateSessionPermissions updates the permissions for a session.
@@ -1900,268 +1774,10 @@ func (sm *SessionManager) autoTitleHooks(rs *activeRuntimes, sess *session.Sessi
 	}
 }
 
-func (sm *SessionManager) runtimeForSession(ctx context.Context, sess *session.Session, agentFilename, currentAgent string, rc *config.RuntimeConfig, extra ...runtime.Opt) (_ runtime.Runtime, _ *sessiontitle.Generator, _ *team.Team, err error) {
-	// Caller (RunSession) holds sm.mux and has already verified that no
-	// active runtime exists for this session. This function is purely a
-	// constructor: it must not touch sm.runtimeSessions, otherwise it would
-	// briefly publish a half-initialised activeRuntimes (e.g. without the
-	// cancel func) that other goroutines could observe.
-	//
-	// Every call is a cold-path construction (caller short-circuits
-	// cached hits), so a span here attributes per-request first-use
-	// latency (team load + runtime construction) without adding noise
-	// on warm paths.
-	ctx, span := otel.Tracer("github.com/docker/docker-agent/pkg/server").Start(
-		ctx, "session.runtime_init",
-		trace.WithSpanKind(trace.SpanKindInternal),
-		trace.WithAttributes(attribute.String("gen_ai.conversation.id", sess.ID)),
-	)
-	defer func() {
-		if err != nil {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
-		}
-		span.End()
-	}()
-
-	loadResult, err := sm.loadTeamWithConfig(ctx, agentFilename, rc, teamloader.WithWorkingDir(sess.WorkingDir))
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	t := loadResult.Team
-
-	// Resolve the team's default agent when no specific agent was requested.
-	agt, err := t.AgentOrDefault(currentAgent)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	currentAgent = agt.Name()
-	session.WithAgentLimits(agt)(sess)
-
-	// Select (but do not yet commit) the author-declared safety default:
-	// the selected agent's safety first, then the config-wide
-	// runtime.safety. Committing — mutating the session, persisting,
-	// consuming the pending marker — waits until the whole construction
-	// below has succeeded, so a failed build leaves the session eligible
-	// for a retry with a different config/agent whose default may differ
-	// (see applyAuthorSafetyDefault).
-	authorSafetyDefault := session.SafetyPolicy(agt.Safety())
-	if authorSafetyDefault == "" {
-		authorSafetyDefault = session.SafetyPolicy(t.RuntimeSafety())
-	}
-
-	modelSwitcherCfg := &modelcatalog.Config{
-		Models:             loadResult.Models,
-		Providers:          loadResult.Providers,
-		ModelsGateway:      rc.ModelsGateway,
-		EncryptedConfig:    loadResult.EncryptedConfig,
-		EnvProvider:        rc.EnvProvider(),
-		ProviderRegistry:   loadResult.ProviderRegistry,
-		AgentDefaultModels: loadResult.AgentDefaultModels,
-	}
-	// Reuse the models.dev store the team loader already warmed so the
-	// /api/sessions/:id/models picker doesn't re-pay the cold catalog parse.
-	if store, storeErr := rc.ModelsDevStore(); storeErr == nil {
-		modelSwitcherCfg.ModelsStore = store
-	} else {
-		slog.WarnContext(ctx, "Failed to obtain shared models.dev store; runtime will use its own", "error", storeErr)
-	}
-
-	opts := []runtime.Opt{
-		runtime.WithCurrentAgent(currentAgent),
-		runtime.WithManagedOAuth(false),
-		runtime.WithUnmanagedOAuthRedirectURI(rc.MCPOAuthRedirectURI),
-		runtime.WithSessionStore(sm.sessionStore),
-		// Match the tracer scope used by the CLI; without this the
-		// API-server runtime's startSpan is a no-op so all the
-		// runtime.* spans go silent in HTTP-server mode.
-		runtime.WithTracer(otel.Tracer(version.AppName)),
-		runtime.WithModelSwitcherConfig(modelSwitcherCfg),
-		runtime.WithModelsDevFallback(rc.ModelsDevFallback),
-		runtime.WithBudget(loadResult.Budget),
-		runtime.WithNamedBudgets(loadResult.Budgets, loadResult.AgentBudgets),
-	}
-	opts = append(opts, extra...)
-	newRuntime := runtime.New
-	if sm.newRuntime != nil {
-		newRuntime = sm.newRuntime
-	}
-	run, err := newRuntime(ctx, t, opts...)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	// If any later construction step fails, close the runtime before
-	// returning: the caller only ever sees the error, so an unclosed
-	// runtime would leak its tool sets.
-	defer func() {
-		if err != nil {
-			if closeErr := run.Close(); closeErr != nil {
-				slog.WarnContext(ctx, "Failed to close runtime after failed construction", "session_id", sess.ID, "error", closeErr)
-			}
-		}
-	}()
-
-	// Give this session an out-of-band, session-scoped route for
-	// elicitations raised while nobody is synchronously reading this
-	// specific RunSession call's stream — most notably background jobs
-	// (run_background_agent) that outlive the request that started them.
-	// Without a sink, elicitationHandler's headless fast-decline path ("no
-	// sink means no UI") fires for every background elicitation raised
-	// through the API even though an HTTP client CAN answer it via POST
-	// /api/sessions/:id/elicitation. Appending to this session's event log
-	// makes the request replayable via GET /api/sessions/:id/events (lazily
-	// creating the log if this session was never attached with
-	// RegisterEventSource) and answerable through the existing elicitation
-	// route (#3584).
-	if sub, ok := run.(runtime.ElicitationRequestSubscriber); ok {
-		sub.OnElicitationRequest(sm.sessionElicitationSink(sess.ID))
-	}
-	run.OnBackgroundEvent(sm.sessionElicitationSink(sess.ID))
-
-	// Apply any stored per-agent model overrides so that a session
-	// resumed (or freshly created with overrides via CreateSession) uses
-	// the requested models instead of the agent's defaults.
-	overrides, _ := sess.ModelStateSnapshot()
-	applyStoredOverrides(ctx, sess.ID, run, overrides)
-
-	// May be nil when the agent has no configured title candidate; a nil
-	// generator skips title generation.
-	titleGen := sessiontitle.New(agt.TitleModels(ctx)...)
-
-	// Construction succeeded: the selected author default may now be
-	// committed and the pending marker consumed, exactly once.
-	sm.applyAuthorSafetyDefault(ctx, sess, authorSafetyDefault)
-
-	slog.DebugContext(ctx, "Runtime created for session", "session_id", sess.ID)
-
-	return run, titleGen, t, nil
-}
-
-// applyAuthorSafetyDefault seeds an API-created session that carries no
-// user safety choice with the author-declared YAML default selected by
-// runtimeForSession (the selected agent's safety first, then the
-// config-wide runtime.safety). It must only run once the session's first
-// runtime has been fully constructed: a failed build keeps the pending
-// marker and leaves the session untouched, so a retry — possibly with a
-// different config or agent — applies that configuration's default
-// instead. Only sessions this process created via CreateSession
-// (pendingSafetyDefaults) are seeded, so an older persisted session
-// resumed with an empty mode is never re-defaulted behind the user's
-// back. The marker is consumed even when no default applies: later
-// rebuilds and agent switches must not change an established mode.
-func (sm *SessionManager) applyAuthorSafetyDefault(ctx context.Context, sess *session.Session, policy session.SafetyPolicy) {
-	if _, pending := sm.pendingSafetyDefaults.Load(sess.ID); !pending {
-		return
-	}
-	sm.pendingSafetyDefaults.Delete(sess.ID)
-
-	// Re-check: the client may have chosen a mode between CreateSession and
-	// this first run (safety_policy update or the legacy tools_approved
-	// toggle); a user choice always wins over author defaults.
-	if sess.GetSafetyPolicy() != "" {
-		return
-	}
-	if policy == "" {
-		return
-	}
-
-	// SetSafetyPolicy keeps the legacy ToolsApproved flag in sync.
-	sess.SetSafetyPolicy(policy)
-	// Persist so the default survives resumes after this process exits.
-	// RunSession persists the session again right after building the
-	// runtime, so a failure here is logged rather than failing the run.
-	if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
-		slog.WarnContext(ctx, "failed to persist author-declared safety default",
-			"session_id", sess.ID, "safety_policy", string(policy), "err", err)
-	}
-}
-
-func (sm *SessionManager) sourceLoadError(agentFilename string, err error) error {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
-	}
-	if errors.Is(err, config.ErrSourceFetchFailed) {
-		return fmt.Errorf("%w: load %q: %w", ErrAgentSourceUnavailable, agentFilename, err)
-	}
-	return fmt.Errorf("load %q: %w", agentFilename, err)
-}
-
-func (sm *SessionManager) loadTeam(ctx context.Context, agentFilename string, runConfig *config.RuntimeConfig) (*team.Team, error) {
-	agentSource, err := sm.resolveSource(agentFilename)
-	if err != nil {
-		return nil, err
-	}
-
-	t, err := teamloader.Load(ctx, agentSource, runConfig, loaderdefaults.Opts()...)
-	if err != nil {
-		return nil, sm.sourceLoadError(agentFilename, err)
-	}
-	return t, nil
-}
-
-// loadTeamWithConfig is like loadTeam but also returns the loaded model and
-// provider configuration so the runtime can be wired for model switching.
-func (sm *SessionManager) loadTeamWithConfig(ctx context.Context, agentFilename string, runConfig *config.RuntimeConfig, opts ...teamloader.Opt) (*teamloader.LoadResult, error) {
-	agentSource, err := sm.resolveSource(agentFilename)
-	if err != nil {
-		return nil, err
-	}
-
-	allOpts := append(loaderdefaults.Opts(), opts...)
-	result, err := teamloader.LoadWithConfig(ctx, agentSource, runConfig, allOpts...)
-	if err != nil {
-		return nil, sm.sourceLoadError(agentFilename, err)
-	}
-	return result, nil
-}
-
 // LoadAgentConfig loads an agent configuration through the same source
 // resolution boundary as agent execution.
 func (sm *SessionManager) LoadAgentConfig(ctx context.Context, agentFilename string) (*latest.Config, error) {
-	agentSource, err := sm.resolveSource(agentFilename)
-	if err != nil {
-		return nil, err
-	}
-
-	cfg, err := config.Load(ctx, agentSource, config.WithVersions(legacy.Register))
-	if err != nil {
-		return nil, sm.sourceLoadError(agentFilename, err)
-	}
-	return cfg, nil
-}
-
-// resolveSource looks up the agent source for agentFilename.
-//
-// An exact match is always preferred so that distinct variants served side by
-// side (e.g. two gordonTag values in the same process) keep their own sources.
-// When there is no exact match, it falls back to matching on a stable identity
-// that ignores volatile URL query parameters (see config.StableSourceKey). This
-// lets a session created under one variant resume under another after the
-// server is relaunched with a different tag — the exact key recorded by the
-// client no longer exists, but the underlying agent does.
-//
-// The fallback only fires when it is unambiguous: if several live sources share
-// the same stable identity, resolving would be a guess, so it returns the
-// not-found error instead of silently picking one.
-func (sm *SessionManager) resolveSource(agentFilename string) (config.Source, error) {
-	if agentSource, found := sm.Sources[agentFilename]; found {
-		return agentSource, nil
-	}
-
-	want := config.StableSourceKey(agentFilename)
-	var match config.Source
-	var matches int
-	for key, source := range sm.Sources {
-		if config.StableSourceKey(key) == want {
-			match = source
-			matches++
-		}
-	}
-	if matches == 1 {
-		return match, nil
-	}
-
-	return nil, fmt.Errorf("%w: agent not found: %s", ErrAgentNotFound, agentFilename)
+	return sm.factory.LoadAgentConfig(ctx, agentFilename)
 }
 
 // applyRunModelOverride applies modelRef to the runtime and live session.
@@ -2256,52 +1872,11 @@ func (sm *SessionManager) applyAgentSwitchCommands(ctx context.Context, rt runti
 	return nil
 }
 
-// applyStoredOverrides applies the persisted per-agent model overrides on
-// the freshly created runtime. Failures are logged at WARN and otherwise
-// ignored: a stored override that no longer resolves (e.g. because the
-// model was removed from the agent's config) must not prevent the
-// session from being resumed with the agent's default model.
-func applyStoredOverrides(ctx context.Context, sessionID string, run runtime.Runtime, overrides map[string]string) {
-	ms, ok := run.(runtime.ModelSwitcher)
-	if len(overrides) == 0 || !ok || !ms.SupportsModelSwitching() {
-		return
-	}
-	for agentName, modelRef := range overrides {
-		if err := ms.SetAgentModel(ctx, agentName, modelRef); err != nil {
-			slog.WarnContext(ctx, "Failed to apply stored model override", "session_id", sessionID, "agent", agentName, "model", modelRef, "error", err)
-		}
-	}
-}
-
 // GetAgentToolCount loads the agent's team and returns the number of
 // tools available to the given agent. When agentName is empty, it
 // resolves to the team's default agent.
 func (sm *SessionManager) GetAgentToolCount(ctx context.Context, agentFilename, agentName string) (int, error) {
-	t, err := sm.loadTeam(ctx, agentFilename, sm.runConfig)
-	if err != nil {
-		return 0, err
-	}
-	return countAgentToolsAndDispose(ctx, t, agentName)
-}
-
-func countAgentToolsAndDispose(ctx context.Context, t *team.Team, agentName string) (int, error) {
-	defer func() {
-		if err := t.Dispose(ctx); err != nil {
-			slog.ErrorContext(ctx, "Failed to dispose toolsets after counting agent tools", "error", err)
-		}
-	}()
-
-	a, err := t.AgentOrDefault(agentName)
-	if err != nil {
-		return 0, err
-	}
-
-	agentTools, err := a.Tools(ctx)
-	if err != nil {
-		return 0, fmt.Errorf("failed to get tools: %w", err)
-	}
-
-	return len(agentTools), nil
+	return sm.factory.AgentToolCount(ctx, agentFilename, agentName)
 }
 
 // AddMessage adds a message to a session.

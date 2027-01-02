@@ -167,6 +167,7 @@ type Preferences struct {
 	RenderImages                  bool
 	ShowBanner                    bool
 	HideSingleTab                 bool
+	ShowLinkURLs                  bool
 	TopMargin                     bool
 	FadeScrollEdges               bool
 	YOLO                          bool

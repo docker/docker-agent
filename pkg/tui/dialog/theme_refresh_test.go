@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/plans"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tui/core/input"
 	"github.com/docker/docker-agent/pkg/tui/messages"
@@ -51,6 +52,14 @@ func TestDialogTextInputsRefreshOnThemeChange(t *testing.T) {
 		"file picker": {
 			dialog: func() Dialog { return NewFilePickerDialog(t.TempDir()) },
 			input:  func(d Dialog) *input.Text { return &d.(*filePickerDialog).textInput },
+		},
+		"session browser": {
+			dialog: func() Dialog { return NewSessionBrowserDialog(nil, "") },
+			input:  func(d Dialog) *input.Text { return &d.(*sessionBrowserDialog).textInput },
+		},
+		"plan browser": {
+			dialog: func() Dialog { return NewPlanBrowserDialog(plans.ListResult{}) },
+			input:  func(d Dialog) *input.Text { return &d.(*planBrowserDialog).textInput },
 		},
 	}
 	for name, tc := range cases {

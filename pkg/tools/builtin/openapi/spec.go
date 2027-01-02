@@ -46,6 +46,7 @@ type openAPIParameter struct {
 	In          string
 	Description string
 	Required    bool
+	Explode     bool
 	Schema      map[string]any
 }
 
@@ -236,6 +237,10 @@ func (r *specResolver) parseParameters(container yaml.MapSlice) []openAPIParamet
 		}
 		desc, _ := mapLookupString(pm, "description")
 		req, _ := mapLookupBool(pm, "required")
+		explode, specified := mapLookupBool(pm, "explode")
+		if !specified {
+			explode = in == "query" // Query parameters default to form with explode enabled.
+		}
 		var schema map[string]any
 		if sRaw, ok := mapLookup(pm, "schema"); ok {
 			schema = r.schemaToProperty(sRaw)
@@ -247,6 +252,7 @@ func (r *specResolver) parseParameters(container yaml.MapSlice) []openAPIParamet
 			In:          in,
 			Description: desc,
 			Required:    req,
+			Explode:     explode,
 			Schema:      schema,
 		})
 	}
@@ -331,6 +337,42 @@ func (r *specResolver) parseRequestBody(opMap yaml.MapSlice) *openAPIRequestBody
 
 func (r *specResolver) schemaToProperty(raw any) map[string]any {
 	s := r.resolveMapping(raw, map[string]bool{}, refSiblingsSchema)
+	prop := schemaProperty(s)
+	if items, ok := mapLookup(s, "items"); ok && prop["type"] == "array" {
+		item := r.resolveMapping(items, map[string]bool{}, refSiblingsSchema)
+		if typ := scalarItemType(item); typ != nil {
+			itemProp := schemaProperty(item)
+			itemProp["type"] = typ
+			prop["items"] = itemProp
+		}
+	}
+	return prop
+}
+
+// scalarItemType returns the type of array items, including "null" when they
+// are nullable. It returns nil for items that schemaProperty does not fully
+// describe: it drops the fields of objects and the items of nested arrays.
+func scalarItemType(s yaml.MapSlice) any {
+	raw, _ := mapLookup(s, "type")
+	types := schemaTypeList(raw)
+	if len(types) == 0 || slices.Contains(types, "array") || slices.Contains(types, "object") {
+		return nil
+	}
+	// OpenAPI 3.0 has no "null" type.
+	if nullable, _ := mapLookupBool(s, "nullable"); nullable && !slices.Contains(types, "null") {
+		types = append(types, "null")
+	}
+	if len(types) == 1 {
+		return types[0]
+	}
+	union := make([]any, len(types))
+	for i, typ := range types {
+		union[i] = typ
+	}
+	return union
+}
+
+func schemaProperty(s yaml.MapSlice) map[string]any {
 	if s == nil {
 		return map[string]any{"type": "string"}
 	}

@@ -107,7 +107,7 @@ budget:
 			reached, drained := make(chan struct{}), make(chan struct{})
 			contexts := make(chan context.Context, 1)
 			var model *apiBudgetDelegatingModel
-			sm.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
+			sm.factory.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
 				for _, name := range []string{"root", "child"} {
 					a, err := tm.Agent(name)
 					if err != nil {
@@ -127,7 +127,7 @@ budget:
 			}
 			sess, err := sm.CreateSession(t.Context(), session.New(session.WithTitle("paused while flushing"), session.WithToolsApproved(true), session.WithMaxIterations(1)))
 			require.NoError(t, err)
-			rt, _, tm, err := sm.runtimeForSession(t.Context(), sess, "agent.yaml", "root", sm.runConfig)
+			rt, _, tm, err := sm.factory.Build(t.Context(), sess, "agent.yaml", "root", sm.sessionElicitationSink(sess.ID))
 			require.NoError(t, err)
 			t.Cleanup(func() {
 				require.NoError(t, rt.Close())
@@ -237,7 +237,7 @@ func TestAPIBudgetWarningFreshRuntimeWhileFlushing(t *testing.T) {
 			sm := newAPIRuntimeConfigManager(t, rc, agentsYAML+fmt.Sprintf(apiBudgetModelsYAML, rc.ModelsGateway))
 			spent := make(chan struct{})
 			var builds int
-			sm.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
+			sm.factory.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
 				a, err := tm.Agent("root")
 				if err != nil {
 					return nil, err
@@ -263,7 +263,7 @@ func TestAPIBudgetWarningFreshRuntimeWhileFlushing(t *testing.T) {
 			}
 			sess, err := sm.CreateSession(t.Context(), session.New(session.WithTitle("A")))
 			require.NoError(t, err)
-			rt, _, tm, err := sm.runtimeForSession(t.Context(), sess, "agent.yaml", "root", sm.runConfig)
+			rt, _, tm, err := sm.factory.Build(t.Context(), sess, "agent.yaml", "root", sm.sessionElicitationSink(sess.ID))
 			require.NoError(t, err)
 			t.Cleanup(func() {
 				require.NoError(t, rt.Close())
@@ -291,7 +291,7 @@ func TestAPIBudgetWarningFreshRuntimeWhileFlushing(t *testing.T) {
 			if tc.replace {
 				stored, err := sm.sessionStore.GetSession(t.Context(), sess.ID)
 				require.NoError(t, err)
-				replacement, _, _, err := sm.runtimeForSession(t.Context(), stored, "agent.yaml", "root", sm.runConfig)
+				replacement, _, _, err := sm.factory.Build(t.Context(), stored, "agent.yaml", "root", sm.sessionElicitationSink(stored.ID))
 				require.NoError(t, err)
 				sm.AttachRuntime(t.Context(), sess.ID, replacement, stored)
 			} else {
@@ -444,7 +444,7 @@ func TestRunAgentCompletesDuringOtherSessionColdStartup(t *testing.T) {
 	completeStartup := sync.OnceFunc(func() { close(startupRelease) })
 
 	first := true
-	sm.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
+	sm.factory.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
 		if first {
 			first = false
 			rt, err := runtime.New(ctx, tm, opts...)
@@ -538,7 +538,7 @@ func TestDeleteSessionWaitCompletesDuringOtherSessionColdStartup(t *testing.T) {
 	rt := &gatedDeleteRun{entered: make(chan struct{}), release: make(chan struct{})}
 	sm.AttachRuntime(ctx, a.ID, rt, a)
 	startupReached, startupRelease := make(chan struct{}), make(chan struct{})
-	sm.newRuntime = func(context.Context, *team.Team, ...runtime.Opt) (runtime.Runtime, error) {
+	sm.factory.newRuntime = func(context.Context, *team.Team, ...runtime.Opt) (runtime.Runtime, error) {
 		close(startupReached)
 		<-startupRelease
 		return nil, errors.New("end of gated startup")

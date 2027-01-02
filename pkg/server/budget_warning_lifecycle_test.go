@@ -342,7 +342,7 @@ func TestAPIBudgetWarningStaleGETSourceDoesNotCrossOwner(t *testing.T) {
 	sm, requests := newDelegatedBudgetManager(t, agentsYAML)
 	first, err := sm.CreateSession(t.Context(), session.New(session.WithTitle("A")))
 	require.NoError(t, err)
-	rtAny, _, tm, err := sm.runtimeForSession(t.Context(), first, "agent.yaml", "root", sm.runConfig)
+	rtAny, _, tm, err := sm.factory.Build(t.Context(), first, "agent.yaml", "root", sm.sessionElicitationSink(first.ID))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, tm.StopToolSets(context.WithoutCancel(t.Context()))) })
 	rt := rtAny.(*runtime.LocalRuntime)
@@ -467,7 +467,7 @@ func TestAPIBudgetWarningSurvivesIdleRuntimeReplacement(t *testing.T) {
 			rc, _ := newAPIRuntimeConfig(t)
 			sm := newAPIRuntimeConfigManager(t, rc, agentsYAML+fmt.Sprintf(apiBudgetModelsYAML, rc.ModelsGateway))
 			builds := 0
-			sm.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
+			sm.factory.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
 				builds++
 				for _, name := range []string{"root", "child"} {
 					a, err := tm.Agent(name)
@@ -492,7 +492,7 @@ func TestAPIBudgetWarningSurvivesIdleRuntimeReplacement(t *testing.T) {
 			}
 			sess, err := sm.CreateSession(ctx, session.New(session.WithTitle("idle warning")))
 			require.NoError(t, err)
-			old, _, _, err := sm.runtimeForSession(ctx, sess, "agent.yaml", "root", sm.runConfig)
+			old, _, _, err := sm.factory.Build(ctx, sess, "agent.yaml", "root", sm.sessionElicitationSink(sess.ID))
 			require.NoError(t, err)
 			rt := old.(*budgetOriginRuntime)
 			attachment := sm.AttachRuntime(ctx, sess.ID, rt, sess)
@@ -679,7 +679,7 @@ func newOriginBudgetManager(t *testing.T, originBuffer int) (*SessionManager, <-
 	t.Helper()
 	const agentsYAML = warningBudgetDelegated
 	sm, requests := newWarningBudgetManager(t, agentsYAML)
-	sm.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
+	sm.factory.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
 		if err := setBudgetDelegatingModels(ctx, tm, "root", "child"); err != nil {
 			return nil, err
 		}

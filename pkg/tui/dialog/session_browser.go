@@ -18,9 +18,7 @@ import (
 	pathx "github.com/docker/docker-agent/pkg/path"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
-	"github.com/docker/docker-agent/pkg/tui/components/scrollview"
 	"github.com/docker/docker-agent/pkg/tui/core"
-	"github.com/docker/docker-agent/pkg/tui/core/input"
 	"github.com/docker/docker-agent/pkg/tui/core/layout"
 	"github.com/docker/docker-agent/pkg/tui/messages"
 	"github.com/docker/docker-agent/pkg/tui/styles"
@@ -28,10 +26,8 @@ import (
 
 // sessionBrowserKeyMap defines key bindings for the session browser
 type sessionBrowserKeyMap struct {
-	Up              key.Binding
-	Down            key.Binding
-	Enter           key.Binding
-	Escape          key.Binding
+	pickerKeyMap
+
 	Star            key.Binding
 	FilterStar      key.Binding
 	FilterWorkspace key.Binding
@@ -39,12 +35,7 @@ type sessionBrowserKeyMap struct {
 	Delete          key.Binding
 }
 
-// Session browser dialog dimension constants
-const (
-	sessionBrowserListOverhead = 12 // title(1) + space(1) + input(1) + separator(1) + separator(1) + id(1) + space(1) + help(1) + borders(2) + extra(2)
-	sessionBrowserListStartY   = 6  // border(1) + padding(1) + title(1) + space(1) + input(1) + separator(1)
-	sessionBrowserDirMaxLen    = 28 // max display length of a session's working dir in a list row
-)
+const sessionBrowserDirMaxLen = 28 // max display length of a session's working dir in a list row
 
 const (
 	sessionBrowserHeaderWorkspace = "This workspace"
@@ -148,13 +139,10 @@ func workspaceDisplayDir(dir string) string {
 }
 
 type sessionBrowserDialog struct {
-	BaseDialog
+	pickerCore
 
-	textInput  input.Text
 	sessions   []session.Summary
 	filtered   []session.Summary
-	selected   int
-	scrollview *scrollview.Model
 	keyMap     sessionBrowserKeyMap
 	openedAt   time.Time // when dialog was opened, for stable time display
 	starFilter int       // 0 = all, 1 = starred only, 2 = unstarred only
@@ -167,22 +155,12 @@ type sessionBrowserDialog struct {
 	rowForSession   []int // filtered index -> row index
 	workspaceCount  int
 	elsewhereCount  int
-
-	// Double-click detection
-	lastClickTime  time.Time
-	lastClickIndex int
 }
 
 // NewSessionBrowserDialog creates a new session browser dialog.
 // workspaceDir is the directory of the active session; sessions started
 // there are grouped first and can be filtered with the workspace filter.
 func NewSessionBrowserDialog(sessions []session.Summary, workspaceDir string) Dialog {
-	ti := input.NewText()
-	ti.Placeholder = "Type to search sessions…"
-	ti.Focus()
-	ti.CharLimit = 100
-	ti.SetWidth(50)
-
 	// Filter out empty sessions (sessions without a title)
 	nonEmptySessions := make([]session.Summary, 0, len(sessions))
 	for _, s := range sessions {
@@ -192,16 +170,12 @@ func NewSessionBrowserDialog(sessions []session.Summary, workspaceDir string) Di
 	}
 
 	d := &sessionBrowserDialog{
-		textInput:    ti,
+		pickerCore:   newPickerCore(browserPickerLayout, "Type to search sessions…"),
 		sessions:     nonEmptySessions,
-		scrollview:   scrollview.New(scrollview.WithReserveScrollbarSpace(true)),
 		workspace:    newWorkspaceMatcher(workspaceDir),
 		workspaceDir: workspaceDisplayDir(workspaceDir),
 		keyMap: sessionBrowserKeyMap{
-			Up:              key.NewBinding(key.WithKeys("up", "ctrl+k")),
-			Down:            key.NewBinding(key.WithKeys("down", "ctrl+j")),
-			Enter:           key.NewBinding(key.WithKeys("enter")),
-			Escape:          key.NewBinding(key.WithKeys("esc")),
+			pickerKeyMap:    defaultPickerKeyMap(),
 			Star:            key.NewBinding(key.WithKeys("ctrl+s")),
 			FilterStar:      key.NewBinding(key.WithKeys("ctrl+f")),
 			FilterWorkspace: key.NewBinding(key.WithKeys("ctrl+g")),
@@ -210,17 +184,10 @@ func NewSessionBrowserDialog(sessions []session.Summary, workspaceDir string) Di
 		},
 		openedAt: time.Now(),
 	}
+	d.textInput.CharLimit = 100
 	// Initialize filtered list
 	d.filterSessions()
 	return d
-}
-
-func (d *sessionBrowserDialog) Init() tea.Cmd {
-	return nil
-}
-
-func (d *sessionBrowserDialog) CursorInput() input.Cursor {
-	return &d.textInput
 }
 
 func (d *sessionBrowserDialog) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
@@ -234,29 +201,21 @@ func (d *sessionBrowserDialog) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		cmd := d.SetSize(msg.Width, msg.Height)
 		return d, cmd
 
+	case messages.ThemeChangedMsg:
+		d.refreshInputStyles()
+		return d, nil
+
 	case tea.PasteMsg:
-		var cmd tea.Cmd
-		d.textInput, cmd = d.textInput.Update(msg)
-		d.filterSessions()
+		cmd := d.updateInput(msg, d.filterSessions)
 		return d, cmd
 
 	case tea.MouseClickMsg:
 		// Scrollbar clicks already handled above; this handles list item clicks
-		if msg.Button == tea.MouseLeft {
-			if idx := d.mouseYToSessionIndex(msg.Y); idx >= 0 {
-				now := time.Now()
-				if idx == d.lastClickIndex && now.Sub(d.lastClickTime) < styles.DoubleClickThreshold {
-					d.selected = idx
-					d.lastClickTime = time.Time{}
-					return d, tea.Sequence(
-						core.CmdHandler(CloseDialogMsg{}),
-						core.CmdHandler(messages.LoadSessionMsg{SessionID: d.filtered[d.selected].ID}),
-					)
-				}
-				d.selected = idx
-				d.lastClickTime = now
-				d.lastClickIndex = idx
-			}
+		if doubleClicked, _ := d.handleListClick(msg, d.lineToSessionIndex); doubleClicked {
+			return d, tea.Sequence(
+				closeDialogCmd(),
+				core.CmdHandler(messages.LoadSessionMsg{SessionID: d.filtered[d.selected].ID}),
+			)
 		}
 		return d, nil
 
@@ -267,26 +226,20 @@ func (d *sessionBrowserDialog) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 
 		switch {
 		case key.Matches(msg, d.keyMap.Escape):
-			return d, core.CmdHandler(CloseDialogMsg{})
+			return d, closeDialogCmd()
 
 		case key.Matches(msg, d.keyMap.Up):
-			if d.selected > 0 {
-				d.selected--
-				d.ensureSelectedVisible()
-			}
+			d.navigateRange(-1, len(d.filtered), d.selectedRowRange)
 			return d, nil
 
 		case key.Matches(msg, d.keyMap.Down):
-			if d.selected < len(d.filtered)-1 {
-				d.selected++
-				d.ensureSelectedVisible()
-			}
+			d.navigateRange(1, len(d.filtered), d.selectedRowRange)
 			return d, nil
 
 		case key.Matches(msg, d.keyMap.Enter):
 			if d.selected >= 0 && d.selected < len(d.filtered) {
 				return d, tea.Sequence(
-					core.CmdHandler(CloseDialogMsg{}),
+					closeDialogCmd(),
 					core.CmdHandler(messages.LoadSessionMsg{SessionID: d.filtered[d.selected].ID}),
 				)
 			}
@@ -343,9 +296,7 @@ func (d *sessionBrowserDialog) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 			return d, nil
 
 		default:
-			var cmd tea.Cmd
-			d.textInput, cmd = d.textInput.Update(msg)
-			d.filterSessions()
+			cmd := d.updateInput(msg, d.filterSessions)
 			return d, cmd
 		}
 	}
@@ -457,56 +408,33 @@ func (d *sessionBrowserDialog) rebuildRows() {
 	}
 }
 
-// ensureSelectedVisible scrolls so the selected session is on screen. When
-// the row just above it is a section header, the header is kept visible too
-// so reaching the first session of a group reveals its title.
-func (d *sessionBrowserDialog) ensureSelectedVisible() {
-	if d.selected < 0 || d.selected >= len(d.rowForSession) {
-		return
-	}
+// selectedRowRange returns the visual row range for the selected session,
+// including an immediately preceding section header so reaching the first
+// session of a group reveals its title.
+func (d *sessionBrowserDialog) selectedRowRange() (start, end int) {
 	row := d.rowForSession[d.selected]
-	start := row
+	start = row
 	if row > 0 && d.rows[row-1].header != "" {
 		start = row - 1
 	}
-	d.scrollview.EnsureRangeVisible(start, row)
+	return start, row
 }
 
-// mouseYToSessionIndex converts a mouse Y position to a session index in the filtered list.
-// Returns -1 if the position is not on a session (outside the list or on a section header).
-func (d *sessionBrowserDialog) mouseYToSessionIndex(y int) int {
-	dialogRow, _ := d.Position()
-	visLines := d.scrollview.VisibleHeight()
-	listStartY := dialogRow + sessionBrowserListStartY
-
-	if y < listStartY || y >= listStartY+visLines {
+func (d *sessionBrowserDialog) lineToSessionIndex(line int) int {
+	if line < 0 || line >= len(d.rows) {
 		return -1
 	}
-	lineInView := y - listStartY
-	rowIdx := d.scrollview.ScrollOffset() + lineInView
-	if rowIdx < 0 || rowIdx >= len(d.rows) {
-		return -1
-	}
-	return d.rows[rowIdx].sessionIdx
-}
-
-func (d *sessionBrowserDialog) dialogSize() (dialogWidth, maxHeight, contentWidth int) {
-	dialogWidth = d.ComputeDialogWidth(85, 60, 120)
-	maxHeight = min(d.Height()*70/100, 30)
-	contentWidth = dialogWidth - 6 - d.scrollview.ReservedCols()
-	return dialogWidth, maxHeight, contentWidth
+	return d.rows[line].sessionIdx
 }
 
 func (d *sessionBrowserDialog) View() string {
 	dialogWidth, _, contentWidth := d.dialogSize()
 	d.textInput.SetWidth(contentWidth)
 
-	regionWidth := contentWidth + d.scrollview.ReservedCols()
+	regionWidth := d.regionWidth(contentWidth)
 	visibleLines := d.scrollview.VisibleHeight()
 
-	// Set scrollview position for mouse hit-testing (auto-computed from dialog position)
-	dialogRow, dialogCol := d.Position()
-	d.scrollview.SetPosition(dialogCol+3, dialogRow+sessionBrowserListStartY)
+	d.updateScrollviewPosition()
 
 	// Tell the scrollview the total content height; pass nil for lines
 	// because we render only the visible window below. Rendering every row
@@ -519,7 +447,7 @@ func (d *sessionBrowserDialog) View() string {
 
 	var scrollableContent string
 	if total == 0 {
-		scrollableContent = d.scrollview.ViewWithLines(browserEmptyLines("No sessions found", contentWidth, visibleLines))
+		scrollableContent = d.renderEmptyState("No sessions found", contentWidth)
 	} else {
 		offset := d.scrollview.ScrollOffset()
 		end := min(offset+visibleLines, total)
@@ -603,16 +531,6 @@ func (d *sessionBrowserDialog) View() string {
 	return styles.DialogStyle.Width(dialogWidth).Render(content)
 }
 
-// SetSize sets the dialog dimensions and configures the scrollview region.
-func (d *sessionBrowserDialog) SetSize(width, height int) tea.Cmd {
-	cmd := d.BaseDialog.SetSize(width, height)
-	_, maxHeight, contentWidth := d.dialogSize()
-	regionWidth := contentWidth + d.scrollview.ReservedCols()
-	visibleLines := max(1, maxHeight-sessionBrowserListOverhead)
-	d.scrollview.SetSize(regionWidth, visibleLines)
-	return cmd
-}
-
 func (d *sessionBrowserDialog) renderSession(sess session.Summary, selected bool, maxWidth int) string {
 	titleStyle, timeStyle := styles.PaletteUnselectedActionStyle, styles.PaletteUnselectedDescStyle
 	if selected {
@@ -670,12 +588,6 @@ func (d *sessionBrowserDialog) renderSectionHeader(header string, maxWidth int) 
 	return styles.MutedStyle.Bold(true).Render(label) + styles.MutedStyle.Render(dir)
 }
 
-func browserEmptyLines(message string, width, height int) []string {
-	lines := make([]string, max(2, height))
-	lines[1] = styles.DialogContentStyle.Italic(true).Align(lipgloss.Center).Width(width).Render(message)
-	return lines
-}
-
 func (d *sessionBrowserDialog) timeAgo(t time.Time) string {
 	elapsed := d.openedAt.Sub(t)
 	switch {
@@ -690,9 +602,4 @@ func (d *sessionBrowserDialog) timeAgo(t time.Time) string {
 	default:
 		return t.Format("Jan 2")
 	}
-}
-
-func (d *sessionBrowserDialog) Position() (row, col int) {
-	dialogWidth, maxHeight, _ := d.dialogSize()
-	return CenterPosition(d.Width(), d.Height(), dialogWidth, maxHeight)
 }

@@ -189,7 +189,7 @@ func TestBudgetWarningBeforeNativeCompactionHardStop(t *testing.T) {
 	sess := nativeTestSession()
 	rt.ensureBudget()
 	// This is the existing accounting API, as used when a previous request ends at 80.
-	rt.recordBudget(sess, root, &chat.Usage{InputTokens: 80}, nil, 0, &collectSink{})
+	rt.recordBudget(t.Context(), sess, root, &chat.Usage{InputTokens: 80}, nil, 0, &collectSink{})
 	sess.SetUsage(95000, 0)
 	events := runAndCollect(t, rt, sess)
 	require.Equal(t, 1, comp.callCount())

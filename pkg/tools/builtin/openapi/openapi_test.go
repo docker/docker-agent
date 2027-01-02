@@ -2277,3 +2277,111 @@ func TestCallerHeaders_WarnsAboutWithheldHeaders(t *testing.T) {
 	assert.Equal(t, headers, kept)
 	assert.Empty(t, logs.String())
 }
+
+func TestOpenAPITool_ArrayParameters(t *testing.T) {
+	t.Parallel()
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_, _ = fmt.Fprintf(w, "%s %s", r.RequestURI, body)
+	}))
+	t.Cleanup(api.Close)
+
+	spec := `{
+		"openapi":"3.0.0",
+		"info":{"title":"Pets","version":"1"},
+		"servers":[{"url":"` + api.URL + `"}],
+		"components":{"schemas":{
+			"ID":{"type":"integer"},
+			"Tag":{"type":"object","properties":{"name":{"type":"string"}}}
+		}},
+		"paths":{"/pets/{ids}":{"post":{
+			"operationId":"updatePets",
+			"parameters":[
+				{"name":"ids","in":"path","required":true,"schema":{"type":"array","items":{"$ref":"#/components/schemas/ID"}}},
+				{"name":"tags","in":"query","schema":{"type":"array","items":{"type":"string"}}},
+				{"name":"colors","in":"query","explode":true,"schema":{"type":"array","items":{"type":"string"}}},
+				{"name":"ages","in":"query","explode":false,"schema":{"type":"array","items":{"type":"integer"}}},
+				{"name":"owners","in":"query","explode":false,"schema":{"type":"array","items":{"type":"string"}}}
+			],
+			"requestBody":{"content":{"application/json":{"schema":{"type":"object","properties":{
+				"names":{"type":"array","items":{"type":"string"}},
+				"labels":{"type":"array","items":{"$ref":"#/components/schemas/Tag"}},
+				"coordinates":{"type":"array","items":{"type":"array","items":{"type":"number"}}},
+				"variants":{"type":"array","items":{"allOf":[{"$ref":"#/components/schemas/Tag"}]}}
+			}}}}},
+			"responses":{"200":{"description":"OK"}}
+		}}}
+	}`
+	server := serveSpec(t, spec)
+	list, err := newOpenAPIToolForTest(server.URL, nil).Tools(t.Context())
+	require.NoError(t, err)
+	tool := toolByName(t, list, "updatePets")
+	props := tool.Parameters.(map[string]any)["properties"].(map[string]any)
+	for name, typ := range map[string]string{"ids": "integer", "tags": "string", "body_names": "string"} {
+		assert.Equal(t, map[string]any{"type": typ}, props[name].(map[string]any)["items"], name)
+	}
+	// Providers fill in missing items; a partial object or array schema would be worse.
+	for _, name := range []string{"body_labels", "body_coordinates", "body_variants"} {
+		assert.Equal(t, map[string]any{"type": "array"}, props[name], name)
+	}
+
+	result := callTool(t, tool, `{"ids":[1,9007199254740993],"tags":["a&b","new pet"],"colors":["red","blue"],"ages":[2,3],"body_names":["Max"]}`)
+	assert.Equal(t, `/pets/1,9007199254740993?ages=2,3&colors=red&colors=blue&tags=a%26b&tags=new+pet {"names":["Max"]}`, result.Output)
+
+	// Commas are literal between items and escaped inside them.
+	result = callTool(t, tool, `{"ids":["a,b","c"],"tags":["a,b","c"],"owners":["a,b","c&d"]}`)
+	assert.Equal(t, "/pets/a%2Cb,c?owners=a%2Cb,c%26d&tags=a%2Cb&tags=c ", result.Output)
+
+	// Null items are left out of the URL, and kept in the body.
+	result = callTool(t, tool, `{"ids":[1,null],"tags":["a",null],"owners":[null,"b"],"ages":[null],"body_names":["Max",null]}`)
+	assert.Equal(t, `/pets/1?owners=b&tags=a {"names":["Max",null]}`, result.Output)
+
+	result = callTool(t, tool, `{"ids":[],"tags":[],"colors":null,"ages":[],"body_names":[]}`)
+	assert.Equal(t, `/pets/%5B%5D {"names":[]}`, result.Output)
+
+	// A path list without any value left is sent as an empty list.
+	for _, ids := range []string{`[""]`, `[null]`, `[null,null]`, `[null,""]`} {
+		result = callTool(t, tool, `{"ids":`+ids+`}`)
+		assert.Equal(t, "/pets/%5B%5D ", result.Output, ids)
+	}
+}
+
+func TestParseOpenAPISpec_ArrayItemTypes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, version, items string
+		want                 any
+	}{
+		{name: "scalar", version: "3.1.0", items: `{"type":"string"}`, want: map[string]any{"type": "string"}},
+		{name: "single type list", version: "3.1.0", items: `{"type":["string"]}`, want: map[string]any{"type": "string"}},
+		{name: "nullable", version: "3.1.0", items: `{"type":["string","null"]}`, want: map[string]any{"type": []any{"string", "null"}}},
+		{name: "null first", version: "3.1.0", items: `{"type":["null","integer"]}`, want: map[string]any{"type": []any{"null", "integer"}}},
+		{name: "scalar union", version: "3.1.0", items: `{"type":["string","integer"]}`, want: map[string]any{"type": []any{"string", "integer"}}},
+		{name: "nullable in 3.0", version: "3.0.0", items: `{"type":"string","nullable":true}`, want: map[string]any{"type": []any{"string", "null"}}},
+		{name: "not nullable in 3.0", version: "3.0.0", items: `{"type":"string","nullable":false}`, want: map[string]any{"type": "string"}},
+		{name: "nullable object", version: "3.1.0", items: `{"type":["object","null"]}`},
+		{name: "scalar or array", version: "3.1.0", items: `{"type":["string","array"]}`},
+		{name: "no type", version: "3.1.0", items: `{}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			doc, err := parseOpenAPISpec([]byte(`{
+				"openapi":"` + tt.version + `",
+				"info":{"title":"Pets","version":"1"},
+				"paths":{"/pets":{"post":{"requestBody":{"content":{"application/json":{"schema":{
+					"type":"object","properties":{"names":{"type":"array","items":` + tt.items + `}}
+				}}}}}}}
+			}`))
+			require.NoError(t, err)
+
+			names := doc.Paths[0].Operations[0].Operation.RequestBody.Properties[0].Schema
+			assert.Equal(t, "array", names["type"])
+			assert.Equal(t, tt.want, names["items"])
+		})
+	}
+}

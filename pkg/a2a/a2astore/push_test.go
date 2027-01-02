@@ -2,6 +2,10 @@ package a2astore
 
 import (
 	"database/sql"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -203,6 +207,125 @@ func TestReturnedConfigIsCopy(t *testing.T) {
 	got, err := s.Get(ctx, "task-1", "c1")
 	require.NoError(t, err)
 	assert.Equal(t, "orig", got.Token)
+}
+
+func TestSaveMaxPushConfigsPerTask(t *testing.T) {
+	t.Parallel()
+	s := newTestStore(t)
+	ctx := t.Context()
+
+	for i := range maxPushConfigsPerTask {
+		_, err := s.Save(ctx, "task-1", &a2a.PushConfig{
+			ID:  fmt.Sprintf("cfg-%d", i),
+			URL: fmt.Sprintf("https://hook.example/%d", i),
+		})
+		require.NoError(t, err)
+	}
+
+	list, err := s.List(ctx, "task-1")
+	require.NoError(t, err)
+	assert.Len(t, list, maxPushConfigsPerTask)
+
+	// Updating an existing config must still succeed at the cap.
+	_, err = s.Save(ctx, "task-1", &a2a.PushConfig{
+		ID:    "cfg-0",
+		URL:   "https://hook.example/updated",
+		Token: "tok",
+	})
+	require.NoError(t, err)
+
+	got, err := s.Get(ctx, "task-1", "cfg-0")
+	require.NoError(t, err)
+	assert.Equal(t, "https://hook.example/updated", got.URL)
+	assert.Equal(t, "tok", got.Token)
+
+	list, err = s.List(ctx, "task-1")
+	require.NoError(t, err)
+	assert.Len(t, list, maxPushConfigsPerTask)
+
+	// Inserting a new config past the cap must fail and leave existing state untouched.
+	_, err = s.Save(ctx, "task-1", &a2a.PushConfig{
+		ID:  "cfg-overflow",
+		URL: "https://hook.example/overflow",
+	})
+	require.ErrorIs(t, err, a2a.ErrInvalidParams)
+
+	_, err = s.Get(ctx, "task-1", "cfg-overflow")
+	require.ErrorIs(t, err, push.ErrPushConfigNotFound)
+
+	list, err = s.List(ctx, "task-1")
+	require.NoError(t, err)
+	assert.Len(t, list, maxPushConfigsPerTask)
+
+	// Another task is isolated from task-1's cap.
+	_, err = s.Save(ctx, "task-2", &a2a.PushConfig{
+		ID:  "cfg-other",
+		URL: "https://hook.example/other",
+	})
+	require.NoError(t, err)
+
+	// Deleting one config frees a slot for a new config.
+	require.NoError(t, s.Delete(ctx, "task-1", "cfg-0"))
+	_, err = s.Save(ctx, "task-1", &a2a.PushConfig{
+		ID:  "cfg-replacement",
+		URL: "https://hook.example/replacement",
+	})
+	require.NoError(t, err)
+
+	list, err = s.List(ctx, "task-1")
+	require.NoError(t, err)
+	assert.Len(t, list, maxPushConfigsPerTask)
+}
+
+func TestSaveMaxPushConfigsConcurrent(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	s, err := New(ctx, t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+
+	const total = 2 * maxPushConfigsPerTask
+	start := make(chan struct{})
+	var (
+		wg       sync.WaitGroup
+		saved    atomic.Int32
+		rejected atomic.Int32
+		otherErr atomic.Int32
+	)
+
+	for i := range total {
+		wg.Go(func() {
+			select {
+			case <-start:
+			case <-ctx.Done():
+				return
+			}
+			_, saveErr := s.Save(ctx, "task-1", &a2a.PushConfig{
+				ID:  fmt.Sprintf("cfg-%d", i),
+				URL: fmt.Sprintf("https://hook.example/%d", i),
+			})
+			switch {
+			case saveErr == nil:
+				saved.Add(1)
+			case errors.Is(saveErr, a2a.ErrInvalidParams):
+				rejected.Add(1)
+			default:
+				otherErr.Add(1)
+			}
+		})
+	}
+
+	close(start)
+	wg.Wait()
+
+	assert.Zero(t, otherErr.Load(), "unexpected non-ErrInvalidParams errors")
+	assert.Equal(t, int32(maxPushConfigsPerTask), saved.Load())
+	assert.Equal(t, int32(total-maxPushConfigsPerTask), rejected.Load())
+
+	list, err := s.List(ctx, "task-1")
+	require.NoError(t, err)
+	assert.Len(t, list, maxPushConfigsPerTask)
 }
 
 // Guard against accidental interface drift.

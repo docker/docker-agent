@@ -543,7 +543,7 @@ func TestBudgetInitializationUsesConfiguredOptions(t *testing.T) {
 		require.NotNil(t, deps.prepareChild)
 		require.NotNil(t, deps.checkExceeded)
 		require.NotNil(t, deps.recordNative)
-		share, finish := deps.prepareChild()
+		share, finish := deps.prepareChild(t.Context())
 		require.NotNil(t, share)
 		require.NotNil(t, finish)
 		share(&child)

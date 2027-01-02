@@ -140,17 +140,13 @@ func newTestSessionManager(t *testing.T, sess *session.Session, fake runtime.Run
 	require.NoError(t, store.AddSession(ctx, sess))
 
 	sm := &SessionManager{
-		runtimeSessions:       concurrent.NewMap[string, *activeRuntimes](),
-		deletedSessions:       concurrent.NewMap[string, *deletedSession](),
-		eventLogReg:           newEventLogRegistry(),
-		followUpInjectors:     concurrent.NewMap[string, FollowUpInjector](),
-		recallInjectors:       concurrent.NewMap[string, RecallInjector](),
-		followUpKeys:          concurrent.NewMap[string, *idempotencyCache](),
-		pendingSafetyDefaults: concurrent.NewMap[string, struct{}](),
-		sessionStore:          store,
-		Sources:               config.Sources{},
-		runConfig:             &config.RuntimeConfig{},
-		sessionReady:          make(chan struct{}),
+		runtimeSessions: concurrent.NewMap[string, *activeRuntimes](),
+		deletedSessions: concurrent.NewMap[string, *deletedSession](),
+		eventLogReg:     newEventLogRegistry(),
+		inputRouter:     newTurnInputRouter(),
+		sessionStore:    store,
+		Sources:         config.Sources{},
+		sessionReady:    make(chan struct{}),
 	}
 
 	// Pre-register a runtime for this session so RunSession skips agent loading.
@@ -738,10 +734,9 @@ func TestRunSession_DifferentSessionsConcurrently(t *testing.T) {
 	sm := &SessionManager{
 		runtimeSessions: concurrent.NewMap[string, *activeRuntimes](),
 		deletedSessions: concurrent.NewMap[string, *deletedSession](),
-		followUpKeys:    concurrent.NewMap[string, *idempotencyCache](),
+		inputRouter:     newTurnInputRouter(),
 		sessionStore:    store,
 		Sources:         config.Sources{},
-		runConfig:       &config.RuntimeConfig{},
 		sessionReady:    make(chan struct{}),
 	}
 
@@ -1702,12 +1697,12 @@ func TestRuntimeForSession_RegistersSessionScopedElicitationSink(t *testing.T) {
 
 	require.False(t, sm.HasEventSource(sess.ID))
 
-	run, _, _, err := sm.runtimeForSession(ctx, sess, "agent.yaml", "", &config.RuntimeConfig{})
+	run, _, _, err := sm.factory.Build(ctx, sess, "agent.yaml", "", sm.sessionElicitationSink(sess.ID))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = run.Close() })
 
 	lr, ok := run.(*runtime.LocalRuntime)
-	require.True(t, ok, "runtimeForSession is expected to build a *runtime.LocalRuntime, got %T", run)
+	require.True(t, ok, "runtimeFactory.Build is expected to build a *runtime.LocalRuntime, got %T", run)
 
 	// Simulate what elicitationHandler does when it raises a background
 	// elicitation, but through the sink runtimeForSession actually registered
@@ -2232,11 +2227,11 @@ func TestDeleteSession_SilencesLiveRuntimeElicitationDelivery(t *testing.T) {
 	sources := config.Sources{"agent.yaml": config.NewBytesSource("agent.yaml", cfg)}
 	sm := NewSessionManager(ctx, sources, store, 0, &config.RuntimeConfig{})
 
-	run, _, _, err := sm.runtimeForSession(ctx, sess, "agent.yaml", "", &config.RuntimeConfig{})
+	run, _, _, err := sm.factory.Build(ctx, sess, "agent.yaml", "", sm.sessionElicitationSink(sess.ID))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = run.Close() })
 	lr, ok := run.(*runtime.LocalRuntime)
-	require.True(t, ok, "runtimeForSession is expected to build a *runtime.LocalRuntime, got %T", run)
+	require.True(t, ok, "runtimeFactory.Build is expected to build a *runtime.LocalRuntime, got %T", run)
 
 	// Register the runtime as RunSession would (server-owned: no done
 	// channel), then delete the session out from under it.

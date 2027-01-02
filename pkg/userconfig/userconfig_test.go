@@ -1843,3 +1843,24 @@ func TestSettings_GetHideSingleTab(t *testing.T) {
 	require.NoError(t, yaml.Unmarshal(data, &decoded))
 	assert.True(t, decoded.GetHideSingleTab())
 }
+
+func TestSettings_GetShowLinkURLs(t *testing.T) {
+	t.Parallel()
+
+	var nilSettings *Settings
+	assert.False(t, nilSettings.GetShowLinkURLs())
+	assert.False(t, (&Settings{}).GetShowLinkURLs())
+	assert.True(t, (&Settings{ShowLinkURLs: true}).GetShowLinkURLs())
+
+	data, err := yaml.Marshal(&Settings{})
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "show_link_urls")
+
+	data, err = yaml.Marshal(&Settings{ShowLinkURLs: true})
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "show_link_urls: true")
+
+	var decoded Settings
+	require.NoError(t, yaml.Unmarshal(data, &decoded))
+	assert.True(t, decoded.GetShowLinkURLs())
+}

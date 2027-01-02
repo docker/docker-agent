@@ -1,7 +1,6 @@
 package agui
 
 import (
-	"encoding/json"
 	"fmt"
 	"slices"
 	"sync/atomic"
@@ -52,11 +51,7 @@ func TestInterop_SDKClientConsumesStream(t *testing.T) {
 	var decoded []events.Event
 	var kinds []events.EventType
 	for frame := range frames {
-		var envelope struct {
-			Type string `json:"type"`
-		}
-		require.NoError(t, json.Unmarshal(frame.Data, &envelope))
-		event, err := decoder.DecodeEvent(envelope.Type, frame.Data)
+		event, err := decoder.DecodeEvent("", frame.Data)
 		require.NoError(t, err, "frame %s", frame.Data)
 		decoded = append(decoded, event)
 		kinds = append(kinds, event.Type())
@@ -96,11 +91,7 @@ func TestInterop_SDKClientResolvesInterrupt(t *testing.T) {
 		decoder := events.NewEventDecoder(nil)
 		var decoded []events.Event
 		for frame := range frames {
-			var envelope struct {
-				Type string `json:"type"`
-			}
-			require.NoError(t, json.Unmarshal(frame.Data, &envelope))
-			event, err := decoder.DecodeEvent(envelope.Type, frame.Data)
+			event, err := decoder.DecodeEvent("", frame.Data)
 			require.NoError(t, err, "frame %s", frame.Data)
 			decoded = append(decoded, event)
 		}
@@ -197,11 +188,7 @@ func (c *referenceClient) run(input types.RunAgentInput) ([]events.Event, error)
 	decoder := events.NewEventDecoder(nil)
 	var decoded []events.Event
 	for frame := range frames {
-		var envelope struct {
-			Type string `json:"type"`
-		}
-		require.NoError(t, json.Unmarshal(frame.Data, &envelope))
-		event, err := decoder.DecodeEvent(envelope.Type, frame.Data)
+		event, err := decoder.DecodeEvent("", frame.Data)
 		require.NoError(t, err, "frame %s", frame.Data)
 		decoded = append(decoded, event)
 	}
