@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"sync/atomic"
 
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
@@ -18,9 +19,9 @@ type streamAdapter struct {
 	model      string
 	trackUsage bool
 
-	// State for accumulating tool call data
-	currentToolID   string
-	currentToolName string
+	// toolIDByBlock maps a content block index to its toolUseId so partial
+	// input deltas route to the right tool call when blocks interleave.
+	toolIDByBlock map[int32]string
 
 	// Native content blocks, replayed verbatim on the next turn.
 	recorder blockRecorder
@@ -30,19 +31,32 @@ type streamAdapter struct {
 	pendingFinishReason chat.FinishReason
 	pendingUsage        *chat.Usage
 	metadataReceived    bool
+
+	closed   atomic.Bool
+	finished bool
+	failure  error
 }
 
 func newStreamAdapter(stream *bedrockruntime.ConverseStreamEventStream, model string, trackUsage bool) *streamAdapter {
 	return &streamAdapter{
-		stream:     stream,
-		model:      model,
-		trackUsage: trackUsage,
-		recorder:   blockRecorder{model: model},
+		stream:        stream,
+		model:         model,
+		trackUsage:    trackUsage,
+		toolIDByBlock: map[int32]string{},
+		recorder:      blockRecorder{model: model},
 	}
 }
 
 // Recv gets the next completion chunk
 func (a *streamAdapter) Recv() (chat.MessageStreamResponse, error) {
+	if a.closed.Load() {
+		return chat.MessageStreamResponse{}, io.EOF
+	}
+	if err := a.failure; err != nil {
+		a.failure = nil
+		return chat.MessageStreamResponse{}, err
+	}
+
 	// If we have both finish reason and usage buffered, emit the final response
 	// This handles both event orderings: MessageStop→Metadata and Metadata→MessageStop
 	if a.pendingFinishReason != "" && a.metadataReceived {
@@ -68,6 +82,7 @@ func (a *streamAdapter) Recv() (chat.MessageStreamResponse, error) {
 		a.pendingFinishReason = ""
 		a.pendingUsage = nil
 		a.metadataReceived = false
+		a.finished = true
 		return response, nil
 	}
 
@@ -100,10 +115,26 @@ func (a *streamAdapter) Recv() (chat.MessageStreamResponse, error) {
 			}
 			a.pendingFinishReason = ""
 			a.pendingUsage = nil
+			a.finished = true
 			return response, nil
 		}
-		slog.Debug("Bedrock stream: channel closed, returning EOF")
-		return chat.MessageStreamResponse{}, io.EOF
+		if a.finished || a.closed.Load() {
+			slog.Debug("Bedrock stream: channel closed, returning EOF")
+			return chat.MessageStreamResponse{}, io.EOF
+		}
+		a.finished = true
+		err := fmt.Errorf("bedrock: stream ended before message stop: %w", io.ErrUnexpectedEOF)
+		if a.pendingUsage != nil {
+			usage := a.pendingUsage
+			a.pendingUsage = nil
+			a.failure = err
+			return chat.MessageStreamResponse{
+				Object: "chat.completion.chunk",
+				Model:  a.model,
+				Usage:  usage,
+			}, nil
+		}
+		return chat.MessageStreamResponse{}, err
 	}
 
 	response := chat.MessageStreamResponse{
@@ -126,16 +157,18 @@ func (a *streamAdapter) Recv() (chat.MessageStreamResponse, error) {
 	case *types.ConverseStreamOutputMemberContentBlockStart:
 		// Handle content block start - tool use or text
 		if start, ok := ev.Value.Start.(*types.ContentBlockStartMemberToolUse); ok {
-			a.currentToolID = derefString(start.Value.ToolUseId)
-			a.currentToolName = derefString(start.Value.Name)
-			a.recorder.start(derefInt32(ev.Value.ContentBlockIndex), a.currentToolID, a.currentToolName)
+			idx := derefInt32(ev.Value.ContentBlockIndex)
+			toolID := derefString(start.Value.ToolUseId)
+			toolName := derefString(start.Value.Name)
+			a.toolIDByBlock[idx] = toolID
+			a.recorder.start(idx, toolID, toolName)
 
 			// Emit initial tool call
 			response.Choices[0].Delta.ToolCalls = []tools.ToolCall{{
-				ID:   a.currentToolID,
+				ID:   toolID,
 				Type: "function",
 				Function: tools.FunctionCall{
-					Name: a.currentToolName,
+					Name: toolName,
 				},
 			}}
 		}
@@ -151,7 +184,7 @@ func (a *streamAdapter) Recv() (chat.MessageStreamResponse, error) {
 			case *types.ContentBlockDeltaMemberToolUse:
 				// Emit partial tool call with input delta
 				response.Choices[0].Delta.ToolCalls = []tools.ToolCall{{
-					ID:   a.currentToolID,
+					ID:   a.toolIDByBlock[derefInt32(ev.Value.ContentBlockIndex)],
 					Type: "function",
 					Function: tools.FunctionCall{
 						Arguments: derefString(delta.Value.Input),
@@ -240,6 +273,7 @@ func (a *streamAdapter) Recv() (chat.MessageStreamResponse, error) {
 
 // Close closes the stream
 func (a *streamAdapter) Close() {
+	a.closed.Store(true)
 	if a.stream != nil {
 		_ = a.stream.Close()
 	}

@@ -2,7 +2,9 @@ package anthropic
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"slices"
 	"sync/atomic"
@@ -23,6 +25,7 @@ type betaStreamAdapter struct {
 
 	trackUsage bool
 	toolCall   bool
+	finished   bool
 	stopReason anthropic.BetaStopReason
 	// toolIDByBlock maps a content block index to its tool_use block ID.
 	// See streamAdapter.toolIDByBlock for the same rationale (parallel
@@ -59,6 +62,10 @@ func (c *Client) newBetaStreamAdapter(stream *ssestream.Stream[anthropic.BetaRaw
 func (a *betaStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 	ok, err := a.next()
 	if !ok {
+		if errors.Is(err, io.EOF) && !a.finished && !a.isClosed() {
+			a.finished = true
+			return chat.MessageStreamResponse{}, fmt.Errorf("anthropic: stream ended before message_stop: %w", io.ErrUnexpectedEOF)
+		}
 		return chat.MessageStreamResponse{}, wrapAnthropicError(err)
 	}
 
@@ -168,6 +175,7 @@ func (a *betaStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 			response.UsageAttempts = serverFallbackAttempts(a.message.Usage.Iterations, a.refusals, a.config.ModelConfig.Model, a.stopReason, terminal)
 		}
 	case anthropic.BetaRawMessageStopEvent:
+		a.finished = true
 		for _, dropped := range thinkingTransformations(a.message.InputTransformations) {
 			slog.Warn("Anthropic dropped invalidated thinking", "block", dropped)
 		}

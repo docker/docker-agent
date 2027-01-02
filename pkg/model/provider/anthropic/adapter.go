@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -23,6 +24,7 @@ type streamAdapter struct {
 
 	trackUsage bool
 	toolCall   bool
+	finished   bool
 	stopReason anthropic.StopReason
 	// toolIDByBlock maps a content block index to its tool_use block ID.
 	// Anthropic emits each tool_use in its own content block; subsequent
@@ -82,6 +84,10 @@ func isContextLengthError(err error) bool {
 func (a *streamAdapter) Recv() (chat.MessageStreamResponse, error) {
 	ok, err := a.next()
 	if !ok {
+		if errors.Is(err, io.EOF) && !a.finished && !a.isClosed() {
+			a.finished = true
+			return chat.MessageStreamResponse{}, fmt.Errorf("anthropic: stream ended before message_stop: %w", io.ErrUnexpectedEOF)
+		}
 		return chat.MessageStreamResponse{}, wrapAnthropicError(err)
 	}
 
@@ -160,6 +166,7 @@ func (a *streamAdapter) Recv() (chat.MessageStreamResponse, error) {
 			response.Usage = usageFromMessage(a.message.Usage)
 		}
 	case anthropic.MessageStopEvent:
+		a.finished = true
 		response.Choices[0].FinishReason = finishReason(a.stopReason, a.toolCall)
 		if !a.rawLost {
 			response.Choices[0].Delta.ProviderState = newProviderState(a.message.ID, a.message.Model, a.message.Content)

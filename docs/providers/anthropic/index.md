@@ -478,10 +478,12 @@ field reports which model actually served the request.
 
 For sticky routing without a handoff marker, Docker Agent uses a different
 `message_start.model` provisionally when it matches an explicit fallback target
-or a replayed handoff target. This preserves attribution on clean EOF before
-final usage. A completed usage event clears the candidate unless a
-`fallback_message` confirms fallback routing; an explicit handoff marker takes
-precedence over both. Ordinary responses keep the configured model ID, display
+or a replayed handoff target. If a stream ends before `message_stop`, it fails
+as a retryable truncation error (`io.ErrUnexpectedEOF`) while retaining that
+provisional attribution; if a turn completes with `message_stop` but without
+final usage, the provisional attribution is persisted. A completed usage event
+clears the candidate unless a `fallback_message` confirms fallback routing; an
+explicit handoff marker takes precedence over both. Ordinary responses keep the configured model ID, display
 name and cost override. A truncated alias that collides with a historical target
 can still be attributed to that target; explicit fallback aliases without a
 matching history marker have no early attribution.

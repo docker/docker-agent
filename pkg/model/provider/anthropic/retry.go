@@ -1,6 +1,7 @@
 package anthropic
 
 import (
+	"errors"
 	"io"
 	"sync"
 
@@ -30,6 +31,9 @@ func (r *retryableStream[T]) next() (bool, error) {
 	if r.failure != nil {
 		return false, r.failure
 	}
+	if r.isClosed() {
+		return false, io.EOF
+	}
 	if r.stream.Next() {
 		return true, nil
 	}
@@ -42,7 +46,7 @@ func (r *retryableStream[T]) next() (bool, error) {
 				return false, io.EOF
 			}
 			ok, err := r.next()
-			if !ok && err != nil {
+			if !ok && err != nil && !errors.Is(err, io.EOF) {
 				r.close() // Clean up on retry failure
 			}
 			return ok, err
@@ -65,6 +69,12 @@ func (r *retryableStream[T]) replace(stream *ssestream.Stream[T]) bool {
 	r.stream.Close()
 	r.stream = stream
 	return true
+}
+
+func (r *retryableStream[T]) isClosed() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.closed
 }
 
 func (r *retryableStream[T]) close() {

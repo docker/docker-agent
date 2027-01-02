@@ -15,13 +15,14 @@ import (
 func TestClaude5EarlyStickyAttribution(t *testing.T) {
 	t.Parallel()
 	const target = "claude-sonnet-4-6"
+	const messageStop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
 	for _, tc := range []struct {
 		name, model, reply, want string
 		opts                     map[string]any
 		history                  bool
 	}{
-		{name: "explicit truncated", model: "claude-opus-4-8", opts: map[string]any{"fallbacks": []string{target}}, reply: anthropictest.StickyTruncatedReply("m", target, "partial"), want: target},
-		{name: "history truncated", model: "claude-sonnet-5-5", history: true, reply: anthropictest.StickyTruncatedReply("m", target, "partial"), want: target},
+		{name: "explicit truncated", model: "claude-opus-4-8", opts: map[string]any{"fallbacks": []string{target}}, reply: anthropictest.StickyTruncatedReply("m", target, "partial") + messageStop, want: target},
+		{name: "history truncated", model: "claude-sonnet-5-5", history: true, reply: anthropictest.StickyTruncatedReply("m", target, "partial") + messageStop, want: target},
 		{name: "explicit message-only usage", model: "claude-opus-4-8", opts: map[string]any{"fallbacks": []string{target}}, reply: anthropictest.StickyMessageUsageReply("m", target, "partial"), want: "claude-opus-4-8"},
 		{name: "ordinary Claude5 alias", model: "claude-sonnet-5-5", reply: anthropictest.StickyMessageUsageReply("m", "claude-sonnet-5-5-20261001", "partial"), want: "claude-sonnet-5-5"},
 		{name: "ordinary alias", model: target, opts: map[string]any{"interleaved_thinking": true}, reply: anthropictest.StickyMessageUsageReply("m", "claude-sonnet-4-6-20260217", "partial"), want: target},
