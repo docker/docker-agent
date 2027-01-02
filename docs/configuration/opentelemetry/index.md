@@ -93,6 +93,19 @@ docker agent run agent.yaml --otel
 
 Each session shows up as one conversation with its model calls (prompts and responses, when content capture is on) and tool calls (arguments and results). Runs started with `--session <id>` add to the same conversation. See the [Agnost AI OpenTelemetry guide](https://docs.agnost.ai/otel) for details.
 
+### Uncoil
+
+[Uncoil](https://www.uncoil.dev) accepts OTLP/HTTP traces and authenticates with a project API key sent as a `Bearer` token.
+
+```bash
+export OTEL_EXPORTER_OTLP_ENDPOINT="https://eu.cloud.uncoil.dev/api/otel"
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer <your-api-key>"
+
+docker agent run agent.yaml --otel
+```
+
+Each run shows its model calls, tool calls, tokens and cost, and the first step that reported an error. Prompts and responses are included only when content capture is on. Uncoil stores traces only and rejects the metric and log exports, which does not affect traces. See the [Uncoil OpenTelemetry guide](https://www.uncoil.dev/docs/integrations) for details.
+
 ### OpenTelemetry Collector
 
 Any OTLP/HTTP collector (the OpenTelemetry Collector, Grafana Alloy, Jaeger, and so on) works by pointing at its base endpoint:
