@@ -48,9 +48,12 @@ type delegationRunner struct {
 	// background work (e.g. background agent tasks). Protected by
 	// backgroundEventMu because background tasks read it from their own
 	// goroutines.
-	backgroundEventMu   sync.RWMutex
-	onBackgroundEvent   func(Event)
-	onBackgroundContext func(context.Context, Event)
+	backgroundEventMu              sync.RWMutex
+	onBackgroundEvent              func(Event)
+	onBackgroundContext            func(context.Context, Event)
+	onBackgroundBudgetWarning      func(context.Context, *WarningEvent) bool
+	onRetainedPOSTBudgetWarning    func(*WarningEvent) bool
+	mirrorBackgroundBudgetWarnings bool
 
 	recallRetries recallRetries
 }
@@ -99,6 +102,37 @@ func (d *delegationRunner) setContextualEventHandler(handler func(context.Contex
 	defer d.backgroundEventMu.Unlock()
 	d.onBackgroundContext = handler
 	d.onBackgroundEvent = nil
+}
+
+func (d *delegationRunner) setBudgetWarningHandler(handler func(context.Context, *WarningEvent) bool) {
+	d.backgroundEventMu.Lock()
+	defer d.backgroundEventMu.Unlock()
+	d.onBackgroundBudgetWarning = handler
+}
+
+func (d *delegationRunner) setRetainedPOSTBudgetWarningHandler(handler func(*WarningEvent) bool) {
+	d.backgroundEventMu.Lock()
+	defer d.backgroundEventMu.Unlock()
+	d.onRetainedPOSTBudgetWarning = handler
+}
+
+func (d *delegationRunner) handoffPOSTBudgetWarning(warning *WarningEvent) bool {
+	d.backgroundEventMu.RLock()
+	handler := d.onRetainedPOSTBudgetWarning
+	d.backgroundEventMu.RUnlock()
+	return handler != nil && handler(warning)
+}
+
+func (d *delegationRunner) setBudgetWarningMirroring(enabled bool) {
+	d.backgroundEventMu.Lock()
+	defer d.backgroundEventMu.Unlock()
+	d.mirrorBackgroundBudgetWarnings = enabled
+}
+
+func (d *delegationRunner) budgetWarningDelivery() (func(context.Context, *WarningEvent) bool, bool) {
+	d.backgroundEventMu.RLock()
+	defer d.backgroundEventMu.RUnlock()
+	return d.onBackgroundBudgetWarning, d.mirrorBackgroundBudgetWarnings
 }
 
 // emitEvent forwards an event from detached background work to the
@@ -528,9 +562,18 @@ func (d *delegationRunner) runForwarding(ctx context.Context, parent *session.Se
 	if req.directNativeTransfer {
 		idleRetryPolicy = idleStreamRetryPolicy{enabled: true, parentSessionID: parent.ID}
 	}
-	childEvents := r.runStream(ctx, s, idleRetryPolicy, nil)
+	childCtx, ownerStream := r.warningRunContext(ctx, parent, warningForward)
+	childEvents := r.runStream(childCtx, s, idleRetryPolicy, nil)
 	var subSessionErr error
 	for event := range childEvents {
+		warning, isWarning := event.(*WarningEvent)
+		if ownerStream && isWarning && warning.budgetWarning {
+			r.flushOwnerBudgetWarnings(ctx, parent.Root().ID, evts)
+			continue
+		}
+		if _, stop := event.(*BudgetExceededEvent); stop && ownerStream {
+			r.flushOwnerBudgetWarnings(ctx, parent.Root().ID, evts)
+		}
 		evts.Emit(event)
 		if budgetEvent, ok := event.(*BudgetExceededEvent); ok &&
 			req.directNativeTransfer && budgetEvent.SessionID == s.ID && subSessionErr == nil {
@@ -585,6 +628,7 @@ func (d *delegationRunner) runCollecting(ctx context.Context, executionRuntime *
 		r.seedIsolatedModelOverrides(executionRuntime, configuredModelAgentsFrom(ctx), parent.Root().ID)
 		ctx = withConfiguredModelAgents(ctx, nil)
 	}
+	ctx, _ = r.warningRunContext(ctx, parent, warningBackground)
 	var s *session.Session
 	defer func() {
 		closeBackgroundRuntime(ctx, executionRuntime, cfg.workspace != nil)

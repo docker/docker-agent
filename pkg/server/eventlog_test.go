@@ -9,6 +9,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/docker/docker-agent/pkg/runtime"
 )
 
 // collect drains a stream into a slice until ctx is cancelled. It returns a
@@ -363,4 +365,23 @@ func TestEventLog_SlowSubscriberIsDropped(t *testing.T) {
 			t.Fatal("dropped subscriber did not exit")
 		}
 	})
+}
+
+func TestEventLogAcknowledgesBudgetWarningOnlyWhenAppDeliveryIsCurrent(t *testing.T) {
+	t.Parallel()
+	log := newEventLog(16)
+	var received, rejected int
+	warning := runtime.Warning("threshold", "root").(*runtime.WarningEvent)
+	stale := warning.WithAppBudgetWarningReceipt(func() bool { return false }, func() { rejected++ })
+	log.append(stale)
+	require.Empty(t, log.buf)
+	live := warning.WithAppBudgetWarningReceipt(func() bool { received++; return true }, func() { rejected++ })
+	log.append(live)
+	require.Equal(t, 1, received)
+	require.Len(t, log.buf, 1)
+	require.Equal(t, warning, log.buf[0].event, "the log must not retain transient delivery callbacks")
+	log.close("ended")
+	log.append(live)
+	require.Equal(t, 1, received)
+	require.Equal(t, 1, rejected)
 }

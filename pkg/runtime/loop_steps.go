@@ -152,6 +152,7 @@ func (sr *streamRun) teardown(ctx context.Context, crash any) {
 		sr.releaseRootStream()
 	}
 	sr.ar.finish(spanReason, sr.finishReason)
+	sr.r.flushPendingBudgetWarnings(ctx, sr.sess, bounded(&channelSink{ch: sr.events}, sr.r.streamStoppedTimeout()))
 	sr.r.finalizeEventChannel(
 		trace.ContextWithSpan(ctx, sr.sessionSpan),
 		sr.sess,

@@ -44,7 +44,7 @@ func withEventHooks(hooks []onEventHook) app.Opt {
 	}
 	return func(a *app.App) {
 		//rubocop:disable Lint/ContextConnectivity
-		go a.SubscribeWith(context.Background(), func(msg tea.Msg) {
+		go a.SubscribeObserver(context.Background(), func(msg tea.Msg) {
 			ev, ok := msg.(runtime.Event)
 			if !ok {
 				return
@@ -65,7 +65,7 @@ func withEventHooks(hooks []onEventHook) app.Opt {
 				}
 				go runEventHook(h.command, data)
 			}
-		})
+		}, nil)
 	}
 }
 

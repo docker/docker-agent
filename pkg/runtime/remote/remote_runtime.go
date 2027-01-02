@@ -59,6 +59,11 @@ type Runtime struct {
 
 	stateMu sync.Mutex // sessionID, submitted and pendingOAuthElicitations
 
+	// Budget warnings can be delivered by either API feed, including after
+	// a GET subscription has ended. Keep the bounded identity history for
+	// the runtime lifetime, across feed reconnects and session switches.
+	budgetWarnings remoteBudgetWarningHistory
+
 	titleMu     sync.Mutex
 	titleOrders map[string]*session.TitleOrder
 
@@ -82,9 +87,104 @@ type remoteEventClient interface {
 }
 
 type remoteEventSubscription struct {
-	cancel    context.CancelFunc
-	sessionID string
-	history   *remoteMessageHistory
+	cancel         context.CancelFunc
+	sessionID      string
+	history        *remoteMessageHistory
+	budgetWarnings *remoteBudgetWarningHistory
+}
+
+type remoteBudgetWarningHistory struct {
+	mu         sync.Mutex
+	seen       map[string]bool
+	order      []string
+	delivering map[string]*remoteBudgetWarningAttempt
+}
+
+type remoteBudgetWarningAttempt struct {
+	done     chan struct{}
+	accepted bool
+}
+
+func newRemoteBudgetWarningHistory() *remoteBudgetWarningHistory {
+	return &remoteBudgetWarningHistory{}
+}
+
+func isMirroredBudgetWarning(event agentruntime.Event) bool {
+	warning, ok := event.(*agentruntime.WarningEvent)
+	return ok && warning.BudgetWarningID != ""
+}
+
+func (h *remoteBudgetWarningHistory) deliver(ctx context.Context, event agentruntime.Event, send func(agentruntime.Event) bool) bool {
+	if !isMirroredBudgetWarning(event) {
+		return send(event)
+	}
+	id := event.(*agentruntime.WarningEvent).BudgetWarningID
+	for {
+		h.mu.Lock()
+		if ctx.Err() != nil {
+			h.mu.Unlock()
+			return false
+		}
+		if h.seen[id] {
+			h.mu.Unlock()
+			return true
+		}
+		if attempt := h.delivering[id]; attempt != nil {
+			h.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return false
+			case <-attempt.done:
+				if ctx.Err() != nil {
+					return false
+				}
+				if attempt.accepted {
+					return true
+				}
+			}
+			continue // The first transport failed; try the remaining copy.
+		}
+		attempt := &remoteBudgetWarningAttempt{done: make(chan struct{})}
+		if h.delivering == nil {
+			h.delivering = make(map[string]*remoteBudgetWarningAttempt)
+		}
+		h.delivering[id] = attempt
+		h.mu.Unlock()
+
+		// Only matching identities wait for each other. A retired GET
+		// callback cannot block an independent session's POST delivery.
+		return h.deliverClaim(ctx, id, attempt, event, send)
+	}
+}
+
+func (h *remoteBudgetWarningHistory) deliverClaim(ctx context.Context, id string, attempt *remoteBudgetWarningAttempt, event agentruntime.Event, send func(agentruntime.Event) bool) (accepted bool) {
+	defer func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		delete(h.delivering, id)
+		attempt.accepted = accepted
+		if accepted {
+			// Keep recent delivered identities without rejecting new warnings.
+			if len(h.order) == remoteHistoryMaxBudgetWarnings {
+				delete(h.seen, h.order[0])
+				h.order = h.order[1:]
+			}
+			h.order = append(h.order, id)
+			if h.seen == nil {
+				h.seen = make(map[string]bool)
+			}
+			h.seen[id] = true
+		}
+		close(attempt.done)
+	}()
+	if ctx.Err() != nil {
+		return false
+	}
+	return send(event)
+}
+
+func (r *Runtime) budgetWarningHistory() *remoteBudgetWarningHistory {
+	return &r.budgetWarnings
 }
 
 // Snapshots flatten sub-sessions; recovery exposes only plain assistant text.
@@ -101,9 +201,10 @@ type remoteMessageHistory struct {
 }
 
 const (
-	remoteHistoryMaxMessages     = 4096
-	remoteHistoryMaxBytes        = 8 << 20
-	remoteHistoryMaxElicitations = 4096
+	remoteHistoryMaxMessages       = 4096
+	remoteHistoryMaxBytes          = 8 << 20
+	remoteHistoryMaxElicitations   = 4096
+	remoteHistoryMaxBudgetWarnings = 4096
 )
 
 // Eviction cannot turn old answers into new answers: disable recovery on overflow.
@@ -503,6 +604,7 @@ func (r *Runtime) RunStream(ctx context.Context, sess *session.Session) <-chan a
 		submitted := r.submitted[sess.ID]
 		r.stateMu.Unlock()
 		pending, next := pendingSessionMessages(history, submitted)
+		warnings := r.budgetWarningHistory()
 		r.startBackgroundEvents(ctx, sess.ID)
 
 		// Snapshot the queued override but do NOT clear it yet: if the
@@ -567,12 +669,19 @@ func (r *Runtime) RunStream(ctx context.Context, sess *session.Session) <-chan a
 			r.backgroundMu.Lock()
 			subscription := r.background
 			r.backgroundMu.Unlock()
-			if subscription != nil && subscription.sessionID == sess.ID {
+			switch {
+			case isMirroredBudgetWarning(streamEvent):
+				if !warnings.deliver(ctx, streamEvent, send) {
+					return
+				}
+			case subscription != nil && subscription.sessionID == sess.ID:
 				if !subscription.history.deliver(streamEvent, send) {
 					return
 				}
-			} else if !send(streamEvent) {
-				return
+			default:
+				if !send(streamEvent) {
+					return
+				}
 			}
 		}
 		if !sawRootStop && ctx.Err() == nil {
@@ -1095,9 +1204,14 @@ func (r *Runtime) deliverBackgroundEvent(subscription *remoteEventSubscription, 
 	return true
 }
 
-func (r *Runtime) emitBackgroundEvent(subscription *remoteEventSubscription, event agentruntime.Event) bool {
+func (r *Runtime) emitBackgroundEvent(ctx context.Context, subscription *remoteEventSubscription, event agentruntime.Event) bool {
 	if te, ok := event.(*agentruntime.SessionTitleEvent); ok && !r.acceptTitleEvent(te) {
 		return true
+	}
+	if isMirroredBudgetWarning(event) && subscription.budgetWarnings != nil {
+		return subscription.budgetWarnings.deliver(ctx, event, func(event agentruntime.Event) bool {
+			return r.deliverBackgroundEvent(subscription, event)
+		})
 	}
 	return subscription.history.deliver(event, func(event agentruntime.Event) bool {
 		return r.deliverBackgroundEvent(subscription, event)
@@ -1133,7 +1247,7 @@ func (r *Runtime) startBackgroundEvents(ctx context.Context, sessionID string) {
 		r.background.cancel()
 	}
 	backgroundCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	subscription := &remoteEventSubscription{cancel: cancel, sessionID: sessionID, history: newRemoteMessageHistory(nil)}
+	subscription := &remoteEventSubscription{cancel: cancel, sessionID: sessionID, history: newRemoteMessageHistory(nil), budgetWarnings: r.budgetWarningHistory()}
 	r.background = subscription
 	r.backgroundMu.Unlock()
 
@@ -1150,7 +1264,7 @@ func (r *Runtime) startBackgroundEvents(ctx context.Context, sessionID string) {
 		err = errors.New("session is already streaming; no safe background baseline")
 	}
 	if err != nil {
-		r.emitBackgroundEvent(subscription, agentruntime.Warning(fmt.Sprintf("remote background events unavailable: %v", err), ""))
+		r.emitBackgroundEvent(backgroundCtx, subscription, agentruntime.Warning(fmt.Sprintf("remote background events unavailable: %v", err), ""))
 		r.clearBackgroundSubscription(subscription)
 		return
 	}
@@ -1168,7 +1282,7 @@ func (r *Runtime) startBackgroundEvents(ctx context.Context, sessionID string) {
 		defer r.clearBackgroundSubscription(subscription)
 		events, err := r.openBackgroundEvents(backgroundCtx, client, sessionID, snapshot.LastEventSeq)
 		if err != nil {
-			r.emitBackgroundEvent(subscription, agentruntime.Error(fmt.Sprintf("subscribing to remote background events: %v", err)))
+			r.emitBackgroundEvent(backgroundCtx, subscription, agentruntime.Error(fmt.Sprintf("subscribing to remote background events: %v", err)))
 			return
 		}
 		for {
@@ -1180,24 +1294,24 @@ func (r *Runtime) startBackgroundEvents(ctx context.Context, sessionID string) {
 					return // session ended; never blindly replay old history
 				}
 				if failure, ok := event.(*agentruntime.ErrorEvent); ok && failure.Error == sessionEventGapError {
-					r.emitBackgroundEvent(subscription, agentruntime.Warning("remote event gap; recovering saved assistant text when idle (tool and interaction events may be incomplete)", ""))
+					r.emitBackgroundEvent(backgroundCtx, subscription, agentruntime.Warning("remote event gap; recovering saved assistant text when idle (tool and interaction events may be incomplete)", ""))
 					if !waitEventStreamRetry(backgroundCtx, 250*time.Millisecond) {
 						return
 					}
 					var err error
 					snapshot, err = r.reconcileBackgroundSnapshot(backgroundCtx, subscription, client)
 					if err != nil {
-						r.emitBackgroundEvent(subscription, agentruntime.Error(fmt.Sprintf("recovering remote event gap: %v", err)))
+						r.emitBackgroundEvent(backgroundCtx, subscription, agentruntime.Error(fmt.Sprintf("recovering remote event gap: %v", err)))
 						return
 					}
 					events, err = r.openBackgroundEvents(backgroundCtx, client, sessionID, snapshot.LastEventSeq)
 					if err != nil {
-						r.emitBackgroundEvent(subscription, agentruntime.Error(fmt.Sprintf("resuming remote background events: %v", err)))
+						r.emitBackgroundEvent(backgroundCtx, subscription, agentruntime.Error(fmt.Sprintf("resuming remote background events: %v", err)))
 						return
 					}
 					continue
 				}
-				if !r.emitBackgroundEvent(subscription, event) {
+				if !r.emitBackgroundEvent(backgroundCtx, subscription, event) {
 					return
 				}
 			}

@@ -157,7 +157,13 @@ func New(ctx context.Context, rt runtime.Runtime, sess *session.Session, opts ..
 		session: sess,
 	}
 	app.events.init(ctx, defaultThrottleDuration)
+	if pending, ok := rt.(interface{ DeliverPendingBudgetWarnings() }); ok {
+		app.events.retryBudgetWarnings = pending.DeliverPendingBudgetWarnings
+	}
 
+	if sess != nil {
+		app.events.setBudgetWarningOwner(sess.ID)
+	}
 	for _, opt := range opts {
 		opt(app)
 	}
@@ -215,6 +221,14 @@ func (a *App) Start(ctx context.Context) {
 			})
 		} else {
 			a.runtime.OnBackgroundEvent(func(event runtime.Event) { a.sendEvent(backgroundCtx, event) })
+		}
+
+		if sink, ok := a.runtime.(interface {
+			OnBackgroundBudgetWarning(handler func(context.Context, *runtime.WarningEvent) bool)
+		}); ok {
+			sink.OnBackgroundBudgetWarning(func(_ context.Context, event *runtime.WarningEvent) bool {
+				return a.events.acceptBudgetWarning(event)
+			})
 		}
 
 		// Forward elicitation requests raised anywhere in the runtime —

@@ -116,6 +116,9 @@ func (c *compactionCoordinator) compactNatively(ctx context.Context, sess *sessi
 			return nil, err
 		}
 	}
+	if c.deps.budget.emitWarnings != nil {
+		c.deps.budget.emitWarnings(ctx, sess, a, events)
+	}
 	now := c.deps.now
 	if now == nil {
 		now = time.Now

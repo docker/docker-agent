@@ -231,11 +231,12 @@ type LocalRuntime struct {
 	// named budget definitions, and agentBudgets the names each agent
 	// declared. All three are immutable templates; budget below is the
 	// live accumulator built from them.
-	budgetCfg    *latest.BudgetConfig
-	budgetsCfg   map[string]latest.BudgetConfig
-	agentBudgets map[string][]string
+	budgetCfg      *latest.BudgetConfig
+	budgetWarnings *budgetWarningOps
+	budgetsCfg     map[string]latest.BudgetConfig
+	agentBudgets   map[string][]string
 
-	// budgetMu guards budget, budgetStarted, and runBudgets. The first root
+	// budgetMu guards budget, budgetStarted, budgetWarningQueue, and runBudgets. The first root
 	// stream or manual compaction installs the trackers; subsequent non-durable
 	// runs reuse them. Delegated and compaction work share the same wallets.
 	budgetMu sync.Mutex
@@ -243,7 +244,8 @@ type LocalRuntime struct {
 	// budgetStarted distinguishes "not built yet" from "built, and there
 	// was nothing to budget" — without it a nil budget would be rebuilt on
 	// every message, and the reset bug would come back for unbudgeted runs.
-	budgetStarted bool
+	budgetStarted      bool
+	budgetWarningQueue *budgetWarningQueue
 	// runBudgets tracks live durable run budgets by root session ID so a
 	// same-runtime continuation shares one wallet with any background child
 	// that survived suspension.
@@ -848,6 +850,67 @@ func (r *LocalRuntime) OnBackgroundEvent(handler func(Event)) {
 // OnBackgroundEventWithContext preserves detached producer ownership.
 func (r *LocalRuntime) OnBackgroundEventWithContext(handler func(context.Context, Event)) {
 	r.delegation.setContextualEventHandler(handler)
+}
+
+// OnBackgroundBudgetWarning registers a user-facing sink for detached budget
+// warnings. Return false when the notification was not accepted; it remains
+// pending on its owning root stream.
+func (r *LocalRuntime) OnBackgroundBudgetWarning(handler func(context.Context, *WarningEvent) bool) {
+	r.delegation.setBudgetWarningHandler(handler)
+	r.DeliverPendingBudgetWarnings()
+}
+
+// DeliverPendingBudgetWarnings retries undelivered local notifications when
+// an App callback becomes available or its logical conversation is selected.
+func (r *LocalRuntime) DeliverPendingBudgetWarnings() {
+	handler, _ := r.delegation.budgetWarningDelivery()
+	if handler == nil {
+		return
+	}
+	if budget := r.warningQueue(); budget != nil {
+		budget.warningMu.Lock()
+		var pending []*WarningEvent
+		for _, warning := range budget.pendingWarnings {
+			if warning.localCallbackEligible() {
+				pending = append(pending, warning)
+			}
+		}
+		budget.warningMu.Unlock()
+		if len(pending) != 0 {
+			// App.Start/rebind may be wiring a Supervisor-owned subscriber.
+			// Do not wait on its mapper lock during registration.
+			go budget.deliverLocalWarnings(context.Background(), pending, handler)
+		}
+	}
+}
+
+// OnRetainedPOSTBudgetWarning lets the manager retain an independent
+// POST-eligible copy across runtime replacement. The handler must not block on I/O or call
+// back into the runtime; it is invoked while the budget claim is serialized.
+// Returning false leaves ownership with the runtime's stream.
+func (r *LocalRuntime) OnRetainedPOSTBudgetWarning(handler func(*WarningEvent) bool) {
+	r.delegation.setRetainedPOSTBudgetWarningHandler(handler)
+	if handler == nil {
+		return
+	}
+	if budget := r.warningQueue(); budget != nil {
+		budget.warningMu.Lock()
+		defer budget.warningMu.Unlock()
+		budget.pendingWarnings = slices.DeleteFunc(budget.pendingWarnings, func(warning *WarningEvent) bool {
+			if (warning.feed == budgetWarningPOST || warning.feed == budgetWarningDirect) && handler(warning) {
+				warning.markBudgetClaimDelivered()
+				return true
+			}
+			return false
+		})
+	}
+}
+
+// SetBackgroundBudgetWarningMirroring tells the API runtime to retain its
+// foreground copy of detached warnings independently of the out-of-band sink.
+// The sink and RunStream see the same stable ID; dual-feed clients deduplicate it.
+func (r *LocalRuntime) SetBackgroundBudgetWarningMirroring(enabled bool) {
+	r.delegation.setBudgetWarningMirroring(enabled)
 }
 
 func (r *LocalRuntime) startSpan(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {

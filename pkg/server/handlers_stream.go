@@ -36,7 +36,14 @@ func (s *Server) runAgent(c echo.Context) error {
 	}
 
 	apps := s.sm.mcpApps && c.Request().Header.Get("X-MCP-Apps") == "1"
-	runEvents, err := s.sm.runSession(c.Request().Context(), sessionID, agentFilename, currentAgent, req.Messages, req.Model, apps)
+	postCtx, cancel := context.WithCancel(c.Request().Context())
+	postDone := make(chan struct{})
+	defer func() {
+		close(postDone)
+		s.sm.prunePostRun(sessionID)
+	}()
+	defer cancel()
+	runEvents, err := s.sm.runSession(postCtx, sessionID, agentFilename, currentAgent, req.Messages, req.Model, apps, postDone)
 	if err != nil {
 		if errors.Is(err, ErrSessionBusy) {
 			return echo.NewHTTPError(http.StatusConflict, err.Error())
@@ -46,7 +53,19 @@ func (s *Server) runAgent(c echo.Context) error {
 		}
 		return agentSourceHTTPError("failed to run session", err)
 	}
-	return streamEvents(c, eventmerge.Coalesce(c.Request().Context(), runEvents, s.sm.streamCoalesceWindow))
+	return streamEvents(c, eventmerge.Coalesce(postCtx, runEvents, s.sm.streamCoalesceWindow))
+}
+
+// Echo and otelhttp's non-buffering wrappers drop flush errors; as in AG-UI,
+// flush the innermost writer before acknowledging a warning.
+func warningFlusher(w http.ResponseWriter) *http.ResponseController {
+	for {
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return http.NewResponseController(w)
+		}
+		w = u.Unwrap()
+	}
 }
 
 func streamEvents(c echo.Context, streamChan <-chan runtime.Event) error {
@@ -67,7 +86,15 @@ func streamEvents(c echo.Context, streamChan <-chan runtime.Event) error {
 			if _, err := fmt.Fprintf(c.Response(), "data: %s\n\n", data); err != nil {
 				return err
 			}
-			c.Response().Flush()
+			if delivery, ok := event.(*budgetWarningDelivery); ok {
+				if err := warningFlusher(c.Response().Writer).Flush(); err != nil {
+					return err
+				}
+				delivery.pending.acknowledge()
+				close(delivery.ack)
+			} else {
+				c.Response().Flush()
+			}
 		case <-c.Request().Context().Done():
 			slog.DebugContext(c.Request().Context(), "Client disconnected from stream", "session_id", c.Param("id"))
 			return nil

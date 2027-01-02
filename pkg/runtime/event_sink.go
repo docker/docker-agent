@@ -156,3 +156,31 @@ func (s streamDisplaySink) Emit(e Event) {
 	}
 	s.next.Emit(e)
 }
+
+// emitAccepted is needed only for owed budget notifications. A normal
+// stream keeps its existing EventSink behavior and display stamping. Warnings
+// have no display stamp, so unwrap that sink before checking the real handoff.
+func emitAccepted(sink EventSink, warning *WarningEvent) (accepted bool) {
+	switch s := sink.(type) {
+	case *channelSink:
+		defer func() { recover() }() //nolint:errcheck // a closed channel did not accept the warning
+		s.ch <- warning
+		return true
+	case boundedChannelSink:
+		defer func() { recover() }() //nolint:errcheck // a closed channel did not accept the warning
+		timer := time.NewTimer(s.wait)
+		defer timer.Stop()
+		select {
+		case s.ch <- warning:
+			return true
+		case <-timer.C:
+			slog.Warn("dropping event: consumer did not drain within the delivery deadline", "wait", s.wait)
+			return false
+		}
+	case streamDisplaySink:
+		return emitAccepted(s.next, warning)
+	default:
+		sink.Emit(warning)
+		return true
+	}
+}

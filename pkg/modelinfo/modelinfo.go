@@ -43,6 +43,18 @@ import (
 	"github.com/docker/docker-agent/pkg/modelsdev"
 )
 
+// OpenAISupportsTurnScopedInstructions reports the published model aliases
+// supporting Responses instructions after input rather than in the prefix.
+// https://developers.openai.com/api/docs/guides/keep-prefix-unchanged
+func OpenAISupportsTurnScopedInstructions(modelID string) bool {
+	switch modelID {
+	case "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra":
+		return true
+	default:
+		return false
+	}
+}
+
 // SupportsResponsesAPI reports whether an OpenAI model should be served via
 // the Responses API rather than the legacy Chat Completions API.
 //

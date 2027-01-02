@@ -199,6 +199,7 @@ func WithBudget(cfg *latest.BudgetConfig) Opt {
 			return
 		}
 		r.budgetCfg = cfg
+		r.budgetWarnings = configuredBudgetWarnings()
 	}
 }
 
@@ -211,6 +212,7 @@ func WithNamedBudgets(defs map[string]latest.BudgetConfig, agentBudgets map[stri
 			return
 		}
 		r.budgetsCfg = defs
+		r.budgetWarnings = configuredBudgetWarnings()
 		r.agentBudgets = agentBudgets
 	}
 }

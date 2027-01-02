@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"uuid"
 
 	"github.com/docker/docker-agent/pkg/api"
 	"github.com/docker/docker-agent/pkg/chat"
@@ -37,7 +38,15 @@ type activeRuntimes struct {
 	session  *session.Session        // The actual session object used by the runtime
 	titleGen *sessiontitle.Generator // Title generator (includes fallback models)
 
+	budgetWarningMirrored bool
+
 	state attachmentState
+}
+
+// Only budget warnings are retried on a later POST. The mirror ID also
+// identifies warnings received from a mirroring runtime.
+func (rs *activeRuntimes) isPostBudgetWarning(warning *runtime.WarningEvent) bool {
+	return warning.IsBudgetWarning() || (rs.budgetWarningMirrored && warning.BudgetWarningID != "")
 }
 
 // SessionManager manages sessions for the HTTP API server and the --listen
@@ -45,7 +54,7 @@ type activeRuntimes struct {
 type SessionManager struct {
 	mcpApps         bool
 	runtimeSessions *concurrent.Map[string, *activeRuntimes]
-	deletedSessions *concurrent.Map[string, *activeRuntimes]
+	deletedSessions *concurrent.Map[string, *deletedSession]
 	attachments     *attachmentCoordinator
 	attachmentsOnce sync.Once
 	eventLogReg     *eventLogRegistry
@@ -81,6 +90,12 @@ type SessionManager struct {
 	streamCoalesceWindow time.Duration
 
 	mux sync.Mutex
+
+	// Run ownership, retained POST deliveries and conditional deleted-session
+	// cleanup use this leaf lock, never mux: a cold runtime may hold mux
+	// during remote startup I/O. Deleted IDs cannot accept late warnings.
+	runStateMu sync.Mutex
+	postRuns   map[string]*postRunState
 
 	// sessionReady is closed once the first session is attached or created,
 	// signalling that the server is ready to accept session-scoped requests.
@@ -130,7 +145,7 @@ func NewSessionManager(ctx context.Context, sources config.Sources, sessionStore
 
 	sm := &SessionManager{
 		runtimeSessions:      concurrent.NewMap[string, *activeRuntimes](),
-		deletedSessions:      concurrent.NewMap[string, *activeRuntimes](),
+		deletedSessions:      concurrent.NewMap[string, *deletedSession](),
 		eventLogReg:          newEventLogRegistry(),
 		inputRouter:          newTurnInputRouter(),
 		sessionStore:         sessionStore,
@@ -215,7 +230,11 @@ func (sm *SessionManager) WaitReady(ctx context.Context) error {
 //
 // Registering for a deleted session is a no-op and never invokes src.
 func (sm *SessionManager) RegisterEventSource(sessionID string, src EventSource) {
-	sm.eventLogReg.register(sessionID, src)
+	sm.registerEventSource(sessionID, src)
+}
+
+func (sm *SessionManager) registerEventSource(sessionID string, src EventSource) bool {
+	return sm.eventLogReg.register(sessionID, src)
 }
 
 // HasEventSource reports whether an event log is registered for sessionID.
@@ -357,6 +376,9 @@ func (sm *SessionManager) AttachRuntime(ctx context.Context, sessionID string, r
 func (sm *SessionManager) AttachRuntimeAfter(ctx context.Context, sessionID string, rt runtime.Runtime, sess *session.Session, from *RuntimeAttachment) *RuntimeAttachment {
 	a := sm.attachmentCoord().attach(ctx, sessionID, rt, sess, from)
 	a.sm = sm
+	if !a.Deleted() {
+		sm.configurePOSTWarningHandoff(a.rs)
+	}
 	return a
 }
 
@@ -366,7 +388,7 @@ func (sm *SessionManager) detachEventLog(sessionID string) {
 
 // GetSession retrieves a session by ID.
 func (sm *SessionManager) GetSession(ctx context.Context, id string) (*session.Session, error) {
-	if rs, ok := sm.runtimeSessions.Load(id); ok && rs.session != nil {
+	if rs, ok := sm.attachmentCoord().loadForView(id); ok && rs.session != nil {
 		return rs.session.Clone(), nil
 	}
 	return sm.sessionStore.GetSession(ctx, id)
@@ -380,7 +402,7 @@ func (sm *SessionManager) GetSession(ctx context.Context, id string) (*session.S
 // session-scoped: a client that launched a specific run can wait for exactly
 // that session instead of racing the server's startup.
 func (sm *SessionManager) WaitSessionAttached(ctx context.Context, sessionID string, timeout time.Duration) bool {
-	if _, ok := sm.runtimeSessions.Load(sessionID); ok {
+	if _, ok := sm.attachmentCoord().loadForView(sessionID); ok {
 		return true
 	}
 
@@ -392,10 +414,10 @@ func (sm *SessionManager) WaitSessionAttached(ctx context.Context, sessionID str
 	for {
 		select {
 		case <-ctx.Done():
-			_, ok := sm.runtimeSessions.Load(sessionID)
+			_, ok := sm.attachmentCoord().loadForView(sessionID)
 			return ok
 		case <-ticker.C:
-			if _, ok := sm.runtimeSessions.Load(sessionID); ok {
+			if _, ok := sm.attachmentCoord().loadForView(sessionID); ok {
 				return true
 			}
 		}
@@ -407,7 +429,7 @@ func (sm *SessionManager) WaitSessionAttached(ctx context.Context, sessionID str
 func (sm *SessionManager) GetActiveSessions() []api.SessionsResponse {
 	sessions := []api.SessionsResponse{}
 	sm.runtimeSessions.Range(func(sessionID string, rs *activeRuntimes) bool {
-		if rs.session == nil {
+		if rs.session == nil || sm.attachmentCoord().retiredFromView(sessionID, rs) {
 			return true
 		}
 		streaming := sm.attachmentCoord().isStreaming(sessionID, rs)
@@ -431,7 +453,7 @@ func (sm *SessionManager) GetActiveSessions() []api.SessionsResponse {
 // runtime state. Designed for late-joining SSE consumers that need to know
 // the session's state without waiting for the next event transition.
 func (sm *SessionManager) GetSessionStatus(ctx context.Context, id string) (*api.SessionStatusResponse, error) {
-	rs, ok := sm.runtimeSessions.Load(id)
+	rs, ok := sm.attachmentCoord().loadForView(id)
 	if !ok {
 		return nil, fmt.Errorf("session %s not found", id)
 	}
@@ -453,7 +475,7 @@ func (sm *SessionManager) GetSessionStatus(ctx context.Context, id string) (*api
 }
 
 func (sm *SessionManager) sessionQueueStatus(id string) (runtime.QueueStatus, bool) {
-	rs, ok := sm.runtimeSessions.Load(id)
+	rs, ok := sm.attachmentCoord().loadForView(id)
 	if !ok {
 		return runtime.QueueStatus{}, false
 	}
@@ -492,7 +514,7 @@ func (sm *SessionManager) GetSessionSnapshot(ctx context.Context, id string) (*a
 		}
 		return nil
 	}
-	if rs, ok := sm.runtimeSessions.Load(id); ok {
+	if rs, ok := sm.attachmentCoord().loadForView(id); ok {
 		sm.attachmentCoord().withSnapshotRead(id, rs, func(isStreaming bool) {
 			streaming = isStreaming
 			agentName = rs.runtime.CurrentAgentName(ctx)
@@ -869,6 +891,7 @@ func (sm *SessionManager) deleteSession(ctx context.Context, sessionID string, t
 // finishSessionDeletion removes manager state after the store row is gone.
 // The caller holds sm.mux.
 func (sm *SessionManager) finishSessionDeletion(ctx context.Context, sessionID string, sessionRuntime *activeRuntimes, trackStopped bool) {
+	runDone := sm.deletePostRun(sessionID)
 	if sessionRuntime != nil {
 		// Server-owned runtimes (done == nil) carry the manager's own
 		// elicitation sink (see runtimeFactory.Build); clear it so a detached
@@ -882,6 +905,11 @@ func (sm *SessionManager) finishSessionDeletion(ctx context.Context, sessionID s
 				sub.OnElicitationRequest(nil)
 			}
 			sessionRuntime.runtime.OnBackgroundEvent(nil)
+			if sink, ok := sessionRuntime.runtime.(interface {
+				OnBackgroundBudgetWarning(handler func(context.Context, *runtime.WarningEvent) bool)
+			}); ok {
+				sink.OnBackgroundBudgetWarning(nil)
+			}
 		}
 		if sessionRuntime.cancel != nil {
 			sessionRuntime.cancel()
@@ -889,28 +917,28 @@ func (sm *SessionManager) finishSessionDeletion(ctx context.Context, sessionID s
 		if current, ok := sm.runtimeSessions.Load(sessionID); ok && current == sessionRuntime {
 			sm.runtimeSessions.Delete(sessionID)
 		}
-		if trackStopped {
-			sm.deletedSessions.Store(sessionID, sessionRuntime)
-		}
-		// Attached runtimes (done != nil) are stopped by their embedder.
-		serverOwned := sessionRuntime.done == nil
-		if trackStopped || serverOwned {
-			// Detached from the request: teardown must outlive it.
-			ctx = context.WithoutCancel(ctx)
-			go func() {
-				// Background cleanup prevents leaks when the caller omits ?wait=true.
-				ended := awaitStreamIdle(sessionRuntime, releaseStreamWait)
-				if trackStopped {
-					sm.deletedSessions.Delete(sessionID)
+	}
+	stopped := &deletedSession{runtime: sessionRuntime, runDone: runDone}
+	serverOwned := sessionRuntime != nil && sessionRuntime.done == nil
+	trackStopped = trackStopped && (sessionRuntime != nil || runDone != nil)
+	if trackStopped {
+		sm.trackDeletedSession(sessionID, stopped)
+	}
+	if trackStopped || serverOwned {
+		// Detached from the request: teardown must outlive it.
+		ctx = context.WithoutCancel(ctx)
+		go func() {
+			ended := awaitDeletedSessionIdle(stopped, releaseStreamWait)
+			if trackStopped {
+				sm.clearDeletedSession(sessionID, stopped)
+			}
+			if serverOwned {
+				if !ended {
+					slog.WarnContext(ctx, "Releasing runtime of deleted session while its stream is still running", "session_id", sessionID)
 				}
-				if serverOwned {
-					if !ended {
-						slog.WarnContext(ctx, "Releasing runtime of deleted session while its stream is still running", "session_id", sessionID)
-					}
-					releaseRuntime(ctx, sessionID, sessionRuntime)
-				}
-			}()
-		}
+				releaseRuntime(ctx, sessionID, sessionRuntime)
+			}
+		}()
 	}
 	sm.dropEventLog(sessionID)
 	sm.inputRouter.Drop(sessionID)
@@ -932,8 +960,8 @@ func (sm *SessionManager) WaitStopped(ctx context.Context, sessionID string, tim
 	defer ticker.Stop()
 
 	for {
-		if rs.state.probeStreamIdle() {
-			sm.deletedSessions.Delete(sessionID)
+		if rs.idle() {
+			sm.clearDeletedSession(sessionID, rs)
 			return nil
 		}
 		select {
@@ -958,12 +986,16 @@ var ErrSessionBusy = errors.New("session is already processing a request")
 // recorded so a bad ref does not leave an orphaned user message in the
 // history.
 func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilename, currentAgent string, messages []api.Message, modelOverride string) (<-chan runtime.Event, error) {
-	return sm.runSession(ctx, sessionID, agentFilename, currentAgent, messages, modelOverride, false)
+	return sm.runSession(ctx, sessionID, agentFilename, currentAgent, messages, modelOverride, false, nil)
 }
 
-func (sm *SessionManager) runSession(ctx context.Context, sessionID, agentFilename, currentAgent string, messages []api.Message, modelOverride string, apps bool) (<-chan runtime.Event, error) {
+func (sm *SessionManager) runSession(ctx context.Context, sessionID, agentFilename, currentAgent string, messages []api.Message, modelOverride string, apps bool, postDone <-chan struct{}) (<-chan runtime.Event, error) {
 	sm.mux.Lock()
-	runtimeSession, exists := sm.runtimeSessions.Load(sessionID)
+	if sm.postRunBusy(sessionID) {
+		sm.mux.Unlock()
+		return nil, ErrSessionBusy
+	}
+	runtimeSession, exists := sm.attachmentCoord().loadForAdmissionLocked(sessionID)
 
 	streamCtx, cancel := context.WithCancel(ctx)
 	var (
@@ -999,6 +1031,19 @@ func (sm *SessionManager) runSession(ctx context.Context, sessionID, agentFilena
 			session:  sess,
 			titleGen: titleGen,
 		}
+		sm.configurePOSTWarningHandoff(runtimeSession)
+		if sink, ok := rt.(interface {
+			OnBackgroundBudgetWarning(handler func(context.Context, *runtime.WarningEvent) bool)
+		}); ok {
+			if mirror, ok := rt.(interface{ SetBackgroundBudgetWarningMirroring(enabled bool) }); ok {
+				mirror.SetBackgroundBudgetWarningMirroring(true)
+				runtimeSession.budgetWarningMirrored = true
+				sink.OnBackgroundBudgetWarning(func(_ context.Context, warning *runtime.WarningEvent) bool {
+					sm.appendSessionEvent(sessionID, warning)
+					return true
+				})
+			}
+		}
 		sm.runtimeSessions.Store(sessionID, runtimeSession)
 		sm.registerRecallHandler(sessionID, rt)
 		sm.markReady()
@@ -1023,14 +1068,20 @@ func (sm *SessionManager) runSession(ctx context.Context, sessionID, agentFilena
 		cancel()
 		return nil, ErrSessionBusy
 	}
-	// Track the current stream's cancel so DeleteSession aborts it — but only
-	// for server-owned entries. Attached runtimes (done != nil) keep their
-	// attach-lifetime cancel: DELETE must cancel the attach context, not the
-	// in-flight stream, which WaitStopped waits on to end naturally.
+	// Reserve the logical session before releasing mux. A replacement cannot
+	// append input while an earlier run is still handing off its warnings.
+	state := sm.reservePostRun(sessionID, cancel)
 	if runtimeSession.done == nil {
 		runtimeSession.cancel = cancel
 	}
 	sm.mux.Unlock()
+
+	started := false
+	defer func() {
+		if !started {
+			sm.finishPostRun(sessionID, state)
+		}
+	}()
 
 	// Model mutation may perform provider I/O. Coordinate it per session,
 	// outside sm.mux, while streaming excludes both direct and managed runs.
@@ -1107,6 +1158,7 @@ func (sm *SessionManager) runSession(ctx context.Context, sessionID, agentFilena
 	titleEvents := make(chan runtime.Event, 2)
 	titleStarted := sm.startAutoTitle(ctx, runtimeSession, sess, rootStarted, titleEvents)
 
+	started = true
 	go func() {
 		// Defers run LIFO: close(streamChan) last, so by the time the
 		// consumer's range loop terminates, streaming.Unlock has already
@@ -1115,6 +1167,7 @@ func (sm *SessionManager) runSession(ctx context.Context, sessionID, agentFilena
 		// see ErrSessionBusy.
 		defer close(streamChan)
 		defer cancel()
+		defer sm.finishPostRun(sessionID, state)
 		defer sm.attachmentCoord().releaseStream(sessionID, runtimeSession)
 		// A stream can end without a root start, including on cancellation.
 		releaseTitle := sync.OnceFunc(func() { close(rootStarted) })
@@ -1128,13 +1181,43 @@ func (sm *SessionManager) runSession(ctx context.Context, sessionID, agentFilena
 			}
 		}
 
-		stream := runtimeSession.runtime.RunStream(streamCtx, sess)
+		if !state.drainBudgetWarnings(sm, streamCtx, runtimeSession, streamChan, postDone) {
+			return
+		}
+		sm.setPostRunRuntime(state, runtimeSession, postDone != nil)
+		runCtx := runtime.WithDirectBudgetWarnings(streamCtx)
+		if postDone != nil {
+			runCtx = runtime.WithBudgetWarningMirrors(streamCtx)
+		}
+		stream := runtimeSession.runtime.RunStream(runCtx, sess)
 		// Teardown must finish before the deferred streaming.Unlock.
 		defer func(events <-chan runtime.Event) {
-			cancel()
-			for range events {
+			for event := range events {
+				state.retainBudgetWarning(sm, runtimeSession, event, postDone != nil)
+			}
+			// Close the runtime-owned handoff before taking its pending copies:
+			// a later detached claim now belongs to the manager, not this run.
+			sm.setPostRunRuntime(state, nil, false)
+			// A full runtime buffer can reject a warning even during teardown.
+			// Transfer those managed copies before the runtime can be replaced.
+			if owner, ok := runtimeSession.runtime.(interface {
+				TakePOSTBudgetWarnings(sessionID string) []*runtime.WarningEvent
+			}); ok {
+				for _, warning := range owner.TakePOSTBudgetWarnings(sessionID) {
+					state.retainBudgetWarning(sm, runtimeSession, warning, postDone != nil || !warning.IsBudgetWarningDirectCopy())
+				}
 			}
 		}(stream)
+		// This defer runs before the drain. Closing an attached view is
+		// not a request to stop its work; drain it naturally, without waiting
+		// for its old HTTP writer. A disconnected request still cancels its run.
+		defer func() {
+			select {
+			case <-runtimeSession.done:
+			default:
+				cancel()
+			}
+		}()
 		for stream != nil {
 			select {
 			case event := <-titleEvents:
@@ -1149,7 +1232,11 @@ func (sm *SessionManager) runSession(ctx context.Context, sessionID, agentFilena
 				if _, isApp := event.(*runtime.MCPAppEvent); isApp && !apps {
 					continue
 				}
-				if streamCtx.Err() != nil || !sendStreamEvent(streamCtx, streamChan, event) {
+				if streamCtx.Err() != nil || !state.drainBudgetWarnings(sm, streamCtx, runtimeSession, streamChan, postDone) {
+					state.retainBudgetWarning(sm, runtimeSession, event, postDone != nil)
+					return
+				}
+				if !state.sendRunEvent(sm, streamCtx, runtimeSession, streamChan, event, postDone) {
 					return
 				}
 				if ss, ok := event.(*runtime.StreamStartedEvent); ok && (ss.SessionID == "" || ss.SessionID == sess.ID) {
@@ -1163,6 +1250,9 @@ func (sm *SessionManager) runSession(ctx context.Context, sessionID, agentFilena
 					}
 				}
 			}
+		}
+		if !state.drainBudgetWarnings(sm, streamCtx, runtimeSession, streamChan, postDone) {
+			return
 		}
 		// Later results remain available on the session's replay log.
 	drain:
@@ -1320,7 +1410,7 @@ func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, m
 			return rt.runtime.Steer(ctx, msg)
 		}
 
-		runCtx, runCancel := context.WithCancel(context.WithoutCancel(ctx))
+		runCtx, runCancel := context.WithCancel(runtime.WithRecallBudgetWarnings(context.WithoutCancel(ctx)))
 		var (
 			sess      *session.Session
 			recallErr error
@@ -1364,6 +1454,8 @@ func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, m
 
 		sm.ensureEventLog(sessionID)
 		_, skipMirroredElicitation := rt.runtime.(elicitationSinkMirror)
+		// An automatic recall is a GET/local run, not a POST consumer.
+		// Its warning must use the local ordering permit.
 		go func() {
 			defer sm.attachmentCoord().releaseStream(sessionID, rt)
 			defer runCancel()
@@ -1371,6 +1463,7 @@ func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, m
 			// The log must still get the events emitted while the run is torn
 			// down, hence the uncancelled context.
 			stream := eventmerge.Coalesce(context.WithoutCancel(runCtx), rt.runtime.RunStream(runCtx, sess), sm.streamCoalesceWindow)
+			var warnings []*runtime.WarningEvent
 			for event := range stream {
 				// Already appended exactly once via the OnElicitationRequest
 				// sink (see runtimeFactory.Build); skip the best-effort RunStream
@@ -1379,10 +1472,33 @@ func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, m
 				if _, isElicitation := event.(*runtime.ElicitationRequestEvent); isElicitation && skipMirroredElicitation {
 					continue
 				}
+				if warning, ok := event.(*runtime.WarningEvent); ok && rt.isPostBudgetWarning(warning) {
+					if warning.IsBudgetWarningLocalCopy() {
+						// The callback did not deliver this local mirror;
+						// recall now owns it. Its POST copy is independent.
+						sm.appendSessionEvent(sessionID, warning)
+						continue
+					}
+					// Recall has no POST consumer. Preserve the warning for
+					// the next POST, with the same identity as the GET copy.
+					if warning.BudgetWarningID == "" {
+						mirrored := *warning
+						mirrored.BudgetWarningID = uuid.NewV4().String()
+						warning = &mirrored
+						sm.appendSessionEvent(sessionID, warning)
+					}
+					warnings = append(warnings, warning)
+					continue
+				}
 				if _, app := event.(*runtime.MCPAppEvent); app {
 					continue // Host-only payloads never enter the replay log.
 				}
 				sm.appendSessionEvent(sessionID, event)
+			}
+			for _, warning := range warnings {
+				if !rt.state.isDeleted() {
+					sm.retainPOSTWarningFor(sessionID, nil, warning)
+				}
 			}
 			if err := sm.persistActiveSession(context.WithoutCancel(ctx), sessionID, rt, sess); err != nil && !errors.Is(err, ErrSessionNotRunning) {
 				slog.WarnContext(ctx, "Failed to persist recalled session", "session_id", sessionID, "error", err)
@@ -1552,7 +1668,7 @@ func (sm *SessionManager) UpdateSessionTitle(ctx context.Context, sessionID, tit
 // returns the committed title state.
 func (sm *SessionManager) UpdateSessionTitleWithState(ctx context.Context, sessionID, title string) (session.TitleState, error) {
 	sm.mux.Lock()
-	rt, active := sm.runtimeSessions.Load(sessionID)
+	rt, active := sm.attachmentCoord().loadForAdmissionLocked(sessionID)
 	if active && rt.session != nil {
 		sess := rt.session
 		sm.mux.Unlock()
@@ -1888,7 +2004,7 @@ var ErrSessionNotRunning = errors.New("session not found or not running")
 // config, a synthetic choice is appended (mirrors App.AvailableModels via
 // the shared modelcatalog.DecorateModelChoices helper).
 func (sm *SessionManager) AvailableSessionModels(ctx context.Context, sessionID string) (string, string, []modelcatalog.ModelChoice, error) {
-	rs, ok := sm.runtimeSessions.Load(sessionID)
+	rs, ok := sm.attachmentCoord().loadForView(sessionID)
 	if !ok {
 		return "", "", nil, ErrSessionNotRunning
 	}

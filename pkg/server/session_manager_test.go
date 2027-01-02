@@ -141,7 +141,7 @@ func newTestSessionManager(t *testing.T, sess *session.Session, fake runtime.Run
 
 	sm := &SessionManager{
 		runtimeSessions: concurrent.NewMap[string, *activeRuntimes](),
-		deletedSessions: concurrent.NewMap[string, *activeRuntimes](),
+		deletedSessions: concurrent.NewMap[string, *deletedSession](),
 		eventLogReg:     newEventLogRegistry(),
 		inputRouter:     newTurnInputRouter(),
 		sessionStore:    store,
@@ -733,7 +733,7 @@ func TestRunSession_DifferentSessionsConcurrently(t *testing.T) {
 
 	sm := &SessionManager{
 		runtimeSessions: concurrent.NewMap[string, *activeRuntimes](),
-		deletedSessions: concurrent.NewMap[string, *activeRuntimes](),
+		deletedSessions: concurrent.NewMap[string, *deletedSession](),
 		inputRouter:     newTurnInputRouter(),
 		sessionStore:    store,
 		Sources:         config.Sources{},
@@ -2777,4 +2777,39 @@ func TestExportSessionForRecovery_OmitsErrorsKeyWhenNone(t *testing.T) {
 
 	_, present := export["errors"]
 	assert.False(t, present)
+}
+
+func TestRunSessionRetainsBudgetWarningOnCanceledHandoff(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		sess := session.New()
+		warning := &runtime.WarningEvent{Type: "warning", SessionID: sess.ID, Message: "budget", BudgetWarningID: "id"}
+		fake := &scriptedStreamRuntime{events: []runtime.Event{warning}}
+		sm := newTestSessionManager(t, sess, fake)
+		rs, ok := sm.runtimeSessions.Load(sess.ID)
+		require.True(t, ok)
+		rs.budgetWarningMirrored = true
+		canceled, cancel := context.WithCancel(ctx)
+		events, err := sm.RunSession(canceled, sess.ID, "agent", "root", nil, "")
+		require.NoError(t, err)
+		// Wait until the stream is blocked trying to hand the event off; no
+		// receiver accepts it. Cancel, then wait for teardown to finish.
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		for event := range events {
+			require.NotSame(t, warning, event)
+		}
+		fake.events = nil
+		next, err := sm.RunSession(ctx, sess.ID, "agent", "root", nil, "")
+		require.NoError(t, err)
+		count := 0
+		for event := range next {
+			if event == warning {
+				count++
+			}
+		}
+		assert.Equal(t, 1, count)
+	})
 }

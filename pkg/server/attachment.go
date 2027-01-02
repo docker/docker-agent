@@ -27,8 +27,8 @@ import (
 //  1. Within one attachment: snapshotBoundary -> streaming -> modelSwitch -> handoffMu (leaf).
 //  2. Coordinator mu (SessionManager.mux) may be held during non-blocking TryLock on
 //     streaming/modelSwitch and uncontended Lock on an unpublished replacement, never
-//     during blocking Lock. finishDetach acquires streaming.TryLock -> modelSwitch.TryLock
-//     -> mu and releases modelSwitch and streaming before mu.
+//     during blocking Lock. finishDetach acquires mu.TryLock -> streaming.TryLock ->
+//     modelSwitch.TryLock and releases them in reverse order.
 //  3. Across a same-ID replacement chain: replacement.modelSwitch -> prev.modelSwitch.
 //  4. deleteInFlight, deleteDone, awaitingDelete, replacedBy are owned by mu.
 //     handoffDone is allocated under mu before attach returns and never reassigned.
@@ -96,7 +96,7 @@ type attachmentState struct {
 	awaitingDelete <-chan struct{}
 	replacedBy     *activeRuntimes
 
-	// drainPending limits a blocked modelSwitch to one finishDetach waiter.
+	// drainPending limits a blocked modelSwitch or manager lock to one finishDetach waiter.
 	// Idle list/status probes otherwise queue a goroutine per poll.
 	drainPending atomic.Bool
 
@@ -320,12 +320,6 @@ func (s *attachmentState) recordClearedModel(agent string) {
 		s.clearedModels = make(map[string]struct{})
 	}
 	s.clearedModels[agent] = struct{}{}
-}
-
-func (s *attachmentState) drainModelSwitch() {
-	s.modelSwitch.Lock()
-	s.modelSwitch.Unlock() //nolint:gocritic,staticcheck // empty critical section: drain only
-	s.drainPending.Store(false)
 }
 
 type attachmentHooks struct {
@@ -670,41 +664,23 @@ func (c *attachmentCoordinator) finishDetach(sessionID string, rs *activeRuntime
 	if !rs.state.isClosing() || rs.state.isDeleted() {
 		return
 	}
-	if !rs.state.streaming.TryLock() {
-		return // a stream is still running; its release calls finishDetach again.
-	}
-	// Nor while a metadata write (title, model override...) that passed its
-	// isActive check before the detach is still persisting: once the entry
-	// is gone a later update takes the stored-session path, and the in-flight
-	// write would overwrite it. closing rejects new writes, so waiting for
-	// modelSwitch drains them; the wait runs in its own goroutine so that
-	// finishDetach still never blocks. The streaming guard is released before
-	// the retry is started: if the retry then finds it held, that holder took
-	// it afterwards and its release calls finishDetach again.
-	if !rs.state.modelSwitch.TryLock() {
-		rs.state.streaming.Unlock()
-		// One waiter per attachment. Each idle probe used to queue another
-		// goroutine blocked on the same modelSwitch.
-		if !rs.state.drainPending.CompareAndSwap(false, true) {
-			return
-		}
-		if c.hooks.onDetachDrain != nil {
-			c.hooks.onDetachDrain()
-		}
-		go func() {
-			rs.state.drainModelSwitch()
-			c.finishDetach(sessionID, rs)
-		}()
+	// Never queue unrelated manager work ahead of EOF. Admission and
+	// teardown use the same non-blocking lock order.
+	if !c.mu.TryLock() {
+		c.deferFinishDetach(sessionID, rs, c.mu)
 		return
 	}
-
-	// A DeleteSession in flight owns the teardown: the entry has to stay
-	// visible so a same-ID reattach learns the outcome. A failed delete calls
-	// finishDetach again after clearing deleteInFlight under mu. Both guards
-	// are released before mu so that call cannot find them still held by this
-	// one, whenever the delete completes.
+	if !rs.state.streaming.TryLock() {
+		c.mu.Unlock()
+		return // a stream is still running; its release calls finishDetach again.
+	}
+	if !rs.state.modelSwitch.TryLock() {
+		rs.state.streaming.Unlock()
+		c.mu.Unlock()
+		c.deferFinishDetach(sessionID, rs, &rs.state.modelSwitch)
+		return
+	}
 	skippedForDelete := false
-	c.mu.Lock()
 	if current, ok := c.sessions.Load(sessionID); ok && current == rs {
 		if rs.state.deleteInFlight == 0 {
 			c.sessions.Delete(sessionID)
@@ -718,6 +694,77 @@ func (c *attachmentCoordinator) finishDetach(sessionID string, rs *activeRuntime
 	if skippedForDelete && c.hooks.onDetachDeleteSkip != nil {
 		c.hooks.onDetachDeleteSkip()
 	}
+}
+
+// Wait for a contended lock without holding the stream or metadata guard.
+// A later release retries teardown if another holder acquires either guard.
+func (c *attachmentCoordinator) deferFinishDetach(sessionID string, rs *activeRuntimes, lock *sync.Mutex) {
+	if !rs.state.drainPending.CompareAndSwap(false, true) {
+		return
+	}
+	if lock == &rs.state.modelSwitch && c.hooks.onDetachDrain != nil {
+		c.hooks.onDetachDrain()
+	}
+	go func() {
+		lock.Lock()
+		lock.Unlock() //nolint:gocritic,staticcheck // empty critical section: drain only
+		rs.state.drainPending.Store(false)
+		c.finishDetach(sessionID, rs)
+	}()
+}
+
+// loadForAdmissionLocked completes an idle closing attachment before deciding
+// whether a normal request needs a new runtime or the stored-session path.
+// The manager lock already serializes replacement and teardown.
+func (c *attachmentCoordinator) loadForAdmissionLocked(sessionID string) (*activeRuntimes, bool) {
+	rs, ok := c.sessions.Load(sessionID)
+	if ok && c.lockIdleClosing(sessionID, rs) {
+		retired := rs.state.currentPhase() == phaseClosing && rs.state.deleteInFlight == 0
+		if retired {
+			c.sessions.Delete(sessionID)
+		}
+		rs.state.modelSwitch.Unlock()
+		rs.state.streaming.Unlock()
+		if retired {
+			return nil, false
+		}
+	}
+	return rs, ok
+}
+
+// Try both existing guards without waiting for unrelated manager work.
+// Only a fully drained ordinary closing attachment is retired from live views.
+func (c *attachmentCoordinator) lockIdleClosing(sessionID string, rs *activeRuntimes) bool {
+	s := &rs.state
+	if s.currentPhase() != phaseClosing || !s.streaming.TryLock() {
+		return false
+	}
+	if !s.modelSwitch.TryLock() {
+		s.streaming.Unlock()
+		c.deferFinishDetach(sessionID, rs, &s.modelSwitch)
+		return false
+	}
+	return true
+}
+
+// loadForView omits only an ordinary attachment whose teardown guards have
+// both drained, even when its map removal is waiting on unrelated work.
+func (c *attachmentCoordinator) loadForView(sessionID string) (*activeRuntimes, bool) {
+	rs, ok := c.sessions.Load(sessionID)
+	if ok && c.retiredFromView(sessionID, rs) {
+		return nil, false
+	}
+	return rs, ok
+}
+
+func (c *attachmentCoordinator) retiredFromView(sessionID string, rs *activeRuntimes) bool {
+	if !c.lockIdleClosing(sessionID, rs) {
+		return false
+	}
+	retired := rs.state.currentPhase() == phaseClosing
+	rs.state.modelSwitch.Unlock()
+	c.releaseStream(sessionID, rs)
+	return retired
 }
 
 // releaseStream releases the attachment's stream guard and completes a pending
@@ -948,9 +995,44 @@ func (a *RuntimeAttachment) Detach() {
 // closed view can neither recreate state for a detached session nor overwrite
 // the registration of its replacement.
 func (a *RuntimeAttachment) RegisterEventSource(src EventSource) {
+	a.registerEventSource(src)
+}
+
+// RegisterEventSourceAndWait waits for a registered local subscriber to be
+// ready, or for the attachment to retire. The existing asynchronous
+// RegisterEventSource contract is unchanged.
+func (a *RuntimeAttachment) RegisterEventSourceAndWait(src EventSource, ready <-chan struct{}) {
+	if a.registerEventSource(src) {
+		select {
+		case <-ready:
+		case <-a.rs.done:
+		}
+	}
+}
+
+func (a *RuntimeAttachment) registerEventSource(src EventSource) bool {
+	var registered bool
 	a.coord.ifLiveOwner(a.sessionID, a.rs, func() {
-		a.sm.RegisterEventSource(a.sessionID, src)
+		// A just-retired App subscription can still have a queued event. Only
+		// write a locally produced budget notification to its logical owner;
+		// a foreground child's event SessionID need not be that owner ID.
+		registered = a.sm.registerEventSource(a.sessionID, func(ctx context.Context, send func(any)) {
+			src(ctx, func(event any) {
+				if warning, ok := event.(*runtime.WarningEvent); ok && warning.IsBudgetWarning() && warning.BudgetWarningOwner() != a.sessionID {
+					warning.RejectAppBudgetWarning()
+					return
+				}
+				send(event)
+			})
+		})
+		if registered {
+			// Retain the independent POST copy of detached App warnings.
+			if mirror, ok := a.rs.runtime.(interface{ SetBackgroundBudgetWarningMirroring(enabled bool) }); ok {
+				mirror.SetBackgroundBudgetWarningMirroring(true)
+			}
+		}
 	})
+	return registered
 }
 
 // RegisterFollowUpInjector is [SessionManager.RegisterFollowUpInjector] scoped

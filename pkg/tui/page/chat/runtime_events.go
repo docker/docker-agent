@@ -69,6 +69,9 @@ func (p *chatPage) handleRuntimeEvent(msg tea.Msg) (bool, tea.Cmd) {
 		return true, p.messages.AddErrorMessage(msg.Error)
 
 	case *runtime.WarningEvent:
+		if !msg.AcknowledgeAppBudgetWarning() {
+			return true, nil
+		}
 		if p.isSubSessionEvent(msg.SessionID) {
 			label := msg.AgentName
 			if label == "" {

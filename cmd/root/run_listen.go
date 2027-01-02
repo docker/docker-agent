@@ -46,6 +46,14 @@ func (f *runExecFlags) recallCoordinatorOpt(ctx context.Context, rt runtime.Runt
 
 func bindCoordinator(ctx context.Context, sm *server.SessionManager, rt runtime.Runtime, sess *session.Session, exposed bool) (app.Opt, func()) {
 	var mu sync.Mutex
+	if exposed {
+		// The HTTP listener can be ready before App.Start installs the
+		// warning callback. Its independent feeds belong to the runtime
+		// from the moment it is exposed, not from callback registration.
+		if mirror, ok := rt.(interface{ SetBackgroundBudgetWarningMirroring(enabled bool) }); ok {
+			mirror.SetBackgroundBudgetWarningMirroring(true)
+		}
+	}
 	current := sm.AttachRuntime(ctx, sess.ID, rt, sess)
 
 	wire := func(attachment *server.RuntimeAttachment, a *app.App) {
@@ -100,13 +108,14 @@ func bindCoordinator(ctx context.Context, sm *server.SessionManager, rt runtime.
 // registerAppEventSource exposes an App's runtime events on the control
 // plane's per-session event log (GET /api/sessions/:id/events).
 func registerAppEventSource(attachment *server.RuntimeAttachment, a *app.App) {
-	attachment.RegisterEventSource(func(ctx context.Context, send func(any)) {
+	ready := make(chan struct{})
+	attachment.RegisterEventSourceAndWait(func(ctx context.Context, send func(any)) {
 		a.SubscribeReliable(ctx, func(msg tea.Msg) {
 			if ev, ok := msg.(runtime.Event); ok {
 				send(ev)
 			}
-		})
-	})
+		}, app.WithEventLogBudgetWarningAck(), app.WithSubscriptionReady(func() { close(ready) }))
+	}, ready)
 }
 
 // startSessionCoordinator wires local recall delivery for the in-process

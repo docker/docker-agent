@@ -160,6 +160,9 @@ func (c *compactionCoordinator) startBackgroundJob(ctx context.Context, sess *se
 		}
 	}
 	jobCtx, cancel := context.WithCancel(ctx)
+	if c.deps.budget.warningContext != nil {
+		jobCtx, _ = c.deps.budget.warningContext(jobCtx, sess, warningCompactionBackground)
+	}
 	b := &backgroundCompaction{
 		snapshot:     snapshot,
 		maxFirstKept: maxFirstKept,

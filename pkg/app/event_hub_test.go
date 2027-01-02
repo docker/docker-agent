@@ -14,11 +14,17 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime"
 )
 
+func newTestEventHub(ctx context.Context) *eventHub {
+	var hub eventHub
+	hub.init(ctx, time.Millisecond)
+	return &hub
+}
+
 func TestEventHub_StartOnceBindsOwnerCancellation(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
-		hub := newEventHub(t.Context(), time.Millisecond)
+		hub := newTestEventHub(t.Context())
 		ownerCtx, cancelOwner := context.WithCancel(t.Context())
 		defer cancelOwner()
 
@@ -53,7 +59,7 @@ func TestEventHub_RetireBumpsGenerationAndPurgesReliableQueues(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 
-		hub := newEventHub(ctx, time.Millisecond)
+		hub := newTestEventHub(ctx)
 		oldCtx := hub.eventContext(ctx)
 		require.True(t, hub.isCurrentGeneration(0))
 		require.False(t, hub.isRetired(oldCtx))
@@ -102,7 +108,7 @@ func TestEventHub_PumpForwardsLiveAndDrainsCanceled(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 
-		hub := newEventHub(ctx, time.Millisecond)
+		hub := newTestEventHub(ctx)
 
 		liveEvent := runtime.SessionTitle("s1", "live")
 		hub.pump(hub.eventContext(ctx), func(sink runtime.EventSink) {
@@ -138,4 +144,31 @@ func TestEventHub_PumpForwardsLiveAndDrainsCanceled(t *testing.T) {
 		}
 		assert.Empty(t, hub.events)
 	})
+}
+
+func TestBudgetWarningObserverDoesNotDeliverRetiredGeneration(t *testing.T) {
+	t.Parallel()
+	hub := newTestEventHub(t.Context())
+	observer := &eventSubscriber{ch: make(chan tea.Msg, 2), budgetWarningObserver: true}
+	hub.addSubscriber(observer)
+	defer hub.removeSubscriber(observer)
+
+	hub.setBudgetWarningOwner("owner")
+	stale := runtime.WarningForSession("owner", "stale", "worker").(*runtime.WarningEvent)
+	require.False(t, hub.publishBudgetWarning(stale, 0, "owner"), "observer cannot accept the owner receipt")
+	generation := hub.retire()
+	hub.setBudgetWarningOwner("owner")
+	fresh := runtime.WarningForSession("owner", "fresh", "worker").(*runtime.WarningEvent)
+	require.False(t, hub.publishBudgetWarning(fresh, generation, "owner"))
+
+	var received []tea.Msg
+	for range 2 {
+		select {
+		case msg := <-observer.ch:
+			sendSubscriberEvent(msg, func(msg tea.Msg) { received = append(received, msg) })
+		default:
+			t.Fatal("observer queue did not receive the notification")
+		}
+	}
+	require.Equal(t, []tea.Msg{fresh}, received)
 }

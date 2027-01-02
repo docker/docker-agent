@@ -142,7 +142,7 @@ func (s *Supervisor) subscribeWithRouting(ctx context.Context, a *app.App, sessi
 		}
 	}
 
-	a.SubscribeReliable(ctx, send, app.WithGenerationEventMapper(prepare), app.WithSubscriptionReady(func() { close(ready) }))
+	a.SubscribeReliable(ctx, send, app.WithGenerationEventMapper(prepare), app.WithExplicitBudgetWarningAck(), app.WithSubscriptionReady(func() { close(ready) }))
 }
 
 // RetirePage invalidates runtime deliveries already queued for the previous page.

@@ -17,6 +17,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/runtime/pricing"
@@ -571,6 +572,7 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 	legacyExtras := slices.Concat(ls.SessionStartLegacyMsgs, ls.UserPromptMsgs, turnStartMsgs.legacyMessages(), reminderMsgs)
 	sources := instructionSources(ls.SessionStartMsgs, ls.UserPromptMsgs, turnStartMsgs, ls.SessionStartSources...)
 	sources = append(sources, instructionSource("runtime/structured-output", "structured-output reminder", reminderMsgs))
+	budgetWarning := r.emitBudgetWarnings(ctx, sess, a, events)
 	messages, err := r.messagesWithDynamicContext(ctx, sess, a, sources, legacyExtras)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -602,6 +604,14 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 	if rewritten != nil {
 		messages = rewritten
 	}
+	// Leave hooks in control of model inputs when configured.
+	var hint func(context.Context) context.Context
+	if r.budgetWarnings != nil {
+		exec := r.hooks.exec(a)
+		if exec == nil || !exec.Has(hooks.EventBeforeLLMCall) {
+			hint = r.budgetWarnings.hint
+		}
+	}
 
 	// Runtime message transforms run inside fallback.execute so each attempt
 	// uses the capabilities of the provider that will receive it.
@@ -616,19 +626,24 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 		charged = r.now()
 		return charged.Sub(last)
 	}
-	budget := &attemptBudget{
-		charge: func(ctx context.Context, failed streamResult, model provider.Provider) {
-			cost := r.failedAttemptCost(ctx, failed, model)
-			r.recordBudget(ctx, sess, a, budgetUsage(failed.Usage, failed.UsageAttempts), cost, sinceCharged(), events)
-		},
-		admit: func() error {
-			// Failed connections and retry waits are working time too.
-			r.recordBudget(ctx, sess, a, nil, nil, sinceCharged(), events)
-			if r.enforceBudget(ctx, sess, a, events) == iterationStop {
-				return budgetAdmissionError{}
-			}
-			return nil
-		},
+	budget := &attemptBudget{}
+	if budgetWarning {
+		budget.hint = hint
+	}
+	budget.charge = func(ctx context.Context, failed streamResult, model provider.Provider) {
+		cost := r.failedAttemptCost(ctx, failed, model)
+		r.recordBudget(ctx, sess, a, budgetUsage(failed.Usage, failed.UsageAttempts), cost, sinceCharged(), events)
+	}
+	budget.admit = func() error {
+		// Failed connections and retry waits are working time too.
+		r.recordBudget(ctx, sess, a, nil, nil, sinceCharged(), events)
+		if r.enforceBudget(ctx, sess, a, events) == iterationStop {
+			return budgetAdmissionError{}
+		}
+		if r.emitBudgetWarnings(ctx, sess, a, events) {
+			budget.hint = hint
+		}
+		return nil
 	}
 	draft := r.newAnswerDraft(sess, a.Name())
 	// A prompt may pass submission hooks but be denied before the model call.

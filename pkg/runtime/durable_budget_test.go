@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -1482,4 +1483,229 @@ func TestDurableBudgetPhaseToolsOverCapSkipsPendingStructuredOutput(t *testing.T
 
 	_, err = store.(session.RunStore).ResumeRun(t.Context(), sessID, nil)
 	assert.ErrorIs(t, err, session.ErrNotFound, "expected settled run to be dropped")
+}
+
+// An unaccepted notification outlives the durable spend tracker: reconnecting
+// takes the old claim even after the run ends, while a new run starts fresh.
+func TestDurableBudgetWarningOutlivesSpendWallet(t *testing.T) {
+	t.Parallel()
+	r := &LocalRuntime{}
+	WithBudget(&latest.BudgetConfig{MaxTokens: 100})(r)
+	sess := session.New()
+	a := agent.New("root", "reply")
+	entry := r.acquireRunBudget(sess.ID, nil)
+	require.NotNil(t, entry)
+	ctx := withRunBudget(WithBudgetWarningMirrors(t.Context()), r, entry.budget, entry)
+	r.recordBudget(ctx, sess, a, &chat.Usage{InputTokens: 80}, nil, 0, &collectSink{})
+	closed := make(chan Event)
+	close(closed)
+	require.True(t, r.emitBudgetWarnings(ctx, sess, a, NewChannelSink(closed)))
+	require.Equal(t, uint8(0), entry.budget.spendState()[runBudgetName].Warned, "an undelivered claim must be eligible to warn on reconstructed runtime")
+	r.releaseRunBudget(entry, false)
+	require.Empty(t, r.runBudgets)
+	// A different session may not consume the old session's pending notice.
+	require.Empty(t, r.TakePOSTBudgetWarnings(session.New().ID))
+	warnings := r.TakePOSTBudgetWarnings(sess.ID)
+	require.Len(t, warnings, 1)
+	require.True(t, warnings[0].IsBudgetWarning())
+	require.Empty(t, r.TakePOSTBudgetWarnings(sess.ID))
+
+	next := r.acquireRunBudget(sess.ID, nil)
+	require.NotNil(t, next)
+	defer r.releaseRunBudget(next, false)
+	ctx = withRunBudget(t.Context(), r, next.budget, next)
+	sink := &collectSink{}
+	require.False(t, r.emitBudgetWarnings(ctx, sess, a, sink))
+	r.recordBudget(ctx, sess, a, &chat.Usage{InputTokens: 80}, nil, 0, sink)
+	require.True(t, r.emitBudgetWarnings(ctx, sess, a, sink))
+	require.Len(t, budgetWarnings(sink.events), 1)
+}
+
+// A checkpoint after an accepted threshold warning retains its claim across
+// a fresh runtime; the next independent run is not affected.
+func TestDurableBudgetWarningCheckpointRestoresClaim(t *testing.T) {
+	t.Parallel()
+	store := durableStore(t)
+	runCtx, cancelRun := context.WithCancelCause(t.Context())
+	defer cancelRun(nil)
+	var calls int
+	initial := &transcriptProvider{answer: func(ctx context.Context) chat.MessageStream {
+		calls++
+		switch calls {
+		case 1:
+			return runPingToolCallStream("first", 80, 0)
+		case 2:
+			return runPingToolCallStream("second", 5, 0)
+		default:
+			cancelRun(ErrSuspended)
+			return &cutOffStream{cancelled: ctx.Done()}
+		}
+	}}
+	r1, err := NewDurableRuntime(t.Context(),
+		team.New(team.WithAgents(rootAgent(initial, agent.WithToolSets(&noopToolSet{name: "ping"})))),
+		WithSessionStore(store), WithSessionCompaction(false), WithModelStore(mockModelStore{}),
+		WithBudget(&latest.BudgetConfig{MaxTokens: 100}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, r1.Close()) })
+	sess := session.New(session.WithUserMessage("go"), session.WithToolsApproved(true))
+	events := collectStreamEvents(r1.RunStream(runCtx, sess))
+	require.Equal(t, 3, calls)
+	require.Len(t, budgetWarnings(events), 1)
+	continued := &transcriptProvider{answer: func(context.Context) chat.MessageStream {
+		return newStreamBuilder().AddContent("done").AddStopWithUsage(5, 0).Build()
+	}}
+	r2, err := NewDurableRuntime(t.Context(),
+		team.New(team.WithAgents(rootAgent(continued, agent.WithToolSets(&noopToolSet{name: "ping"})))),
+		WithSessionStore(store), WithSessionCompaction(false), WithModelStore(mockModelStore{}),
+		WithBudget(&latest.BudgetConfig{MaxTokens: 100}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, r2.Close()) })
+	_, ch, err := r2.ContinueStream(t.Context(), sess.ID, session.WithToolsApproved(true))
+	require.NoError(t, err)
+	restored := collectStreamEvents(ch)
+	require.Empty(t, budgetWarnings(restored))
+	final := lastBudgetUsage(restored)
+	require.NotNil(t, final)
+	status, ok := budgetStatusByName(final, runBudgetName)
+	require.True(t, ok)
+	require.Equal(t, int64(90), status.Tokens)
+}
+
+// Restoring spend into an increased limit does not inherit a stale threshold.
+func TestDurableBudgetWarningRearmsForRaisedLimit(t *testing.T) {
+	t.Parallel()
+	old := newBudgetSet(&latest.BudgetConfig{MaxTokens: 100}, nil, nil)
+	tracker := old.trackers[runBudgetName]
+	tracker.record("root", &chat.Usage{InputTokens: 80}, nil, 0)
+	require.Equal(t, []budgetLimit{budgetLimitTokens}, tracker.takeWarningLimits())
+	saved := old.spendState()
+	require.NotZero(t, saved[runBudgetName].Warned)
+
+	raised := newBudgetSet(&latest.BudgetConfig{MaxTokens: 200}, nil, nil)
+	raised.restoreSpend(saved)
+	tracker = raised.trackers[runBudgetName]
+	require.Empty(t, tracker.takeWarningLimits())
+	tracker.record("root", &chat.Usage{InputTokens: 80}, nil, 0)
+	require.Equal(t, []budgetLimit{budgetLimitTokens}, tracker.takeWarningLimits())
+	require.Empty(t, tracker.takeWarningLimits())
+}
+
+// Continuing on the same runtime must not duplicate an outstanding notice
+// simply because the spend wallet was reconstructed from a saved checkpoint.
+func TestDurableBudgetWarningSameRuntimePendingResume(t *testing.T) {
+	t.Parallel()
+	r := &LocalRuntime{}
+	WithBudget(&latest.BudgetConfig{MaxTokens: 100})(r)
+	sess := session.New()
+	a := agent.New("root", "reply")
+	entry := r.acquireRunBudget(sess.ID, nil)
+	require.NotNil(t, entry)
+	ctx := withRunBudget(WithBudgetWarningMirrors(t.Context()), r, entry.budget, entry)
+	r.recordBudget(ctx, sess, a, &chat.Usage{InputTokens: 80}, nil, 0, &collectSink{})
+	closed := make(chan Event)
+	close(closed)
+	sink := NewChannelSink(closed)
+	require.True(t, r.emitBudgetWarnings(ctx, sess, a, sink))
+	saved := &checkpoint{Budget: entry.budget.spendState()}
+	// An unfinished step must not become checkpointed merely to keep a warning.
+	r.recordBudget(ctx, sess, a, &chat.Usage{InputTokens: 5}, nil, 0, &collectSink{})
+	r.releaseRunBudget(entry, true)
+	resumed := r.acquireRunBudget(sess.ID, saved)
+	require.NotNil(t, resumed)
+	defer r.releaseRunBudget(resumed, false)
+	require.EqualValues(t, 80, resumed.budget.trackers[runBudgetName].snapshot().Tokens)
+	ctx = withRunBudget(WithBudgetWarningMirrors(t.Context()), r, resumed.budget, resumed)
+	require.False(t, r.emitBudgetWarnings(ctx, sess, a, sink), "an outstanding claim must not be generated twice")
+	require.Len(t, r.TakePOSTBudgetWarnings(sess.ID), 1)
+	require.Empty(t, r.TakePOSTBudgetWarnings(sess.ID))
+}
+
+// Checkpoint each acknowledged threshold, not whatever happens to share the
+// owning runtime's pending-warning queue.
+func TestDurableBudgetWarningCheckpointPerClaim(t *testing.T) {
+	t.Parallel()
+	r := &LocalRuntime{}
+	cfg := &latest.BudgetConfig{MaxTokens: 100, MaxTime: latest.Duration{Duration: 100 * time.Second}}
+	WithBudget(cfg)(r)
+	a := agent.New("root", "reply")
+	first, second := session.New(), session.New()
+	w1, w2 := r.acquireRunBudget(first.ID, nil), r.acquireRunBudget(second.ID, nil)
+	require.NotNil(t, w1)
+	require.NotNil(t, w2)
+	defer r.releaseRunBudget(w1, false)
+	defer r.releaseRunBudget(w2, false)
+	ctx1 := withRunBudget(t.Context(), r, w1.budget, w1)
+	ctx2 := withRunBudget(t.Context(), r, w2.budget, w2)
+	r.recordBudget(ctx1, first, a, &chat.Usage{InputTokens: 80}, nil, 0, &collectSink{})
+	require.True(t, r.emitBudgetWarnings(ctx1, first, a, &collectSink{}))
+
+	closed := make(chan Event)
+	close(closed)
+	rejected := NewChannelSink(closed)
+	r.recordBudget(ctx2, second, a, &chat.Usage{InputTokens: 81}, nil, 0, &collectSink{})
+	require.True(t, r.emitBudgetWarnings(ctx2, second, a, rejected))
+	r.recordBudget(ctx1, first, a, nil, nil, 80*time.Second, &collectSink{})
+	require.True(t, r.emitBudgetWarnings(ctx1, first, a, rejected))
+
+	saved := w1.budget.spendState()
+	restored := newBudgetSet(cfg, nil, nil)
+	restored.restoreSpend(saved)
+	require.Equal(t, []budgetLimit{budgetLimitTime}, restored.trackers[runBudgetName].takeWarningLimits())
+	require.Empty(t, restored.trackers[runBudgetName].takeWarningLimits())
+	require.Zero(t, w2.budget.spendState()[runBudgetName].Warned)
+}
+
+// A claim removed from the queue while a consumer is blocking is not yet
+// settled. The checkpoint must not assume the channel send accepted it.
+func TestDurableBudgetWarningCheckpointDuringHandoff(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		r := &LocalRuntime{}
+		WithBudget(&latest.BudgetConfig{MaxTokens: 100})(r)
+		sess := session.New()
+		entry := r.acquireRunBudget(sess.ID, nil)
+		require.NotNil(t, entry)
+		defer r.releaseRunBudget(entry, false)
+		ctx := withRunBudget(t.Context(), r, entry.budget, entry)
+		a := agent.New("root", "reply")
+		r.recordBudget(ctx, sess, a, &chat.Usage{InputTokens: 80}, nil, 0, &collectSink{})
+		stream := make(chan Event)
+		done := make(chan struct{})
+		defer close(stream)
+		go func() {
+			defer close(done)
+			r.emitBudgetWarnings(ctx, sess, a, NewChannelSink(stream))
+		}()
+		synctest.Wait()
+		require.Zero(t, entry.budget.spendState()[runBudgetName].Warned)
+		_, ok := (<-stream).(*WarningEvent)
+		require.True(t, ok)
+		<-done
+		require.NotZero(t, entry.budget.spendState()[runBudgetName].Warned)
+	})
+}
+
+// Independent GET and POST feeds acknowledge the same logical claim
+// separately. The local handoff cannot settle the retained managed copy.
+func TestDurableBudgetWarningCheckpointMirroredFeeds(t *testing.T) {
+	t.Parallel()
+	r := &LocalRuntime{}
+	WithBudget(&latest.BudgetConfig{MaxTokens: 100})(r)
+	sess := session.New()
+	entry := r.acquireRunBudget(sess.ID, nil)
+	require.NotNil(t, entry)
+	defer r.releaseRunBudget(entry, false)
+	ctx := withRunBudget(WithRecallBudgetWarnings(t.Context()), r, entry.budget, entry)
+	a := agent.New("root", "reply")
+	r.recordBudget(ctx, sess, a, &chat.Usage{InputTokens: 80}, nil, 0, &collectSink{})
+	local := &collectSink{}
+	require.True(t, r.emitBudgetWarnings(ctx, sess, a, local))
+	require.Len(t, budgetWarnings(local.events), 1)
+	require.Zero(t, entry.budget.spendState()[runBudgetName].Warned)
+	managed := r.TakePOSTBudgetWarnings(sess.ID)
+	require.Len(t, managed, 1)
+	require.Equal(t, budgetWarnings(local.events)[0].BudgetWarningID, managed[0].BudgetWarningID)
+	require.NotZero(t, entry.budget.spendState()[runBudgetName].Warned)
 }

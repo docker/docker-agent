@@ -8090,6 +8090,9 @@
         },
         "session_id": {
           "type": "string"
+        },
+        "budget_warning_id": {
+          "type": "string"
         }
       },
       "$comment": "pkg/runtime/event.go WarningEvent",

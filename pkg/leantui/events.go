@@ -22,6 +22,9 @@ import (
 // updating the conversation, tool state, status footer, or busy state.
 func (m *model) handleEvent(ctx context.Context, ev any) {
 	if routed, ok := ev.(leanEvent); ok {
+		if warning, ok := routed.inner.(*runtime.WarningEvent); ok {
+			defer warning.RejectAppBudgetWarning()
+		}
 		if (routed.valid != nil && !routed.valid()) || routed.generation != m.eventGeneration.Load() {
 			return
 		}
@@ -186,6 +189,9 @@ func (m *model) handleEvent(ctx context.Context, ev any) {
 		m.screen.Transcript.FlushPending()
 		m.addNotice("✗ ", e.Error, ui.StError())
 	case *runtime.WarningEvent:
+		if !e.AcknowledgeAppBudgetWarning() {
+			return
+		}
 		m.addNotice("⚠ ", e.Message, ui.StWarning())
 	case *runtime.ShellOutputEvent:
 		if e.CommandID == "" {

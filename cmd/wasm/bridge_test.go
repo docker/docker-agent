@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"syscall/js"
 	"testing"
 	"time"
@@ -11,8 +12,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/embeddedchat"
 	"github.com/docker/docker-agent/pkg/model/provider"
+	"github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/team"
 )
 
 func TestCompatChatDeclinesConfirmationWithoutHandler(t *testing.T) {
@@ -275,4 +281,43 @@ func TestEmitSurvivesThrowingHandler(t *testing.T) {
 	result := emit(js.Global().Call("eval", "(() => { throw new Error('boom') })"), map[string]any{"type": "delta"})
 	assert.Equal(t, js.TypeUndefined, result.Type())
 	assert.Equal(t, js.TypeUndefined, emit(js.Undefined(), map[string]any{"type": "delta"}).Type())
+}
+
+// An explicitly budgeted Go/WASM embedder projects the same user warning as
+// native direct streams. The existing unbudgeted embedding stays unchanged.
+func TestBudgetWarningPortableBridge(t *testing.T) {
+	for _, configured := range []bool{false, true} {
+		t.Run(fmt.Sprintf("budget=%v", configured), func(t *testing.T) {
+			echo := &echoToolSet{readOnly: true}
+			model := newScriptedModel("mock/root", toolTurn("echo", `{"text":"ping"}`), toolTurn("echo", `{"text":"pong"}`), textTurn("done"))
+			root := agent.New("root", "Root", agent.WithModel(model), agent.WithToolSets(echo))
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var opts []runtime.Opt
+			if configured {
+				opts = append(opts, runtime.WithBudget(&latest.BudgetConfig{MaxTokens: 18}))
+			}
+			chat, err := embeddedchat.New(ctx, embeddedchat.Config{
+				Team: team.New(team.WithAgents(root)), RuntimeOptions: opts,
+				NonLocal: true, ForwardAllEvents: true,
+			})
+			require.NoError(t, err)
+			s := &chatSession{chat: chat, ctx: ctx, cancel: cancel}
+			defer func() { require.NoError(t, s.close()) }()
+			var warnings []string
+			_, err = s.send("echo ping", func(_ context.Context, event map[string]any) {
+				if event["type"] == "warning" {
+					warnings = append(warnings, event["message"].(string))
+				}
+			})
+			require.NoError(t, err)
+			if configured {
+				require.Equal(t, []string{"Approaching the configured budget.max_tokens limit (at least 80% used)."}, warnings)
+				require.Equal(t, 2, model.callCount(), "hard stop blocks the third model request")
+			} else {
+				require.Empty(t, warnings)
+				require.Equal(t, 3, model.callCount(), "unconfigured embedding retains the baseline behavior")
+			}
+		})
+	}
 }

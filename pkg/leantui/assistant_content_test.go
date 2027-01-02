@@ -125,3 +125,19 @@ func TestReasoningResetClearsCommittedAndPendingSegments(t *testing.T) {
 	require.Contains(t, frame, "FALLBACK")
 	require.NotContains(t, frame, "DECLINED")
 }
+
+func TestLeanWarningOnlyAcknowledgesCurrentDelivery(t *testing.T) {
+	t.Parallel()
+	m := bareModel(40)
+	m.eventGeneration.Add(1)
+	var acknowledged, rejected int
+	warning := runtime.Warning("retired threshold", "root").(*runtime.WarningEvent)
+	m.handleEvent(t.Context(), leanEvent{generation: 0, inner: warning.WithAppBudgetWarningReceipt(func() bool { acknowledged++; return true }, func() { rejected++ })})
+	require.Zero(t, acknowledged)
+	require.Equal(t, 1, rejected)
+	require.NotContains(t, leanTranscriptText(m), "retired threshold")
+	warning = runtime.Warning("live threshold", "root").(*runtime.WarningEvent)
+	m.handleEvent(t.Context(), leanEvent{generation: 1, inner: warning.WithAppBudgetWarningReceipt(func() bool { acknowledged++; return true }, func() {})})
+	require.Equal(t, 1, acknowledged)
+	require.Contains(t, leanTranscriptText(m), "live threshold")
+}
