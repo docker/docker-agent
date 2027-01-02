@@ -74,12 +74,21 @@ func legacyDefaultDataDir() string {
 }
 
 // legacyCacheDir mirrors os.UserCacheDir, which earlier versions used: it
-// honoured XDG_CACHE_HOME everywhere but macOS and Windows.
+// honoured XDG_CACHE_HOME everywhere but macOS and Windows. On Windows it
+// only reads LOCALAPPDATA and falls back to the temp directory when it is
+// unset, never to a profile-derived AppData path.
 func legacyCacheDir() string {
-	if currentOS != "darwin" && currentOS != "windows" {
+	switch currentOS {
+	case "windows":
+		if dir := absEnv("LOCALAPPDATA"); dir != "" {
+			return filepath.Join(dir, "cagent")
+		}
+		return filepath.Join(os.TempDir(), ".cagent-cache")
+	case "darwin":
+		return nativeDir(".cagent-cache", "Library", "Caches", "cagent")
+	default:
 		return xdgCacheDir()
 	}
-	return nativeCacheDir()
 }
 
 func xdgOr(env string, native func() string) string {
@@ -139,21 +148,25 @@ func pathContains(parent, child string) bool {
 		return lexicalContains(tailKey(pp.tail), tailKey(cp.tail))
 	}
 	// The parent itself must exist to contain a different existing child
-	// anchor, and the child anchor must sit below the parent.
-	return pp.tail == "" && anchorWithin(pp.info, cp.path)
+	// anchor, and the child anchor must sit below the parent once both are
+	// resolved.
+	return pp.tail == "" && anchorWithin(pp.path, cp.path)
 }
 
-func anchorWithin(parentInfo os.FileInfo, childAnchor string) bool {
-	for dir := childAnchor; ; {
-		if info, err := os.Stat(dir); err == nil && os.SameFile(parentInfo, info) {
-			return true
-		}
-		next := filepath.Dir(dir)
-		if next == dir {
-			return false
-		}
-		dir = next
+// anchorWithin reports whether the existing directory childAnchor resolves
+// to a directory at or below the existing directory parent. Symlinks along
+// either spelling are resolved first, so an alias placed outside the tree
+// that points below the parent still counts as contained.
+func anchorWithin(parent, childAnchor string) bool {
+	resolvedParent, err := filepath.EvalSymlinks(parent)
+	if err != nil {
+		return false
 	}
+	resolvedChild, err := filepath.EvalSymlinks(childAnchor)
+	if err != nil {
+		return false
+	}
+	return lexicalContains(pathKey(resolvedParent), pathKey(resolvedChild))
 }
 
 func tailKey(tail string) string {

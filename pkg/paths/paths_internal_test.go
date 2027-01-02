@@ -514,6 +514,26 @@ func TestOverlappingXDGConfigAndDataStaySeparate(t *testing.T) {
 	}
 }
 
+// An existing data directory reached through a symlink outside the config
+// tree still resolves below the config root, so config moves to its own
+// subdirectory instead of sharing that root with the data.
+func TestOverlapThroughSymlinkedDataDirectory(t *testing.T) {
+	freshXDGInstall(t, runtime.GOOS)
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "cagent", "sub", "cagent")
+	require.NoError(t, os.MkdirAll(dataDir, 0o700))
+	link := filepath.Join(t.TempDir(), "data-link")
+	if err := os.Symlink(filepath.Join(base, "cagent", "sub"), link); err != nil {
+		t.Skipf("cannot create symlink: %v", err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", base)
+	t.Setenv("XDG_DATA_HOME", link)
+
+	assert.Equal(t, filepath.Join(base, "cagent", "config"), GetConfigDir())
+	assert.Equal(t, filepath.Join(link, "cagent"), GetDataDir())
+	assert.False(t, configContainsData(GetConfigDir(), GetDataDir()))
+}
+
 // Case-insensitive filesystems treat differently-cased XDG bases as the same
 // directory, so the config root still needs its own subdirectory.
 func TestOverlapIgnoresCaseOnDarwin(t *testing.T) {
