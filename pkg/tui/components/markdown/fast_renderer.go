@@ -79,9 +79,8 @@ func (r *FastRenderer) Render(input string) (string, error) {
 // RenderCodeBlock renders literal code without interpreting Markdown fences.
 func (r *FastRenderer) RenderCodeBlock(code, language string) string {
 	p := parserPool.Get().(*parser)
-	p.reset("", r.width)
-	p.hideCopyIcon = true
-	p.renderCodeBlock(sanitizeForTerminal(code, false), language)
+	p.reset("", r.width, parserOptions{hideCopyIcon: true})
+	p.codeBlocks.Render(&p.out, sanitizeForTerminal(code, false), language, p.width)
 	result := finalizeOutput(p.out.String(), r.width)
 	parserPool.Put(p)
 	return result
@@ -99,15 +98,16 @@ func (r *FastRenderer) RenderWithCodeBlocks(input string) (string, []CodeBlock, 
 	input = sanitizeForTerminal(input, r.allowSGR)
 
 	p := parserPool.Get().(*parser)
-	p.reset(input, r.width)
-	p.hideCopyIcon = r.hideCopyIcon
-	p.workingDir = r.workingDir
-	p.showLinkURLs = r.showLinkURLs
+	p.reset(input, r.width, parserOptions{
+		hideCopyIcon: r.hideCopyIcon,
+		workingDir:   r.workingDir,
+		showLinkURLs: r.showLinkURLs,
+	})
 	result := p.parse()
 	var blocks []CodeBlock
-	if len(p.codeBlocks) > 0 {
-		blocks = make([]CodeBlock, len(p.codeBlocks))
-		copy(blocks, p.codeBlocks)
+	if parsedBlocks := p.codeBlocks.Blocks(); len(parsedBlocks) > 0 {
+		blocks = make([]CodeBlock, len(parsedBlocks))
+		copy(blocks, parsedBlocks)
 	}
 	parserPool.Put(p)
 	return finalizeOutput(result, r.width), blocks, nil
@@ -127,25 +127,24 @@ func (r *FastRenderer) RenderWithSourceCodeBlocks(input string) (string, []CodeB
 	if err != nil || len(blocks) == 0 || sanitizeForTerminal(input, false) == input {
 		return out, blocks, err
 	}
+	opts := parserOptions{
+		hideCopyIcon: r.hideCopyIcon,
+		workingDir:   r.workingDir,
+		showLinkURLs: r.showLinkURLs,
+	}
 	p := parserPool.Get().(*parser)
-	p.reset(input, r.width)
-	p.hideCopyIcon = r.hideCopyIcon
-	p.workingDir = r.workingDir
-	p.showLinkURLs = r.showLinkURLs
+	p.reset(input, r.width, opts)
 	rawOutput := finalizeOutput(p.parse(), r.width)
-	rawBlocks := slices.Clone(p.codeBlocks)
+	rawBlocks := slices.Clone(p.codeBlocks.Blocks())
 	parserPool.Put(p)
 
 	// CRLF must be normalized before rendering, not after it affects padding.
 	normalizedBlocks := rawBlocks
 	if strings.Contains(input, "\r\n") {
 		p = parserPool.Get().(*parser)
-		p.reset(strings.ReplaceAll(input, "\r\n", "\n"), r.width)
-		p.hideCopyIcon = r.hideCopyIcon
-		p.workingDir = r.workingDir
-		p.showLinkURLs = r.showLinkURLs
+		p.reset(strings.ReplaceAll(input, "\r\n", "\n"), r.width, opts)
 		rawOutput = finalizeOutput(p.parse(), r.width)
-		normalizedBlocks = slices.Clone(p.codeBlocks)
+		normalizedBlocks = slices.Clone(p.codeBlocks.Blocks())
 		parserPool.Put(p)
 	}
 	compatible := len(rawBlocks) == len(blocks) && len(normalizedBlocks) == len(blocks) && sanitizeForTerminal(rawOutput, false) == sanitizeForTerminal(out, false)
