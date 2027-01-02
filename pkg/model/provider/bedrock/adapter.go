@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"sync/atomic"
 
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
@@ -30,6 +31,7 @@ type streamAdapter struct {
 	pendingFinishReason chat.FinishReason
 	pendingUsage        *chat.Usage
 	metadataReceived    bool
+	closed              atomic.Bool
 }
 
 func newStreamAdapter(stream *bedrockruntime.ConverseStreamEventStream, model string, trackUsage bool) *streamAdapter {
@@ -43,6 +45,9 @@ func newStreamAdapter(stream *bedrockruntime.ConverseStreamEventStream, model st
 
 // Recv gets the next completion chunk
 func (a *streamAdapter) Recv() (chat.MessageStreamResponse, error) {
+	if a.closed.Load() {
+		return chat.MessageStreamResponse{}, io.EOF
+	}
 	// If we have both finish reason and usage buffered, emit the final response
 	// This handles both event orderings: MessageStop→Metadata and Metadata→MessageStop
 	if a.pendingFinishReason != "" && a.metadataReceived {
@@ -73,6 +78,9 @@ func (a *streamAdapter) Recv() (chat.MessageStreamResponse, error) {
 
 	event, ok := <-a.stream.Events()
 	if !ok {
+		if a.closed.Load() {
+			return chat.MessageStreamResponse{}, io.EOF
+		}
 		// Check for errors
 		if err := a.stream.Err(); err != nil {
 			slog.Debug("Bedrock stream: error on channel close", "error", err)
@@ -240,6 +248,9 @@ func (a *streamAdapter) Recv() (chat.MessageStreamResponse, error) {
 
 // Close closes the stream
 func (a *streamAdapter) Close() {
+	if a.closed.Swap(true) {
+		return
+	}
 	if a.stream != nil {
 		_ = a.stream.Close()
 	}

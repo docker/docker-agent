@@ -27,11 +27,17 @@ type retryableStream[T any] struct {
 // the error is a context-length error and a retryFn is configured.
 // On success it returns (true, nil).
 func (r *retryableStream[T]) next() (bool, error) {
+	if r.isClosed() {
+		return false, io.EOF
+	}
 	if r.failure != nil {
 		return false, r.failure
 	}
 	if r.stream.Next() {
 		return true, nil
+	}
+	if r.isClosed() {
+		return false, io.EOF
 	}
 
 	err := r.stream.Err()
@@ -65,6 +71,12 @@ func (r *retryableStream[T]) replace(stream *ssestream.Stream[T]) bool {
 	r.stream.Close()
 	r.stream = stream
 	return true
+}
+
+func (r *retryableStream[T]) isClosed() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.closed
 }
 
 func (r *retryableStream[T]) close() {

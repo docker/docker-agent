@@ -7,6 +7,7 @@ This is a shared adapter for OpenAI-compatible streams.
 import (
 	"encoding/json"
 	"io"
+	"sync/atomic"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/packages/ssestream"
@@ -33,6 +34,7 @@ type StreamAdapter struct {
 	toolCalls   map[int]string
 	trackUsage  bool
 	serviceTier string
+	closed      atomic.Bool
 }
 
 func NewStreamAdapter(stream *ssestream.Stream[openai.ChatCompletionChunk], trackUsage bool) *StreamAdapter {
@@ -45,7 +47,13 @@ func NewStreamAdapter(stream *ssestream.Stream[openai.ChatCompletionChunk], trac
 
 // Recv gets the next completion chunk
 func (a *StreamAdapter) Recv() (chat.MessageStreamResponse, error) {
+	if a.closed.Load() {
+		return chat.MessageStreamResponse{}, io.EOF
+	}
 	if !a.stream.Next() {
+		if a.closed.Load() {
+			return chat.MessageStreamResponse{}, io.EOF
+		}
 		err := a.stream.Err()
 		if err != nil {
 			return chat.MessageStreamResponse{}, WrapOpenAIError(err)
@@ -232,5 +240,8 @@ func (a *StreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 
 // Close closes the stream
 func (a *StreamAdapter) Close() {
+	if a.closed.Swap(true) {
+		return
+	}
 	_ = a.stream.Close()
 }
