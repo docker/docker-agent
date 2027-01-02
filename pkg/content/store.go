@@ -80,6 +80,19 @@ func ReadOnlyScratchStore() (*Store, error) {
 	return &Store{baseDir: readOnlyScratch.dir, scratch: true}, nil
 }
 
+// ReadOnlyScratch returns the temporary content store if a pull created one
+// during this read-only run, and nil otherwise. It never creates the
+// directory, so a read-only read served from the selected store writes
+// nothing.
+func ReadOnlyScratch() *Store {
+	readOnlyScratch.mu.Lock()
+	defer readOnlyScratch.mu.Unlock()
+	if readOnlyScratch.dir == "" {
+		return nil
+	}
+	return &Store{baseDir: readOnlyScratch.dir, scratch: true}
+}
+
 // CleanupReadOnlyScratch removes the temporary content store directory, if one
 // was created. It runs when a read-only command exits.
 func CleanupReadOnlyScratch() {

@@ -249,6 +249,25 @@ func TestStoreReadOnlyDoesNotCreateDirectory(t *testing.T) {
 	assert.NoDirExists(t, baseDir)
 }
 
+func TestReadOnlyScratchIsCreatedOnlyByAPull(t *testing.T) {
+	CleanupReadOnlyScratch()
+	t.Cleanup(CleanupReadOnlyScratch)
+
+	assert.Nil(t, ReadOnlyScratch(), "no scratch store exists before a pull")
+
+	paths.SetReadOnly(true)
+	t.Cleanup(func() { paths.SetReadOnly(false) })
+
+	scratch, err := ReadOnlyScratchStore()
+	require.NoError(t, err)
+	require.NotNil(t, ReadOnlyScratch())
+	assert.DirExists(t, scratch.baseDir)
+
+	CleanupReadOnlyScratch()
+	assert.Nil(t, ReadOnlyScratch())
+	assert.NoDirExists(t, scratch.baseDir)
+}
+
 func TestStoreReadOnlyServesCachedArtifact(t *testing.T) {
 	baseDir := t.TempDir()
 	writer, err := NewStore(WithBaseDir(baseDir))

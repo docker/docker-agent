@@ -178,6 +178,10 @@ func (a ociSource) read(ctx context.Context) (data []byte, degraded bool, err er
 		degraded = true
 	}
 
+	// The pull may have created the read-only scratch store, so re-read the
+	// store list to serve the freshly pulled copy ahead of a cached tag.
+	stores = readStores(store)
+
 	// Try loading from store.
 	data, err = a.loadArtifactFrom(stores, storeKey)
 	if err == nil {
@@ -194,7 +198,7 @@ func (a ociSource) read(ctx context.Context) (data []byte, degraded bool, err er
 		return nil, false, fmt.Errorf("failed to force re-pull OCI image %s: %w", a.reference, pullErr)
 	}
 
-	data, err = a.loadArtifactFrom(stores, storeKey)
+	data, err = a.loadArtifactFrom(readStores(store), storeKey)
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to load agent from OCI source %s: %w", a.reference, err)
 	}
@@ -204,17 +208,16 @@ func (a ociSource) read(ctx context.Context) (data []byte, degraded bool, err er
 // readStores returns the content stores to consult for artifact data. In
 // read-only mode the temporary store comes first: it holds an artifact pulled
 // from the registry during this run, which must win over an older copy of the
-// tag in the selected store.
+// tag in the selected store. The temporary store is only listed once a pull
+// created it, so a read served from the selected store writes nothing.
 func readStores(store *content.Store) []*content.Store {
 	if !paths.ReadOnly() {
 		return []*content.Store{store}
 	}
-	scratch, err := content.ReadOnlyScratchStore()
-	if err != nil {
-		slog.Debug("No temporary content store for read-only mode", "error", err)
-		return []*content.Store{store}
+	if scratch := content.ReadOnlyScratch(); scratch != nil {
+		return []*content.Store{scratch, store}
 	}
-	return []*content.Store{scratch, store}
+	return []*content.Store{store}
 }
 
 // loadArtifactFrom returns the artifact from the first store that has it. An
