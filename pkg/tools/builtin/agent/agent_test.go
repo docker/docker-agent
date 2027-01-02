@@ -885,3 +885,92 @@ func TestHasActiveTasksCoversAdmissionAndRelease(t *testing.T) {
 	h.releaseAdmission()
 	assert.False(t, h.HasActiveTasks())
 }
+
+type snapshotBlockingRunner struct {
+	subAgentNames []string
+	started       chan struct{}
+	release       chan struct{}
+}
+
+func (b *snapshotBlockingRunner) CurrentAgentSubAgentNames() []string { return b.subAgentNames }
+
+func (b *snapshotBlockingRunner) RunAgent(ctx context.Context, _ RunParams) *RunResult {
+	close(b.started)
+	select {
+	case <-b.release:
+		return &RunResult{Result: "done"}
+	case <-ctx.Done():
+		return &RunResult{}
+	}
+}
+
+func TestHandler_RunningTasks(t *testing.T) {
+	t.Parallel()
+
+	var nilHandler *Handler
+	assert.Nil(t, nilHandler.RunningTasks())
+
+	h := newTestHandler()
+	assert.Empty(t, h.RunningTasks())
+
+	base := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	addTask := func(id, agentName, parentSessID string, start time.Time, status taskStatus) {
+		tk := &task{
+			id:              id,
+			agentName:       agentName,
+			parentSessionID: parentSessID,
+			cancel:          func() {},
+			done:            make(chan struct{}),
+			startTime:       start,
+		}
+		tk.storeStatus(status)
+		h.tasks.Store(id, tk)
+	}
+
+	addTask("task_b", "worker-b", "sess-1", base.Add(5*time.Second), taskRunning)
+	addTask("task_a", "worker-a", "sess-2", base.Add(5*time.Second), taskRunning)
+	addTask("task_early", "researcher", "sess-1", base, taskRunning)
+	addTask("task_done", "worker-c", "sess-1", base.Add(-10*time.Second), taskCompleted)
+	addTask("task_stopped", "worker-d", "sess-1", base.Add(-5*time.Second), taskStopped)
+	addTask("task_failed", "worker-e", "sess-1", base.Add(-2*time.Second), taskFailed)
+
+	assert.Equal(t, []RunningTask{
+		{ID: "task_early", AgentName: "researcher", ParentSessionID: "sess-1", StartTime: base},
+		{ID: "task_a", AgentName: "worker-a", ParentSessionID: "sess-2", StartTime: base.Add(5 * time.Second)},
+		{ID: "task_b", AgentName: "worker-b", ParentSessionID: "sess-1", StartTime: base.Add(5 * time.Second)},
+	}, h.RunningTasks())
+
+	t.Run("HandleRun records parent session ID", func(t *testing.T) {
+		t.Parallel()
+		runner := &snapshotBlockingRunner{
+			subAgentNames: []string{"worker"},
+			started:       make(chan struct{}),
+			release:       make(chan struct{}),
+		}
+		h := newTestHandlerWithRunner(runner)
+		t.Cleanup(h.StopAll)
+
+		sess := session.New()
+		res, err := h.HandleRun(t.Context(), sess, tools.ToolCall{
+			Function: tools.FunctionCall{Arguments: `{"agent":"worker","task":"check logs"}`},
+		})
+		require.NoError(t, err)
+		require.False(t, res.IsError, res.Output)
+
+		select {
+		case <-runner.started:
+		case <-t.Context().Done():
+			t.Fatal("timed out waiting for background agent to start")
+		}
+
+		running := h.RunningTasks()
+		require.Len(t, running, 1)
+		assert.Equal(t, "worker", running[0].AgentName)
+		assert.Equal(t, sess.ID, running[0].ParentSessionID)
+		assert.True(t, strings.HasPrefix(running[0].ID, "agent_task_"))
+
+		close(runner.release)
+		h.wg.Wait()
+		assert.Empty(t, h.RunningTasks())
+	})
+}

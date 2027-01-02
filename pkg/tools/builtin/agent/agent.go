@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -143,8 +144,9 @@ func (s taskStatus) String() string {
 
 // task tracks a single background sub-agent execution.
 type task struct {
-	id        string
-	agentName string
+	id              string
+	agentName       string
+	parentSessionID string
 
 	cancel    context.CancelFunc
 	done      chan struct{} // Closed after execution and cleanup, not when cancellation is requested.
@@ -406,12 +408,18 @@ func (h *Handler) HandleRun(ctx context.Context, sess *session.Session, toolCall
 	// that span ends, while a child-span relationship would not.
 	parentSpanContext := trace.SpanContextFromContext(ctx)
 
+	var parentSessionID string
+	if sess != nil {
+		parentSessionID = sess.ID
+	}
+
 	t := &task{
-		id:        taskID,
-		agentName: params.Agent,
-		cancel:    cancel,
-		done:      make(chan struct{}),
-		startTime: time.Now(),
+		id:              taskID,
+		agentName:       params.Agent,
+		parentSessionID: parentSessionID,
+		cancel:          cancel,
+		done:            make(chan struct{}),
+		startTime:       time.Now(),
 	}
 	t.storeStatus(taskRunning)
 	h.tasks.Store(taskID, t)
@@ -516,6 +524,42 @@ func (h *Handler) HandleRun(ctx context.Context, sess *session.Session, toolCall
 
 	return tools.ResultSuccess(fmt.Sprintf("Background agent task started with ID: %s\nAgent: %s\nTask: %s",
 		taskID, params.Agent, params.Task)), nil
+}
+
+// RunningTask is a read-only snapshot of an active background sub-agent task.
+type RunningTask struct {
+	ID              string
+	AgentName       string
+	ParentSessionID string
+	StartTime       time.Time
+}
+
+// RunningTasks returns a deterministic snapshot of currently running background agent tasks.
+func (h *Handler) RunningTasks() []RunningTask {
+	if h == nil {
+		return nil
+	}
+
+	var running []RunningTask
+	h.tasks.Range(func(_ string, t *task) bool {
+		if t.loadStatus() == taskRunning {
+			running = append(running, RunningTask{
+				ID:              t.id,
+				AgentName:       t.agentName,
+				ParentSessionID: t.parentSessionID,
+				StartTime:       t.startTime,
+			})
+		}
+		return true
+	})
+
+	slices.SortFunc(running, func(a, b RunningTask) int {
+		if c := a.StartTime.Compare(b.StartTime); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+	return running
 }
 
 // HasActiveTasks includes admitted tasks that have not started or finished draining.

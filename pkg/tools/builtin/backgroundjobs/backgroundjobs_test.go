@@ -20,6 +20,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
+	"github.com/docker/docker-agent/pkg/httpclient"
 	"github.com/docker/docker-agent/pkg/safety"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -730,4 +731,62 @@ func TestBackgroundJobViewAndWaitOutputPipeline(t *testing.T) {
 		assert.Contains(t, got, "available in a file:")
 	}
 	assert.Equal(t, payload, job.output.String())
+}
+
+func TestRunningJobs(t *testing.T) {
+	t.Parallel()
+
+	var nilTool *ToolSet
+	assert.Nil(t, nilTool.RunningJobs())
+
+	tool := newTestTool(t)
+	assert.Empty(t, tool.RunningJobs())
+
+	base := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	addJob := func(id, cmd, cwd, sessionID string, start time.Time, status int32) {
+		job := &backgroundJob{
+			id:        id,
+			cmd:       cmd,
+			cwd:       cwd,
+			sessionID: sessionID,
+			output:    &bytes.Buffer{},
+			startTime: start,
+			done:      make(chan struct{}),
+		}
+		job.status.Store(status)
+		tool.handler.jobs.Store(id, job)
+	}
+
+	addJob("job_b", "npm run dev", "/repo", "sess-b", base.Add(10*time.Second), statusRunning)
+	addJob("job_a", "go test ./...", "/repo/pkg", "sess-a", base.Add(10*time.Second), statusRunning)
+	addJob("job_early", "tail -f app.log", ".", "", base, statusRunning)
+	addJob("job_done", "echo ok", ".", "sess-a", base.Add(-10*time.Second), statusCompleted)
+	addJob("job_stopped", "sleep 60", ".", "sess-a", base.Add(-5*time.Second), statusStopped)
+	addJob("job_failed", "false", ".", "sess-a", base.Add(-2*time.Second), statusFailed)
+
+	got := tool.RunningJobs()
+	assert.Equal(t, []RunningJob{
+		{ID: "job_early", Cmd: "tail -f app.log", Cwd: ".", SessionID: "", StartTime: base},
+		{ID: "job_a", Cmd: "go test ./...", Cwd: "/repo/pkg", SessionID: "sess-a", StartTime: base.Add(10 * time.Second)},
+		{ID: "job_b", Cmd: "npm run dev", Cwd: "/repo", SessionID: "sess-b", StartTime: base.Add(10 * time.Second)},
+	}, got)
+
+	t.Run("RunBackgroundJob records session ID from context", func(t *testing.T) {
+		t.Parallel()
+		liveTool := newTestTool(t)
+		t.Cleanup(func() { _ = liveTool.Stop(t.Context()) })
+
+		cmd := "sleep 30"
+		if runtime.GOOS == "windows" {
+			cmd = "ping -n 30 127.0.0.1"
+		}
+		ctx := httpclient.ContextWithSessionID(t.Context(), "sess-live")
+		res, err := liveTool.handler.RunBackgroundJob(ctx, RunBackgroundJobArgs{Cmd: cmd}, nil)
+		require.NoError(t, err)
+		require.False(t, res.IsError, res.Output)
+
+		running := liveTool.RunningJobs()
+		require.Len(t, running, 1)
+		assert.Equal(t, "sess-live", running[0].SessionID)
+	})
 }

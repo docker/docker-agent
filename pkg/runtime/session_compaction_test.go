@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -17,15 +18,21 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/compaction"
+	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/hooks"
+	"github.com/docker/docker-agent/pkg/httpclient"
 	"github.com/docker/docker-agent/pkg/model/provider"
 	providerbase "github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/prompt"
+	"github.com/docker/docker-agent/pkg/runtime/compactor"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
+	agenttool "github.com/docker/docker-agent/pkg/tools/builtin/agent"
+	"github.com/docker/docker-agent/pkg/tools/builtin/backgroundjobs"
 )
 
 // TestSessionGetMessages_WithFirstKeptEntry covers the session-side
@@ -732,5 +739,590 @@ func TestDoCompactStampsMatchingCompactionIDOnItemAndEvent(t *testing.T) {
 		}
 		assert.False(t, gotSummary, "failed persistence must not emit SessionSummaryEvent")
 		assert.True(t, gotFailed)
+	})
+}
+
+type blockingAgentRunner struct {
+	subAgents []string
+	started   chan string
+	release   chan struct{}
+}
+
+func (r *blockingAgentRunner) CurrentAgentSubAgentNames() []string { return r.subAgents }
+
+func (r *blockingAgentRunner) RunAgent(ctx context.Context, params agenttool.RunParams) *agenttool.RunResult {
+	r.started <- params.AgentName
+	select {
+	case <-r.release:
+		return &agenttool.RunResult{Result: "done"}
+	case <-ctx.Done():
+		return &agenttool.RunResult{}
+	}
+}
+
+func TestApplyResult_PreservesActiveBackgroundWork(t *testing.T) {
+	t.Parallel()
+
+	fixedNow := time.Date(2026, 4, 1, 12, 5, 0, 0, time.UTC)
+
+	t.Run("no active background work leaves summary unchanged", func(t *testing.T) {
+		t.Parallel()
+		root := agent.New("root", "test", agent.WithModel(&queueProvider{id: "test/mock-model"}))
+		store := session.NewInMemorySessionStore()
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
+			WithSessionStore(store),
+			WithClock(func() time.Time { return fixedNow }),
+		)
+		require.NoError(t, err)
+
+		sess := session.New()
+		require.NoError(t, store.AddSession(t.Context(), sess))
+
+		events := make(chan Event, 8)
+		outcome := rt.compaction.applyResult(t.Context(), sess, root, &compactor.Result{
+			Summary:     "Original summary.",
+			InputTokens: 50,
+		}, compactionReasonManual, NewChannelSink(events))
+		close(events)
+
+		require.Equal(t, CompactionOutcomeApplied, outcome)
+		require.Len(t, sess.Messages, 1)
+		assert.Equal(t, "Original summary.", sess.Messages[0].Summary)
+		assert.Equal(t, int64(50), sess.InputTokens)
+
+		var summaryEv *SessionSummaryEvent
+		for ev := range events {
+			if e, ok := ev.(*SessionSummaryEvent); ok {
+				summaryEv = e
+			}
+		}
+		require.NotNil(t, summaryEv)
+		assert.Equal(t, "Original summary.", summaryEv.Summary)
+	})
+
+	t.Run("appends running jobs and subagents with IDs and tool hints without leaking raw commands", func(t *testing.T) {
+		t.Parallel()
+		root := agent.New("root", "test", agent.WithModel(&queueProvider{id: "test/mock-model"}))
+		store := session.NewInMemorySessionStore()
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
+			WithSessionStore(store),
+			WithClock(func() time.Time { return fixedNow }),
+		)
+		require.NoError(t, err)
+
+		rt.compaction.deps.activeBackgroundWork = func(*session.Session, *agent.Agent) ([]activeBackgroundJob, []agenttool.RunningTask) {
+			return []activeBackgroundJob{
+				{job: backgroundjobs.RunningJob{ID: "job_1", Cmd: "curl -H 'Authorization: Bearer secret-token' https://example.com", StartTime: fixedNow.Add(-45 * time.Second)}},
+				{job: backgroundjobs.RunningJob{ID: "job_2", Cmd: "export API_KEY=topsecret && sleep 30", StartTime: fixedNow.Add(-12 * time.Second)}},
+			}, []agenttool.RunningTask{
+				{ID: "agent_task_1", AgentName: "researcher", StartTime: fixedNow.Add(-90 * time.Second)},
+			}
+		}
+
+		sess := session.New()
+		require.NoError(t, store.AddSession(t.Context(), sess))
+
+		events := make(chan Event, 8)
+		res := &compactor.Result{
+			Summary:     "Original summary.",
+			InputTokens: 50,
+		}
+		outcome := rt.compaction.applyResult(t.Context(), sess, root, res, compactionReasonManual, NewChannelSink(events))
+		close(events)
+
+		require.Equal(t, CompactionOutcomeApplied, outcome)
+		assert.Equal(t, "Original summary.", res.Summary, "applyResult must not mutate caller result")
+		require.Len(t, sess.Messages, 1)
+
+		got := sess.Messages[0].Summary
+		assert.True(t, strings.HasPrefix(got, "Original summary.\n\n## Active Background Work\n"))
+		assert.Contains(t, got, "view_background_job")
+		assert.Contains(t, got, "wait_background_job")
+		assert.Contains(t, got, "- `job_1` (running for 45s)")
+		assert.Contains(t, got, "- `job_2` (running for 12s)")
+		assert.NotContains(t, got, "secret-token", "raw command text must not be restored into compaction summaries")
+		assert.NotContains(t, got, "topsecret", "raw command text must not be restored into compaction summaries")
+		assert.Contains(t, got, "view_background_agent")
+		assert.Contains(t, got, "wait_background_agents")
+		assert.Contains(t, got, "- `agent_task_1`: agent `researcher` (running for 1m30s)")
+		assert.Greater(t, sess.InputTokens, int64(50))
+
+		var summaryEv *SessionSummaryEvent
+		for ev := range events {
+			if e, ok := ev.(*SessionSummaryEvent); ok {
+				summaryEv = e
+			}
+		}
+		require.NotNil(t, summaryEv)
+		assert.Equal(t, got, summaryEv.Summary)
+	})
+
+	t.Run("discovers wrapped backgroundjobs toolset and filters subagents by session", func(t *testing.T) {
+		t.Parallel()
+		bgTool := backgroundjobs.New(nil, &config.RuntimeConfig{Config: config.Config{WorkingDir: t.TempDir()}})
+		t.Cleanup(func() { _ = bgTool.Stop(t.Context()) })
+
+		wrappedBG := tools.NewStartable(tools.WithName(bgTool, "background_jobs"))
+		root := agent.New("root", "test", agent.WithModel(&queueProvider{id: "test/mock-model"}), agent.WithToolSets(wrappedBG))
+
+		agentRunner := &blockingAgentRunner{
+			subAgents: []string{"worker-own", "worker-other"},
+			started:   make(chan string, 2),
+			release:   make(chan struct{}),
+		}
+		bgAgents := agenttool.NewHandler(agentRunner)
+		t.Cleanup(bgAgents.StopAll)
+
+		store := session.NewInMemorySessionStore()
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
+			WithSessionStore(store),
+		)
+		require.NoError(t, err)
+		rt.delegation.bgAgents = bgAgents
+
+		sess := session.New()
+		otherSess := session.New()
+		require.NoError(t, store.AddSession(t.Context(), sess))
+
+		// Start a real short-lived background job owned by sess.
+		allTools, err := bgTool.Tools(t.Context())
+		require.NoError(t, err)
+		var runJob tools.Tool
+		for _, tl := range allTools {
+			if tl.Name == backgroundjobs.ToolNameRunBackgroundJob {
+				runJob = tl
+				break
+			}
+		}
+		cmd := "sleep 30"
+		if runtime.GOOS == "windows" {
+			cmd = "ping -n 30 127.0.0.1"
+		}
+		runRes, err := runJob.Handler(httpclient.ContextWithSessionID(t.Context(), sess.ID), tools.ToolCall{
+			Function: tools.FunctionCall{Arguments: `{"cmd":"` + cmd + `"}`},
+		}, nil)
+		require.NoError(t, err)
+		require.False(t, runRes.IsError, runRes.Output)
+		runningJobs := bgTool.RunningJobs()
+		require.Len(t, runningJobs, 1)
+
+		for _, tc := range []struct {
+			sess  *session.Session
+			agent string
+		}{
+			{sess: sess, agent: "worker-own"},
+			{sess: otherSess, agent: "worker-other"},
+		} {
+			res, err := bgAgents.HandleRun(t.Context(), tc.sess, tools.ToolCall{
+				Function: tools.FunctionCall{Arguments: `{"agent":"` + tc.agent + `","task":"work"}`},
+			})
+			require.NoError(t, err)
+			require.False(t, res.IsError, res.Output)
+			select {
+			case <-agentRunner.started:
+			case <-t.Context().Done():
+				t.Fatal("timed out waiting for background agent to start")
+			}
+		}
+
+		// First assert discovery when only the wrapped toolset is attached (no ExtraToolSets).
+		events := make(chan Event, 8)
+		outcome := rt.compaction.applyResult(t.Context(), sess, root, &compactor.Result{
+			Summary:     "Compacted.",
+			InputTokens: 20,
+		}, compactionReasonManual, NewChannelSink(events))
+		close(events)
+
+		require.Equal(t, CompactionOutcomeApplied, outcome)
+		require.Len(t, sess.Messages, 1)
+		got := sess.Messages[0].Summary
+		assert.Equal(t, 1, strings.Count(got, runningJobs[0].ID))
+		assert.Contains(t, got, "worker-own")
+		assert.NotContains(t, got, "worker-other")
+
+		// Now also attach the raw toolset to ExtraToolSets and verify deduplication.
+		sess.ExtraToolSets = []tools.ToolSet{bgTool}
+		eventsDedup := make(chan Event, 8)
+		outcomeDedup := rt.compaction.applyResult(t.Context(), sess, root, &compactor.Result{
+			Summary:     "Deduped.",
+			InputTokens: 20,
+		}, compactionReasonManual, NewChannelSink(eventsDedup))
+		close(eventsDedup)
+
+		require.Equal(t, CompactionOutcomeApplied, outcomeDedup)
+		require.Len(t, sess.Messages, 2)
+		assert.Equal(t, 1, strings.Count(sess.Messages[1].Summary, runningJobs[0].ID))
+
+		// Once background work finishes, a subsequent compaction adds nothing.
+		require.NoError(t, bgTool.Stop(t.Context()))
+		close(agentRunner.release)
+		bgAgents.StopAll()
+
+		events2 := make(chan Event, 8)
+		outcome2 := rt.compaction.applyResult(t.Context(), sess, root, &compactor.Result{
+			Summary:     "Clean compaction.",
+			InputTokens: 20,
+		}, compactionReasonManual, NewChannelSink(events2))
+		close(events2)
+
+		require.Equal(t, CompactionOutcomeApplied, outcome2)
+		require.Len(t, sess.Messages, 3)
+		assert.Equal(t, "Clean compaction.", sess.Messages[2].Summary)
+	})
+
+	t.Run("shared backgroundjobs toolset scopes jobs to compacting session and excludes unowned jobs", func(t *testing.T) {
+		t.Parallel()
+		bgTool := backgroundjobs.New(nil, &config.RuntimeConfig{Config: config.Config{WorkingDir: t.TempDir()}})
+		t.Cleanup(func() { _ = bgTool.Stop(t.Context()) })
+
+		root := agent.New("root", "test", agent.WithModel(&queueProvider{id: "test/mock-model"}), agent.WithToolSets(bgTool))
+		sharedTeam := team.New(team.WithAgents(root))
+
+		storeA := session.NewInMemorySessionStore()
+		rtA, err := NewLocalRuntime(t.Context(), sharedTeam, WithSessionStore(storeA))
+		require.NoError(t, err)
+		storeB := session.NewInMemorySessionStore()
+		rtB, err := NewLocalRuntime(t.Context(), sharedTeam, WithSessionStore(storeB))
+		require.NoError(t, err)
+
+		sessA := session.New()
+		sessB := session.New()
+		require.NoError(t, storeA.AddSession(t.Context(), sessA))
+		require.NoError(t, storeB.AddSession(t.Context(), sessB))
+
+		allTools, err := bgTool.Tools(t.Context())
+		require.NoError(t, err)
+		var runJob tools.Tool
+		for _, tl := range allTools {
+			if tl.Name == backgroundjobs.ToolNameRunBackgroundJob {
+				runJob = tl
+				break
+			}
+		}
+
+		sleepCmd := func(tag string) string {
+			if runtime.GOOS == "windows" {
+				return "echo " + tag + " && ping -n 30 127.0.0.1"
+			}
+			return "echo " + tag + " && sleep 30"
+		}
+		startJob := func(ctx context.Context, tag string) {
+			res, err := runJob.Handler(ctx, tools.ToolCall{
+				Function: tools.FunctionCall{Arguments: `{"cmd":"` + sleepCmd(tag) + `"}`},
+			}, nil)
+			require.NoError(t, err)
+			require.False(t, res.IsError, res.Output)
+		}
+
+		startJob(httpclient.ContextWithSessionID(t.Context(), sessA.ID), "job-for-A")
+		startJob(httpclient.ContextWithSessionID(t.Context(), sessB.ID), "job-for-B")
+		startJob(t.Context(), "job-unowned")
+		running := bgTool.RunningJobs()
+		require.Len(t, running, 3)
+
+		var jobAID, jobBID, unownedID string
+		for _, j := range running {
+			switch j.SessionID {
+			case sessA.ID:
+				jobAID = j.ID
+			case sessB.ID:
+				jobBID = j.ID
+			case "":
+				unownedID = j.ID
+			}
+		}
+		require.NotEmpty(t, jobAID)
+		require.NotEmpty(t, jobBID)
+		require.NotEmpty(t, unownedID)
+
+		eventsA := make(chan Event, 8)
+		require.Equal(t, CompactionOutcomeApplied, rtA.compaction.applyResult(t.Context(), sessA, root, &compactor.Result{
+			Summary:     "Summary A.",
+			InputTokens: 10,
+		}, compactionReasonManual, NewChannelSink(eventsA)))
+		close(eventsA)
+		require.Len(t, sessA.Messages, 1)
+		assert.Contains(t, sessA.Messages[0].Summary, jobAID)
+		assert.NotContains(t, sessA.Messages[0].Summary, jobBID)
+		assert.NotContains(t, sessA.Messages[0].Summary, unownedID)
+		assert.NotContains(t, sessA.Messages[0].Summary, "job-for-A")
+
+		eventsB := make(chan Event, 8)
+		require.Equal(t, CompactionOutcomeApplied, rtB.compaction.applyResult(t.Context(), sessB, root, &compactor.Result{
+			Summary:     "Summary B.",
+			InputTokens: 10,
+		}, compactionReasonManual, NewChannelSink(eventsB)))
+		close(eventsB)
+		require.Len(t, sessB.Messages, 1)
+		assert.Contains(t, sessB.Messages[0].Summary, jobBID)
+		assert.NotContains(t, sessB.Messages[0].Summary, jobAID)
+		assert.NotContains(t, sessB.Messages[0].Summary, unownedID)
+		assert.NotContains(t, sessB.Messages[0].Summary, "job-for-B")
+	})
+
+	t.Run("retains pre-handoff jobs owned by another agent and only recommends handing back when reachable", func(t *testing.T) {
+		t.Parallel()
+		bgToolA := backgroundjobs.New(nil, &config.RuntimeConfig{Config: config.Config{WorkingDir: t.TempDir()}})
+		t.Cleanup(func() { _ = bgToolA.Stop(t.Context()) })
+		bgToolB := backgroundjobs.New(nil, &config.RuntimeConfig{Config: config.Config{WorkingDir: t.TempDir()}})
+		t.Cleanup(func() { _ = bgToolB.Stop(t.Context()) })
+
+		agentB := agent.New("reviewer", "test", agent.WithModel(&queueProvider{id: "test/mock-model"}), agent.WithToolSets(bgToolB))
+		agentA := agent.New("builder", "test", agent.WithModel(&queueProvider{id: "test/mock-model"}), agent.WithToolSets(bgToolA), agent.WithHandoffs(agentB))
+
+		store := session.NewInMemorySessionStore()
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(agentA, agentB)),
+			WithSessionStore(store),
+		)
+		require.NoError(t, err)
+
+		sess := session.New()
+		require.NoError(t, store.AddSession(t.Context(), sess))
+
+		startJobOn := func(ts *backgroundjobs.ToolSet, tag string) {
+			allTools, err := ts.Tools(t.Context())
+			require.NoError(t, err)
+			var runJob tools.Tool
+			for _, tl := range allTools {
+				if tl.Name == backgroundjobs.ToolNameRunBackgroundJob {
+					runJob = tl
+					break
+				}
+			}
+			cmd := "echo " + tag + " && sleep 30"
+			if runtime.GOOS == "windows" {
+				cmd = "echo " + tag + " && ping -n 30 127.0.0.1"
+			}
+			res, err := runJob.Handler(httpclient.ContextWithSessionID(t.Context(), sess.ID), tools.ToolCall{
+				Function: tools.FunctionCall{Arguments: `{"cmd":"` + cmd + `"}`},
+			}, nil)
+			require.NoError(t, err)
+			require.False(t, res.IsError, res.Output)
+		}
+
+		// One-way handoff (builder -> reviewer): reviewer cannot hand back to builder.
+		startJobOn(bgToolA, "pre-handoff-secret")
+		builderJobs := bgToolA.RunningJobs()
+		require.Len(t, builderJobs, 1)
+
+		events := make(chan Event, 8)
+		require.Equal(t, CompactionOutcomeApplied, rt.compaction.applyResult(t.Context(), sess, agentB, &compactor.Result{
+			Summary:     "After one-way handoff.",
+			InputTokens: 10,
+		}, compactionReasonManual, NewChannelSink(events)))
+		close(events)
+
+		require.Len(t, sess.Messages, 1)
+		got := sess.Messages[0].Summary
+		assert.Contains(t, got, builderJobs[0].ID)
+		assert.Contains(t, got, "owner agent `builder`")
+		assert.NotContains(t, got, "pre-handoff-secret", "raw command text must not be restored into compaction summaries")
+		assert.NotContains(t, got, "hand back", "must not recommend handing back when no return route is configured")
+		assert.NotContains(t, got, "view_background_job", "must not imply receiving agent's own tools can access another agent's job")
+		assert.NotContains(t, got, "wait_background_job")
+
+		// When reviewer also starts its own job, both subsections appear.
+		startJobOn(bgToolB, "post-handoff-check")
+		reviewerJobs := bgToolB.RunningJobs()
+		require.Len(t, reviewerJobs, 1)
+
+		events2 := make(chan Event, 8)
+		require.Equal(t, CompactionOutcomeApplied, rt.compaction.applyResult(t.Context(), sess, agentB, &compactor.Result{
+			Summary:     "With both.",
+			InputTokens: 10,
+		}, compactionReasonManual, NewChannelSink(events2)))
+		close(events2)
+
+		require.Len(t, sess.Messages, 2)
+		gotBoth := sess.Messages[1].Summary
+		assert.Contains(t, gotBoth, "view_background_job")
+		assert.Contains(t, gotBoth, reviewerJobs[0].ID)
+		assert.Contains(t, gotBoth, builderJobs[0].ID)
+		assert.Contains(t, gotBoth, "owner agent `builder`")
+		assert.NotContains(t, gotBoth, "hand back")
+		assert.NotContains(t, gotBoth, "post-handoff-check")
+
+		// Two-way handoff (reviewer -> builder configured): hand-back guidance is included.
+		agentBWithReturn := agent.New("reviewer", "test", agent.WithModel(&queueProvider{id: "test/mock-model"}), agent.WithToolSets(bgToolB), agent.WithHandoffs(agentA))
+		rtTwoWay, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(agentA, agentBWithReturn)),
+			WithSessionStore(store),
+		)
+		require.NoError(t, err)
+
+		events3 := make(chan Event, 8)
+		require.Equal(t, CompactionOutcomeApplied, rtTwoWay.compaction.applyResult(t.Context(), sess, agentBWithReturn, &compactor.Result{
+			Summary:     "After two-way handoff.",
+			InputTokens: 10,
+		}, compactionReasonManual, NewChannelSink(events3)))
+		close(events3)
+
+		require.Len(t, sess.Messages, 3)
+		gotTwoWay := sess.Messages[2].Summary
+		assert.Contains(t, gotTwoWay, builderJobs[0].ID)
+		assert.Contains(t, gotTwoWay, "owner agent `builder`; hand back to `builder` to inspect or wait")
+		assert.NotContains(t, gotTwoWay, "pre-handoff-secret")
+	})
+
+	t.Run("preserves before_compaction hook-supplied summary verbatim even when background work is active", func(t *testing.T) {
+		t.Parallel()
+		const hookSummary = "Exact hook-supplied summary."
+		bgTool := backgroundjobs.New(nil, &config.RuntimeConfig{Config: config.Config{WorkingDir: t.TempDir()}})
+		t.Cleanup(func() { _ = bgTool.Stop(t.Context()) })
+
+		var hookCfg *latest.HooksConfig
+		if runtime.GOOS != "windows" {
+			jsonOutput := `{"hook_specific_output":{"hook_event_name":"before_compaction","summary":"` + hookSummary + `"}}`
+			hookCfg = &latest.HooksConfig{
+				BeforeCompaction: []latest.HookDefinition{
+					{Type: "command", Command: "echo '" + jsonOutput + "'", Timeout: 5},
+				},
+			}
+		}
+
+		root := agent.New("root", "test",
+			agent.WithModel(&queueProvider{id: "test/mock-model"}),
+			agent.WithToolSets(bgTool),
+			agent.WithHooks(hookCfg),
+		)
+		store := session.NewInMemorySessionStore()
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
+			WithSessionStore(store),
+			WithModelStore(mockModelStoreWithLimit{limit: 100_000}),
+		)
+		require.NoError(t, err)
+
+		sess := session.New(session.WithMessages([]session.Item{
+			session.NewMessageItem(session.UserMessage("hi")),
+		}))
+		require.NoError(t, store.AddSession(t.Context(), sess))
+
+		allTools, err := bgTool.Tools(t.Context())
+		require.NoError(t, err)
+		var runJob tools.Tool
+		for _, tl := range allTools {
+			if tl.Name == backgroundjobs.ToolNameRunBackgroundJob {
+				runJob = tl
+				break
+			}
+		}
+		cmd := "sleep 30"
+		if runtime.GOOS == "windows" {
+			cmd = "ping -n 30 127.0.0.1"
+		}
+		res, err := runJob.Handler(httpclient.ContextWithSessionID(t.Context(), sess.ID), tools.ToolCall{
+			Function: tools.FunctionCall{Arguments: `{"cmd":"` + cmd + `"}`},
+		}, nil)
+		require.NoError(t, err)
+		require.False(t, res.IsError, res.Output)
+		require.Len(t, bgTool.RunningJobs(), 1)
+
+		// Verify summaryFromHook -> applyResult preserves verbatim text on all platforms.
+		hookResult := summaryFromHook(sess, root, &hooks.Result{Allowed: true, Summary: hookSummary}, 100_000, 0, compaction.Estimator{})
+		require.NotNil(t, hookResult)
+		require.True(t, hookResult.Verbatim)
+
+		events := make(chan Event, 16)
+		require.Equal(t, CompactionOutcomeApplied, rt.compaction.applyResult(t.Context(), sess, root, hookResult, compactionReasonManual, NewChannelSink(events)))
+		close(events)
+
+		require.Len(t, sess.Messages, 2)
+		assert.Equal(t, hookSummary, sess.Messages[1].Summary)
+
+		var summaryEv *SessionSummaryEvent
+		for ev := range events {
+			if e, ok := ev.(*SessionSummaryEvent); ok {
+				summaryEv = e
+			}
+		}
+		require.NotNil(t, summaryEv)
+		assert.Equal(t, hookSummary, summaryEv.Summary)
+
+		// Also exercise the full before_compaction hook pipeline on POSIX platforms.
+		if runtime.GOOS != "windows" {
+			eventsHook := make(chan Event, 16)
+			require.NoError(t, rt.compaction.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(eventsHook)))
+			close(eventsHook)
+
+			require.Len(t, sess.Messages, 3)
+			assert.Equal(t, hookSummary, sess.Messages[2].Summary)
+
+			var hookSummaryEv *SessionSummaryEvent
+			for ev := range eventsHook {
+				if e, ok := ev.(*SessionSummaryEvent); ok {
+					hookSummaryEv = e
+				}
+			}
+			require.NotNil(t, hookSummaryEv)
+			assert.Equal(t, hookSummary, hookSummaryEv.Summary)
+		}
+	})
+
+	t.Run("native compaction falls back to readable text only when background work is active", func(t *testing.T) {
+		t.Parallel()
+		root := agent.New("root", "test", agent.WithModel(&queueProvider{id: "test/mock-model"}))
+		store := session.NewInMemorySessionStore()
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
+			WithSessionStore(store),
+			WithClock(func() time.Time { return fixedNow }),
+		)
+		require.NoError(t, err)
+
+		nativeCompaction := &chat.CompactionResult{
+			Provider: "anthropic",
+			Summary:  "Native summary.",
+			Block:    json.RawMessage(`{"type":"compaction","content":"opaque"}`),
+		}
+
+		// Without active background work: opaque compaction block stays replayable.
+		sessClean := session.New()
+		require.NoError(t, store.AddSession(t.Context(), sessClean))
+		eventsClean := make(chan Event, 8)
+		outcome := rt.compaction.applyResult(t.Context(), sessClean, root, &compactor.Result{
+			Summary:     "Native summary.",
+			InputTokens: 30,
+			Compaction:  nativeCompaction,
+		}, compactionReasonManual, NewChannelSink(eventsClean))
+		close(eventsClean)
+		require.Equal(t, CompactionOutcomeApplied, outcome)
+
+		cleanMsgs := prompt.Messages(sessClean, root)
+		var cleanSummaryMsg *chat.Message
+		for i := range cleanMsgs {
+			if cleanMsgs[i].Role == chat.MessageRoleUser {
+				cleanSummaryMsg = &cleanMsgs[i]
+				break
+			}
+		}
+		require.NotNil(t, cleanSummaryMsg)
+		assert.NotNil(t, cleanSummaryMsg.ReplayableCompaction("anthropic"))
+
+		// With active background work: summary includes the block and ReplayableCompaction returns nil.
+		rt.compaction.deps.activeBackgroundWork = func(*session.Session, *agent.Agent) ([]activeBackgroundJob, []agenttool.RunningTask) {
+			return []activeBackgroundJob{
+				{job: backgroundjobs.RunningJob{ID: "job_live", Cmd: "make watch", StartTime: fixedNow.Add(-10 * time.Second)}},
+			}, nil
+		}
+		sessActive := session.New()
+		require.NoError(t, store.AddSession(t.Context(), sessActive))
+		eventsActive := make(chan Event, 8)
+		outcome = rt.compaction.applyResult(t.Context(), sessActive, root, &compactor.Result{
+			Summary:     "Native summary.",
+			InputTokens: 30,
+			Compaction:  nativeCompaction,
+		}, compactionReasonManual, NewChannelSink(eventsActive))
+		close(eventsActive)
+		require.Equal(t, CompactionOutcomeApplied, outcome)
+
+		activeMsgs := prompt.Messages(sessActive, root)
+		var activeSummaryMsg *chat.Message
+		for i := range activeMsgs {
+			if activeMsgs[i].Role == chat.MessageRoleUser {
+				activeSummaryMsg = &activeMsgs[i]
+				break
+			}
+		}
+		require.NotNil(t, activeSummaryMsg)
+		assert.Contains(t, activeSummaryMsg.Content, "job_live")
+		assert.Nil(t, activeSummaryMsg.ReplayableCompaction("anthropic"))
 	})
 }

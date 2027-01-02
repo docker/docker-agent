@@ -121,6 +121,9 @@ type Result struct {
 	// parent session after compaction. The runtime assigns it to
 	// sess.InputTokens; sess.OutputTokens is reset to 0.
 	InputTokens int64
+	// Verbatim marks summaries supplied by a before_compaction hook that the
+	// runtime must persist and emit byte-for-byte without appending notes.
+	Verbatim bool
 	// Compaction is the provider-native payload behind Summary (nil for
 	// the LLM and hook strategies). The runtime persists it on the
 	// summary item so the producing provider can replay it.
