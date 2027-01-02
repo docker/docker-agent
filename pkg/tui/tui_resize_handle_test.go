@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	agentruntime "github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/testutil"
 	"github.com/docker/docker-agent/pkg/tui/animation"
 	"github.com/docker/docker-agent/pkg/tui/dialog"
 	"github.com/docker/docker-agent/pkg/tui/internal/resizegrip"
@@ -185,8 +186,7 @@ func TestHistorySuggestionFollowsComposerResize(t *testing.T) {
 func sidebarResizeTestRoot(t *testing.T, position messages.SidebarPosition) (*appModel, int) {
 	t.Helper()
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	testutil.SetHome(t, home)
 	scheduler := &rootImmediateScheduler{now: time.Unix(1, 0)}
 	ar := animation.NewRuntimeWithScheduler(scheduler)
 	m, _, _ := harnessRoot(t, 160, 40, ar)

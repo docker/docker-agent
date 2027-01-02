@@ -159,6 +159,9 @@ func (a urlSource) storeEncryptedConfig(ctx context.Context, enc, encPath string
 	if a.encryptedConfig != nil {
 		a.encryptedConfig.Store(&enc)
 	}
+	if paths.ReadOnly() {
+		return
+	}
 	// Ensure the cache directory exists: captureEncryptedConfigFromEnvelope may run before
 	// the YAML-caching block that creates it (e.g. this fetch returns early).
 	if err := os.MkdirAll(filepath.Dir(encPath), 0o700); err != nil {
@@ -470,19 +473,21 @@ func (a urlSource) read(ctx context.Context, cacheDir, cachePath, etagPath, encP
 	data = a.captureEncryptedConfigFromBody(ctx, data, encPath)
 
 	// Cache the response
-	if err := os.MkdirAll(cacheDir, 0o700); err == nil {
-		if err := os.WriteFile(cachePath, data, 0o600); err != nil {
-			slog.DebugContext(ctx, "Failed to cache URL content", "url", a.url, "error", err)
-		}
-
-		// Save ETag if present
-		if etag := resp.Header.Get("ETag"); etag != "" {
-			if err := os.WriteFile(etagPath, []byte(etag), 0o600); err != nil {
-				slog.DebugContext(ctx, "Failed to cache ETag", "url", a.url, "error", err)
+	if !paths.ReadOnly() {
+		if err := os.MkdirAll(cacheDir, 0o700); err == nil {
+			if err := os.WriteFile(cachePath, data, 0o600); err != nil {
+				slog.DebugContext(ctx, "Failed to cache URL content", "url", a.url, "error", err)
 			}
-		} else {
-			// Remove stale ETag file if server no longer provides ETag
-			_ = os.Remove(etagPath)
+
+			// Save ETag if present
+			if etag := resp.Header.Get("ETag"); etag != "" {
+				if err := os.WriteFile(etagPath, []byte(etag), 0o600); err != nil {
+					slog.DebugContext(ctx, "Failed to cache ETag", "url", a.url, "error", err)
+				}
+			} else {
+				// Remove stale ETag file if server no longer provides ETag
+				_ = os.Remove(etagPath)
+			}
 		}
 	}
 

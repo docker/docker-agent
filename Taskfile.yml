@@ -345,7 +345,7 @@ tasks:
     cmds:
       - go test -mod=readonly -modfile=bin/wasm-small/small.mod github.com/anthropics/anthropic-sdk-go/internal/apijson github.com/anthropics/anthropic-sdk-go/packages/param github.com/openai/openai-go/v3/internal/apijson github.com/openai/openai-go/v3/packages/param github.com/pb33f/ordered-map/v2
       - go test -mod=readonly -modfile=bin/wasm-small/small.mod -run '^Test(ChatCompletionParamsPreserveUnknown|DecisionInputMessagesWithoutType|ParamUnionListRoot|StandaloneParamUnion)' github.com/openai/openai-go/v3
-      - GOOS=js GOARCH=wasm go test -mod=readonly -modfile=bin/wasm-small/small.mod -tags {{.WASM_SMALL_TAGS}} -run '^Test(SmallProfile|DemoProviders)' -exec="{{.WASM_EXEC}}" ./cmd/wasm
+      - GOOS=js GOARCH=wasm go test -mod=readonly -modfile=bin/wasm-small/small.mod -tags {{.WASM_SMALL_TAGS}} -run '^Test(SmallProfile|DemoProviders)' -exec="{{.WASM_EXEC}}" ./cmd/wasm ./pkg/paths
 
   test-wasm-bridge:
     desc: Build WASM variants and test their JavaScript API under Node
@@ -385,7 +385,7 @@ tasks:
       - GOOS=js GOARCH=wasm go test -c -o /dev/null pkg/model/provider/factory_js_openai_vendor_test.go
       - GOOS=js GOARCH=wasm go test -c -o /dev/null -tags docker_agent_wasm_rag ./cmd/wasm
       - GOOS=js GOARCH=wasm go test -c -o /dev/null -tags docker_agent_wasm_cloud ./cmd/wasm ./pkg/model/provider/bedrock ./pkg/model/provider/gemini ./pkg/model/provider/anthropic/vertex ./pkg/model/provider/vertexai
-      - GOOS=js GOARCH=wasm go test -c -o /dev/null -mod=readonly -modfile=bin/wasm-small/small.mod -tags {{.WASM_SMALL_TAGS}} ./cmd/wasm
+      - GOOS=js GOARCH=wasm go test -c -o /dev/null -mod=readonly -modfile=bin/wasm-small/small.mod -tags {{.WASM_SMALL_TAGS}} ./cmd/wasm ./pkg/paths
       - go test -c -o /dev/null -mod=readonly -modfile=bin/wasm-small/small.mod github.com/anthropics/anthropic-sdk-go/internal/apijson github.com/anthropics/anthropic-sdk-go/packages/param github.com/openai/openai-go/v3/internal/apijson github.com/openai/openai-go/v3/packages/param github.com/pb33f/ordered-map/v2 github.com/openai/openai-go/v3
 
   warm-wasm-bridge-cache:

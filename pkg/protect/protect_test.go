@@ -20,6 +20,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/ssh"
+
+	"github.com/docker/docker-agent/pkg/testutil"
 )
 
 const (
@@ -609,7 +611,7 @@ func TestLoadKey(t *testing.T) {
 
 func TestResolveKey(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	testutil.SetHome(t, home)
 	path := filepath.Join(home, "key")
 	require.NoError(t, os.WriteFile(path, []byte(secret), 0o600))
 

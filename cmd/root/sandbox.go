@@ -128,9 +128,9 @@ func runInSandbox(ctx context.Context, cmd *cobra.Command, args []string, runCon
 	if err != nil {
 		return fmt.Errorf("loading user config: %w", err)
 	}
-	configDir, err := sandbox.CanonicalPath(paths.GetConfigDir())
+	configDir, err := sandboxConfigMountDir()
 	if err != nil {
-		return fmt.Errorf("resolving config directory: %w", err)
+		return err
 	}
 
 	// When the gateway is a Docker one, authenticate its requests via the
@@ -683,6 +683,34 @@ func sandboxTTY(cmd *cobra.Command) bool {
 	headless, _ := cmd.Flags().GetBool("exec")
 	jsonOutput, _ := cmd.Flags().GetBool("json")
 	return !headless && !jsonOutput && isatty.IsTerminal(os.Stdin.Fd()) && isatty.IsTerminal(os.Stdout.Fd())
+}
+
+// sandboxConfigMountDir returns the config directory to mount into the sandbox.
+// The sandboxed agent can read that mount, so it refuses a config root that
+// would expose another state root: the data root holds sessions and the cache
+// root holds the Docker Hub bearer token.
+func sandboxConfigMountDir() (string, error) {
+	configDir, err := sandbox.CanonicalPath(paths.GetConfigDir())
+	if err != nil {
+		return "", fmt.Errorf("resolving config directory: %w", err)
+	}
+	for _, root := range []struct {
+		name   string
+		dir    func() string
+		advice string
+	}{
+		{name: "data", dir: paths.GetDataDir, advice: "--config-dir and --data-dir"},
+		{name: "cache", dir: paths.GetCacheDir, advice: "--config-dir and --cache-dir"},
+	} {
+		dir, err := sandbox.CanonicalPath(root.dir())
+		if err != nil {
+			return "", fmt.Errorf("resolving %s directory: %w", root.name, err)
+		}
+		if rel, err := filepath.Rel(configDir, dir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+			return "", fmt.Errorf("sandbox config directory %s would expose the %s directory %s; set %s to separate directories", configDir, root.name, dir, root.advice)
+		}
+	}
+	return configDir, nil
 }
 
 // State outside the writable workspace must not silently select a different DB.

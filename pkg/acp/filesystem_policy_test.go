@@ -20,6 +20,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/testutil"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/filesystem"
 )
@@ -454,11 +455,7 @@ func TestFilesystemPolicyAllowsUnignoredPaths(t *testing.T) {
 
 func TestFilesystemPolicyExpandsHomeDirectory(t *testing.T) {
 	wd := t.TempDir()
-	if runtime.GOOS == "windows" {
-		t.Setenv("USERPROFILE", wd)
-	} else {
-		t.Setenv("HOME", wd)
-	}
+	testutil.SetHome(t, wd)
 	fs, ctx, peer := newPolicyFileFixture(t, wd, latest.Toolset{AllowList: []string{"~"}})
 	result := callPolicyFileTool(t, ctx, fs, filesystem.ToolNameReadFile, "~/file.txt")
 	require.False(t, result.IsError, result.Output)

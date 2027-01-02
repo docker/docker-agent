@@ -63,6 +63,11 @@ func load(credHash string) (string, bool) {
 
 // store publishes a minted token for other processes to reuse.
 func store(credHash, token string) {
+	// A read-only run must not write to the selected cache root; other
+	// processes still find any token cached there earlier.
+	if paths.ReadOnly() {
+		return
+	}
 	data, err := json.Marshal(cacheEntry{Credentials: credHash, Token: token})
 	if err != nil {
 		return
@@ -83,6 +88,9 @@ func store(credHash, token string) {
 // forget removes the shared token, so no process keeps using one that this one
 // found to be unusable.
 func forget() {
+	if paths.ReadOnly() {
+		return
+	}
 	if err := os.Remove(cachePath()); err != nil && !os.IsNotExist(err) {
 		slog.Debug("Could not remove the cached Docker token", "error", err)
 	}

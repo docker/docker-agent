@@ -3,7 +3,6 @@ package runtime
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -13,6 +12,7 @@ import (
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/team"
+	"github.com/docker/docker-agent/pkg/testutil"
 )
 
 // TestNewLocalRuntime_DefaultsToLazyModelStore verifies that NewLocalRuntime
@@ -93,10 +93,7 @@ func TestLazyModelStore_GatesCustomProvider(t *testing.T) {
 	// Windows and an absolute XDG_CACHE_HOME on Linux. RunWithTempHome sets
 	// those for the whole suite, so they must be overridden here too.
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
-	t.Setenv("LocalAppData", filepath.Join(home, "AppData", "Local"))
+	testutil.SetHome(t, home)
 
 	var store ModelStore = &lazyModelStore{}
 

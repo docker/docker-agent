@@ -16,6 +16,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/content"
 	desktoptransport "github.com/docker/docker-agent/pkg/desktop/transport"
+	"github.com/docker/docker-agent/pkg/paths"
 )
 
 // FullyQualifiedReference parses an OCI reference and returns its fully qualified
@@ -100,7 +101,17 @@ func Pull(ctx context.Context, registryRef string, force bool, opts ...crane.Opt
 		return "", fmt.Errorf("artifact %s wasn't created by `docker agent share push`\nTry to push again with `docker agent share push`", localRef)
 	}
 
-	digest, err := storeArtifact(ctx, store, s, ref, localRef, img)
+	writeStore := store
+	if paths.ReadOnly() {
+		// The selected data root must not be written, so a read-only run keeps
+		// the pulled artifact in a temporary store it reads back itself.
+		writeStore, err = content.ReadOnlyScratchStore()
+		if err != nil {
+			return "", fmt.Errorf("creating temporary content store: %w", err)
+		}
+	}
+
+	digest, err := storeArtifact(ctx, writeStore, s, ref, localRef, img)
 	if err != nil {
 		return "", fmt.Errorf("storing artifact in content store: %w", err)
 	}

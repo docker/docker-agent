@@ -14,6 +14,8 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/docker/docker-agent/pkg/testutil"
 )
 
 func TestRenderTags(t *testing.T) {
@@ -56,8 +58,7 @@ func TestParseAgentPickerRefs(t *testing.T) {
 
 func TestParseAgentPickerRefsDefaults(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home) // os.UserHomeDir on Windows
+	testutil.SetHome(t, home)
 
 	// Without ~/.agents, only the built-in agents are offered.
 	for _, raw := range []string{"", "   ", ",,,"} {
@@ -89,8 +90,7 @@ func TestParseAgentPickerRefsDefaults(t *testing.T) {
 
 func TestLoadBuiltinAgentChoices(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	testutil.SetHome(t, home)
 
 	choices := loadAgentChoices(t.Context(), defaultAgentPickerRefs(), nil, nil)
 	require.Len(t, choices, 2)
@@ -145,8 +145,7 @@ func TestAgentPickerCardShowsDescriptionForLocalConfigs(t *testing.T) {
 
 func TestAgentPickerCardShortensHomePath(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home) // os.UserHomeDir on Windows
+	testutil.SetHome(t, home)
 
 	ref := filepath.Join(home, ".agents", "gopher.yaml")
 	card := ansi.Strip(newAgentPickerModel(nil).renderCard(agentChoice{ref: ref, description: "Golang expert"}, 70, false))

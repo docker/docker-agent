@@ -17,6 +17,7 @@ import (
 	"github.com/docker/docker-agent/pkg/app"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/testutil"
 	"github.com/docker/docker-agent/pkg/tui/animation/animationtest"
 	tuiimage "github.com/docker/docker-agent/pkg/tui/image"
 	"github.com/docker/docker-agent/pkg/tui/messages"
@@ -103,8 +104,7 @@ func TestComposerSingleTabRowAndPointer(t *testing.T) {
 func TestComposerHideSingleTabSetting(t *testing.T) {
 	setupSettingsConfigTest(t)
 	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
+	testutil.SetHome(t, home)
 	const width, height = 140, 40
 	var spy spySpawner
 	start := func() *appModel {

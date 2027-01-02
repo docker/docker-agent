@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/configsize"
+	"github.com/docker/docker-agent/pkg/paths"
 )
 
 func TestStoreGetArtifactSizeLimit(t *testing.T) {
@@ -222,4 +223,71 @@ func TestStoreResolution_RejectsMalformedDigest(t *testing.T) {
 	// Sentinel must be untouched.
 	_, err = os.Stat(sentinel)
 	require.NoError(t, err, "sentinel file should not have been affected")
+}
+
+func TestStoreReadOnlyDoesNotCreateDirectory(t *testing.T) {
+	baseDir := filepath.Join(t.TempDir(), "store")
+	paths.SetReadOnly(true)
+	t.Cleanup(func() { paths.SetReadOnly(false) })
+
+	store, err := NewStore(WithBaseDir(baseDir))
+	require.NoError(t, err)
+	assert.NoDirExists(t, baseDir, "a read-only store must not create its directory")
+
+	artifacts, err := store.ListArtifacts()
+	require.NoError(t, err)
+	assert.Empty(t, artifacts)
+
+	_, err = store.GetArtifact("missing:latest")
+	require.ErrorIs(t, err, ErrStoreCorrupted)
+
+	layer := static.NewLayer([]byte("data"), types.OCIUncompressedLayer)
+	img, err := mutate.AppendLayers(empty.Image, layer)
+	require.NoError(t, err)
+	_, err = store.StoreArtifact(img, "read-only:latest")
+	require.ErrorIs(t, err, ErrReadOnly)
+	assert.NoDirExists(t, baseDir)
+}
+
+func TestReadOnlyScratchIsCreatedOnlyByAPull(t *testing.T) {
+	CleanupReadOnlyScratch()
+	t.Cleanup(CleanupReadOnlyScratch)
+
+	assert.Nil(t, ReadOnlyScratch(), "no scratch store exists before a pull")
+
+	paths.SetReadOnly(true)
+	t.Cleanup(func() { paths.SetReadOnly(false) })
+
+	scratch, err := ReadOnlyScratchStore()
+	require.NoError(t, err)
+	require.NotNil(t, ReadOnlyScratch())
+	assert.DirExists(t, scratch.baseDir)
+
+	CleanupReadOnlyScratch()
+	assert.Nil(t, ReadOnlyScratch())
+	assert.NoDirExists(t, scratch.baseDir)
+}
+
+func TestStoreReadOnlyServesCachedArtifact(t *testing.T) {
+	baseDir := t.TempDir()
+	writer, err := NewStore(WithBaseDir(baseDir))
+	require.NoError(t, err)
+
+	const ref = "read-only-cache:latest"
+	const want = "cached artifact"
+	layer := static.NewLayer([]byte(want), types.OCIUncompressedLayer)
+	img, err := mutate.AppendLayers(empty.Image, layer)
+	require.NoError(t, err)
+	_, err = writer.StoreArtifact(img, ref)
+	require.NoError(t, err)
+
+	paths.SetReadOnly(true)
+	t.Cleanup(func() { paths.SetReadOnly(false) })
+
+	store, err := NewStore(WithBaseDir(baseDir))
+	require.NoError(t, err)
+	got, err := store.GetArtifact(ref)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+	require.ErrorIs(t, store.DeleteArtifact(ref), ErrReadOnly)
 }

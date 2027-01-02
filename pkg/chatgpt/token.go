@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -36,6 +37,31 @@ type tokenResponse struct {
 // immediately before saveIfUnchanged persists the refreshed credentials.
 var onBeforePersistRefresh func()
 
+// SetAuthBaseURLForTests points the OAuth issuer at url and returns a restore
+// function, so tests can observe token requests without the network.
+func SetAuthBaseURLForTests(url string) (restore func()) {
+	if !testing.Testing() {
+		panic("SetAuthBaseURLForTests called outside of tests")
+	}
+	old := authBaseURL
+	authBaseURL = url
+	return func() { authBaseURL = old }
+}
+
+// StoredAccessTokenStatus returns the stored access token exactly as saved,
+// without refreshing it even when it is expired or close to expiry and without
+// writing the credentials file, together with whether it is past its real
+// expiry (not the early-refresh window that only [AccessToken] uses).
+// Diagnostics that must leave stored credentials untouched use it instead of
+// [AccessToken].
+func StoredAccessTokenStatus() (token string, expired bool, err error) {
+	creds, _, err := loadWithRaw()
+	if err != nil {
+		return "", false, err
+	}
+	return creds.AccessToken, creds.Expired(), nil
+}
+
 // AccessToken returns a valid access token for the ChatGPT Codex backend,
 // transparently refreshing (and persisting) it when it is expired or close
 // to expiry. It returns ErrNotLoggedIn when no login is stored.
@@ -47,7 +73,7 @@ func AccessToken(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !creds.Expired() {
+	if !creds.NeedsRefresh() {
 		return creds.AccessToken, nil
 	}
 	if creds.RefreshToken == "" {
