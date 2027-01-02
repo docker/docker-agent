@@ -145,16 +145,29 @@ type Credentials struct {
 	LastRefresh  time.Time `json:"last_refresh,omitzero"`
 }
 
-// Expired reports whether the access token is expired or about to expire.
-// A zero ExpiresAt means the expiry could not be determined; the token is
-// then used as-is and a 401 from the backend surfaces naturally.
+// refreshWindow is how long before its real expiry an access token is
+// refreshed so an in-flight request never carries a token that expires
+// mid-stream.
+const refreshWindow = 5 * time.Minute
+
+// Expired reports whether the access token is past its real expiry. A zero
+// ExpiresAt means the expiry could not be determined; the token is then
+// treated as present and a 401 from the backend surfaces naturally.
 func (c *Credentials) Expired() bool {
+	return c.expiresWithin(0)
+}
+
+// NeedsRefresh reports whether the access token is expired or close enough
+// to expiry that AccessToken should refresh it before use.
+func (c *Credentials) NeedsRefresh() bool {
+	return c.expiresWithin(refreshWindow)
+}
+
+func (c *Credentials) expiresWithin(lead time.Duration) bool {
 	if c.ExpiresAt.IsZero() {
 		return false
 	}
-	// Refresh slightly early so an in-flight request never carries a token
-	// that expires mid-stream.
-	return time.Now().Add(5 * time.Minute).After(c.ExpiresAt)
+	return time.Now().Add(lead).After(c.ExpiresAt)
 }
 
 // storeMu serializes load/refresh/save/logout so concurrent model clients in

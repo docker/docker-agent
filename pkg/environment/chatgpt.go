@@ -25,10 +25,11 @@ var errCredentialExpired = errors.New("stored credential has expired")
 // (e.g. the OS environment) to win.
 type chatGPTLoginProvider struct {
 	token func(context.Context) (string, error)
-	// expired reports whether the stored login is past its expiry. Only the
-	// non-refreshing provider knows: its token function then serves nothing,
-	// so every credential check agrees the login is unusable while Expired
-	// still lets diagnostics tell it apart from no login at all.
+	// expired reports whether the stored login is past its real ExpiresAt,
+	// not the early-refresh window that only the refreshing token path uses.
+	// Only the non-refreshing provider knows: its token function then serves
+	// nothing, so every credential check agrees the login is unusable while
+	// Expired still lets diagnostics tell it apart from no login at all.
 	expired func(context.Context) bool
 }
 
@@ -112,7 +113,7 @@ func ExpiredCredential(ctx context.Context, sources []Source, name string) (sour
 	for _, candidate := range LookupNames(name) {
 		for _, s := range sources {
 			p, ok := s.Provider.(interface {
-				Expired(context.Context, string) bool
+				Expired(ctx context.Context, name string) bool
 			})
 			if ok && p.Expired(ctx, candidate) {
 				return s.Name, true

@@ -262,8 +262,30 @@ func TestExpiryFromToken(t *testing.T) {
 func TestCredentialsExpired(t *testing.T) {
 	assert.False(t, (&Credentials{}).Expired(), "unknown expiry is not treated as expired")
 	assert.False(t, (&Credentials{ExpiresAt: time.Now().Add(time.Hour)}).Expired())
-	assert.True(t, (&Credentials{ExpiresAt: time.Now().Add(time.Minute)}).Expired(), "tokens about to expire refresh early")
+	assert.False(t, (&Credentials{ExpiresAt: time.Now().Add(time.Minute)}).Expired(), "a token with time left has not expired")
 	assert.True(t, (&Credentials{ExpiresAt: time.Now().Add(-time.Hour)}).Expired())
+}
+
+func TestCredentialsNeedsRefresh(t *testing.T) {
+	assert.False(t, (&Credentials{}).NeedsRefresh(), "unknown expiry is not refreshed early")
+	assert.False(t, (&Credentials{ExpiresAt: time.Now().Add(time.Hour)}).NeedsRefresh())
+	assert.True(t, (&Credentials{ExpiresAt: time.Now().Add(time.Minute)}).NeedsRefresh(), "tokens about to expire refresh early")
+	assert.True(t, (&Credentials{ExpiresAt: time.Now().Add(-time.Hour)}).NeedsRefresh())
+}
+
+func TestStoredAccessTokenStatus_UsesRealExpiry(t *testing.T) {
+	useTempCredentials(t)
+
+	writeCredentials(t, &Credentials{
+		AccessToken:  "nearly-expired",
+		RefreshToken: "refresh-1",
+		ExpiresAt:    time.Now().Add(time.Minute),
+	})
+
+	token, expired, err := StoredAccessTokenStatus()
+	require.NoError(t, err)
+	assert.Equal(t, "nearly-expired", token)
+	assert.False(t, expired, "the early-refresh window is not an expiry")
 }
 
 func TestRefreshDoesNotReplaceNewLogin(t *testing.T) {

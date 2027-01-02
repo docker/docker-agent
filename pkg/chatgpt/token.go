@@ -50,7 +50,8 @@ func SetAuthBaseURLForTests(url string) (restore func()) {
 
 // StoredAccessTokenStatus returns the stored access token exactly as saved,
 // without refreshing it even when it is expired or close to expiry and without
-// writing the credentials file, together with whether it is expired.
+// writing the credentials file, together with whether it is past its real
+// expiry (not the early-refresh window that only [AccessToken] uses).
 // Diagnostics that must leave stored credentials untouched use it instead of
 // [AccessToken].
 func StoredAccessTokenStatus() (token string, expired bool, err error) {
@@ -72,7 +73,7 @@ func AccessToken(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !creds.Expired() {
+	if !creds.NeedsRefresh() {
 		return creds.AccessToken, nil
 	}
 	if creds.RefreshToken == "" {

@@ -1055,8 +1055,10 @@ func TestDoctorCommand_DoesNotRefreshStoredChatGPTLogin(t *testing.T) {
 	}
 
 	t.Run("valid stored login is found", func(t *testing.T) {
+		// One minute left and a refresh token: AccessToken would refresh this
+		// login early, so zero refresh requests proves doctor never calls it.
 		creds := fmt.Sprintf(`{"access_token":"stored-access-token","refresh_token":"stored-refresh-token","expires_at":%q}`,
-			time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+			time.Now().Add(time.Minute).UTC().Format(time.RFC3339))
 		require.NoError(t, os.WriteFile(credsPath, []byte(creds), 0o600))
 		before, err := os.ReadFile(credsPath)
 		require.NoError(t, err)
@@ -1068,10 +1070,14 @@ func TestDoctorCommand_DoesNotRefreshStoredChatGPTLogin(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(stdout), &report))
 		found := chatgptStatus(t, &report)
 		assert.True(t, found.Found, "the stored login must supply the provider credential")
-		assert.False(t, found.Expired)
+		assert.False(t, found.Expired, "a token with time left has not expired")
 		assert.Equal(t, "chatgpt-login", found.Source)
 		assert.Equal(t, "chatgpt", report.AutoModel.Provider, "the model check must use the stored login too")
 		assert.True(t, report.AutoModel.Usable)
+
+		text, _ := runRootCommandWithOutput(t, "doctor")
+		assert.Regexp(t, `(?m)chatgpt\s+found\s+CHATGPT_OAUTH_TOKEN\s+chatgpt-login`, text)
+		assert.NotRegexp(t, `(?m)chatgpt\s+expired\s`, text)
 
 		assert.Zero(t, refreshes.Load(), "doctor must not refresh a stored login nearing expiry")
 		after, err := os.ReadFile(credsPath)
@@ -1080,7 +1086,9 @@ func TestDoctorCommand_DoesNotRefreshStoredChatGPTLogin(t *testing.T) {
 	})
 
 	t.Run("expired stored login is reported expired", func(t *testing.T) {
-		creds := fmt.Sprintf(`{"access_token":"stored-access-token","expires_at":%q}`,
+		// A refresh token is present, so a refresh request would succeed if
+		// doctor tried to refresh; zero requests proves it never did.
+		creds := fmt.Sprintf(`{"access_token":"stored-access-token","refresh_token":"stored-refresh-token","expires_at":%q}`,
 			time.Now().Add(-time.Hour).UTC().Format(time.RFC3339))
 		require.NoError(t, os.WriteFile(credsPath, []byte(creds), 0o600))
 		before, err := os.ReadFile(credsPath)

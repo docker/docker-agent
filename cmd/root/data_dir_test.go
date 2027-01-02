@@ -503,7 +503,7 @@ agents:
 
 	stdout, err = runRootCommandWithOutput(t, "doctor", oversizedRef, "--json")
 	require.Error(t, err)
-	assert.ErrorContains(t, err, "exceeds 32 MiB limit")
+	require.ErrorContains(t, err, "exceeds 32 MiB limit")
 	assert.NotContains(t, stdout, "OPENAI_API_KEY", "the older cached copy must not be diagnosed")
 }
 
