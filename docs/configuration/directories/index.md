@@ -11,9 +11,9 @@ Docker Agent keeps its files in three directories. Other pages refer to them as 
 
 | Directory | Holds |
 | --- | --- |
-| Config | `config.yaml` (user settings and aliases), the anonymous user id, MCP OAuth tokens, sandbox tokens |
+| Config | `config.yaml` (user settings and aliases), the anonymous user id, `.env` (provider API keys), `chatgpt-auth.json` (ChatGPT sign-in), MCP OAuth token store, `hooks.d/` drop-ins |
 | Data | `session.db`, prompt `history`, `cagent.debug.log`, installed tools, themes, memory, plans, worktrees, snapshots |
-| Cache | Data that can be rebuilt, such as the model catalog and remote skills |
+| Cache | Data that can be rebuilt, such as the model catalog and remote skills, and the Hub bearer token cache (`hubauth/hub-token.json`) |
 
 ## Where Each Directory Lives
 
@@ -81,13 +81,13 @@ A flag takes precedence over its environment variable. An override is used as gi
 > [!WARNING]
 > **Windows: the config directory roams**
 >
-> `%AppData%` is the roaming profile folder, so the config directory can follow you between machines on a domain. It holds MCP OAuth tokens and sandbox tokens. To keep them on one machine, set `DOCKER_AGENT_CONFIG_DIR` once instead of passing `--config-dir` on every run:
+> `%AppData%` is the roaming profile folder, so the config directory can follow you between machines on a domain. It holds `.env` (provider API keys), `chatgpt-auth.json` (ChatGPT sign-in) and the MCP OAuth token store. The Hub bearer token is cached in the cache directory, which does not roam. To keep the config directory on one machine, set `DOCKER_AGENT_CONFIG_DIR` once instead of passing `--config-dir` on every run:
 >
 > ```powershell
 > [Environment]::SetEnvironmentVariable('DOCKER_AGENT_CONFIG_DIR', "$env:LOCALAPPDATA\cagent-config", 'User')
 > ```
 >
-> Tokens already stored in the roaming directory do not follow; sign in again, or move the files yourself.
+> Credentials already stored in the roaming directory do not follow; sign in again, or move the files yourself.
 
 - **Read-only home directory.** Common in containers and CI. A fresh install stops with `initializing state directories` when it cannot write a marker; only commands such as `version`, `help` and `doctor` continue. Point `--data-dir`, `--config-dir` and `--cache-dir` at writable paths.
 - **No home directory.** Docker Agent falls back to `.cagent`, `.cagent-config` and `.cagent-cache` under the system temporary directory. That directory can be shared with other users, so set the overrides instead.

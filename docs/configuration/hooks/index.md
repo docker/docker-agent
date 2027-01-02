@@ -225,10 +225,10 @@ settings:
       - matcher: "shell"
         hooks:
           - type: command
-            command: 'CONFIG_FILE="$(docker agent doctor --json | jq -er .user_config.path)" || exit 1; [ -n "$CONFIG_FILE" ] || exit 1; exec "$(dirname "$CONFIG_FILE")/hooks/check-shell.sh"'
+            command: 'CONFIG_DIR="${DOCKER_AGENT_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/cagent}"; exec "$CONFIG_DIR/hooks/check-shell.sh"'
 ```
 
-These examples require a POSIX shell and `jq`. Command hooks run under the shell Docker Agent detects for the platform: `$SHELL` or `/bin/sh` on Linux and macOS, and PowerShell (`pwsh.exe` or `powershell.exe`) or, when neither is installed, `cmd.exe` on Windows. The POSIX assignment and `exec` syntax above do not parse under PowerShell or `cmd.exe`, so on Windows use a form for that shell that invokes the script by its quoted path. Under PowerShell, which parses JSON without `jq`:
+The `pre_tool_use` hook runs before every tool call, so it resolves the directory from the environment instead of running `docker agent doctor`, which probes provider credentials and the Docker Model Runner and adds its latency to every call. The `session_start` and `pre_compact` hooks run once per session and can call `doctor` to follow `--config-dir`. If your config directory is not at the fallback above (on macOS the default is `~/Library/Application Support/cagent/config`), set `DOCKER_AGENT_CONFIG_DIR` once and the hook finds it. The per-call example requires a POSIX shell; the `doctor` examples also require `jq`. Command hooks run under the shell Docker Agent detects for the platform: `$SHELL` or `/bin/sh` on Linux and macOS, and PowerShell (`pwsh.exe` or `powershell.exe`) or, when neither is installed, `cmd.exe` on Windows. Check `echo $SHELL`: if it is fish or another non-POSIX shell, the POSIX assignment and `exec` syntax fail to parse, so set the script path directly (or use that shell's syntax) instead. The same syntax does not parse under PowerShell or `cmd.exe`, so on Windows use a form for that shell that invokes the script by its quoted path. Under PowerShell, which parses JSON without `jq`:
 
 ```yaml
 # <config-dir>/config.yaml

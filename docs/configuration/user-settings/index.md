@@ -176,15 +176,15 @@ settings:
   hooks:
     session_start:
       - type: command
-        command: 'CONFIG_FILE="$(docker agent doctor --json | jq -er .user_config.path)" || exit 1; [ -n "$CONFIG_FILE" ] || exit 1; exec "$(dirname "$CONFIG_FILE")/hooks/session-start.sh"'
+        command: 'CONFIG_DIR="${DOCKER_AGENT_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/cagent}"; exec "$CONFIG_DIR/hooks/session-start.sh"'
   keybindings:
     - action: "commands"
       keys: ["f2", "ctrl+k"]
 ```
 
-The hook command above requires a POSIX shell and `jq`. Command hooks run under the shell Docker Agent detects for the platform, which is PowerShell or `cmd.exe` on Windows; see [Global hooks](../hooks/index.md#global-user-level-hooks) for the PowerShell and `cmd.exe` forms.
+The hook command above requires a POSIX shell and resolves the config directory from the environment; see [Global hooks](../hooks/index.md#global-user-level-hooks) for the `docker agent doctor` form, the PowerShell and `cmd.exe` variants, and the `$SHELL` caveat.
 
-If you start Docker Agent with `--config-dir`, pass the same `--config-dir` to `docker agent doctor` in these hook commands.
+If you start Docker Agent with `--config-dir`, set `DOCKER_AGENT_CONFIG_DIR` to the same directory so the hook finds it.
 
 ## Precedence Rules
 

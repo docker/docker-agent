@@ -83,7 +83,7 @@ CONFIG_FILE="$(docker agent doctor --json | jq -er .user_config.path)" || exit 1
 rm "$(dirname "$CONFIG_FILE")/chatgpt-auth.json"
 ```
 
-If you start Docker Agent with `--config-dir`, pass the same `--config-dir` to `docker agent doctor` in the command above.
+The sign-out snippet requires `jq`. Without `jq`, remove `<config-dir>/chatgpt-auth.json` from the [state directories](../../configuration/directories/index.md) yourself. If you start Docker Agent with `--config-dir`, pass the same `--config-dir` to `docker agent doctor` in the command above.
 
 ## Configuration
 
