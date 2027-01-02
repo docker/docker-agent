@@ -81,6 +81,10 @@ server then POSTs each task status and artifact update to the webhook URL as an
 A2A `StreamResponse` JSON body. The config's `token` is sent in the `A2A-Notification-Token` header
 and its `authentication` as an `Authorization: Bearer` or `Basic` header.
 
+Each task accepts at most 50 push notification configs. Adding a new config
+once a task is at that limit returns `InvalidParams`; clients can update an
+existing config by ID or delete one to free a slot.
+
 Delivery is asynchronous and best effort: a slow webhook never delays the task
 or its streaming clients, but a callback can be lost. Clients that must not
 miss the outcome should fall back to `GetTask`.
