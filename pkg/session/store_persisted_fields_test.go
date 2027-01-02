@@ -1,7 +1,9 @@
 package session
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -55,4 +57,26 @@ func TestSessionPersistedFieldsOf_EmptyMapsAndSlicesUseDefaults(t *testing.T) {
 	assert.Equal(t, "{}", got.AttributesJSON)
 	assert.Equal(t, "{}", got.AgentModelOverridesJSON)
 	assert.Equal(t, "[]", got.CustomModelsUsedJSON)
+}
+
+func TestSessionRowArgs_MatchesColumnsAndPlaceholders(t *testing.T) {
+	t.Parallel()
+
+	columns := strings.Split(sessionSelectColumns, ",")
+	placeholders := strings.Split(sessionInsertPlaceholders, ",")
+	require.Len(t, placeholders, len(columns), "placeholder count must match sessionSelectColumns")
+
+	snapshot := &Session{
+		ID:        "sess-1",
+		Origin:    "cli",
+		CreatedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+	}
+	fields, err := sessionPersistedFieldsOf(snapshot)
+	require.NoError(t, err)
+
+	args := sessionRowArgs(snapshot, fields)
+	assert.Len(t, args, len(columns), "sessionRowArgs length must match sessionSelectColumns")
+	assert.Equal(t, "sess-1", args[0])
+	assert.Equal(t, "cli", args[1])
+	assert.Equal(t, "2026-01-02T03:04:05Z", args[15])
 }
