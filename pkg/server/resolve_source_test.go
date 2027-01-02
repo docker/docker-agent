@@ -22,14 +22,14 @@ func TestResolveSource_ExactMatchPreferred(t *testing.T) {
 
 	light := config.NewBytesSource("light", []byte("light"))
 	dev := config.NewBytesSource("dev", []byte("dev"))
-	sm := &SessionManager{
-		Sources: config.Sources{
+	f := &runtimeFactory{
+		sources: config.Sources{
 			gordonKey("v9-light"): light,
 			gordonKey("v9-dev"):   dev,
 		},
 	}
 
-	got, err := sm.resolveSource(gordonKey("v9-dev"))
+	got, err := f.resolveSource(gordonKey("v9-dev"))
 	require.NoError(t, err)
 	assert.Equal(t, "dev", got.Name())
 }
@@ -41,13 +41,13 @@ func TestResolveSource_FallbackAcrossTag(t *testing.T) {
 	t.Parallel()
 
 	dev := config.NewBytesSource("dev", []byte("dev"))
-	sm := &SessionManager{
-		Sources: config.Sources{
+	f := &runtimeFactory{
+		sources: config.Sources{
 			gordonKey("v9-dev"): dev,
 		},
 	}
 
-	got, err := sm.resolveSource(gordonKey("v9-light"))
+	got, err := f.resolveSource(gordonKey("v9-light"))
 	require.NoError(t, err)
 	assert.Equal(t, "dev", got.Name(), "an old session's tagged ref should resolve to the live source")
 }
@@ -58,15 +58,15 @@ func TestResolveSource_FallbackAcrossTag(t *testing.T) {
 func TestResolveSource_AmbiguousFallbackFails(t *testing.T) {
 	t.Parallel()
 
-	sm := &SessionManager{
-		Sources: config.Sources{
+	f := &runtimeFactory{
+		sources: config.Sources{
 			gordonKey("v9-light"): config.NewBytesSource("light", []byte("light")),
 			gordonKey("v9-dev"):   config.NewBytesSource("dev", []byte("dev")),
 		},
 	}
 
 	// A third tag not present exactly; two candidates share its identity.
-	_, err := sm.resolveSource(gordonKey("v9-canary"))
+	_, err := f.resolveSource(gordonKey("v9-canary"))
 	require.ErrorIs(t, err, ErrAgentNotFound)
 	assert.Contains(t, err.Error(), "agent not found")
 }
@@ -76,13 +76,13 @@ func TestResolveSource_AmbiguousFallbackFails(t *testing.T) {
 func TestResolveSource_NoMatchFails(t *testing.T) {
 	t.Parallel()
 
-	sm := &SessionManager{
-		Sources: config.Sources{
+	f := &runtimeFactory{
+		sources: config.Sources{
 			gordonKey("v9-dev"): config.NewBytesSource("dev", []byte("dev")),
 		},
 	}
 
-	_, err := sm.resolveSource(url.QueryEscape("http://localhost:7777/other-agent?gordonTag=v9-dev"))
+	_, err := f.resolveSource(url.QueryEscape("http://localhost:7777/other-agent?gordonTag=v9-dev"))
 	require.ErrorIs(t, err, ErrAgentNotFound)
 	assert.Contains(t, err.Error(), "agent not found")
 }
@@ -93,16 +93,16 @@ func TestResolveSource_NoMatchFails(t *testing.T) {
 func TestResolveSource_LocalFileKeyExactOnly(t *testing.T) {
 	t.Parallel()
 
-	sm := &SessionManager{
-		Sources: config.Sources{
+	f := &runtimeFactory{
+		sources: config.Sources{
 			"my-agent": config.NewBytesSource("my-agent", []byte("x")),
 		},
 	}
 
-	got, err := sm.resolveSource("my-agent")
+	got, err := f.resolveSource("my-agent")
 	require.NoError(t, err)
 	assert.Equal(t, "my-agent", got.Name())
 
-	_, err = sm.resolveSource("other-agent")
+	_, err = f.resolveSource("other-agent")
 	require.Error(t, err)
 }

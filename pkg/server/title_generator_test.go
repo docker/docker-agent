@@ -59,7 +59,7 @@ func TestRuntimeForSession_TitleGeneratorKeepsImageOutputModels(t *testing.T) {
 		sess := session.New()
 		require.NoError(t, store.AddSession(ctx, sess))
 
-		run, titleGen, _, err := sm.runtimeForSession(ctx, sess, "image-only.yaml", "", rc)
+		run, titleGen, _, err := sm.factory.Build(ctx, sess, "image-only.yaml", "", nil)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = run.Close() })
 
@@ -70,7 +70,7 @@ func TestRuntimeForSession_TitleGeneratorKeepsImageOutputModels(t *testing.T) {
 		sess := session.New()
 		require.NoError(t, store.AddSession(ctx, sess))
 
-		run, titleGen, _, err := sm.runtimeForSession(ctx, sess, "mixed.yaml", "", rc)
+		run, titleGen, _, err := sm.factory.Build(ctx, sess, "mixed.yaml", "", nil)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = run.Close() })
 

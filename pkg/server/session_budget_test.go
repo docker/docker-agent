@@ -246,7 +246,7 @@ budgets:
 			cleanupAPIBudgetRuntimes(t, sm)
 			models := make(map[string]*apiBudgetDelegatingModel)
 			var builds int
-			sm.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
+			sm.factory.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
 				builds++
 				for _, name := range []string{"root", "child"} {
 					a, err := tm.Agent(name)
@@ -419,7 +419,7 @@ func TestAPISessionBudget_ActiveTimeAccumulatesWithoutChargingIdle(t *testing.T)
 			cleanupAPIBudgetRuntimes(t, sm)
 			var elapsed atomic.Int64
 			var model *apiBudgetDelegatingModel
-			sm.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
+			sm.factory.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
 				a, err := tm.Agent("root")
 				if err != nil {
 					return nil, err

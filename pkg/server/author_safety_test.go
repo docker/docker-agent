@@ -83,7 +83,7 @@ func newAuthorSafetySessionManager(t *testing.T) (*SessionManager, session.Store
 func buildRuntime(t *testing.T, sm *SessionManager, sess *session.Session, agentFilename, currentAgent string) {
 	t.Helper()
 
-	run, _, _, err := sm.runtimeForSession(t.Context(), sess, agentFilename, currentAgent, offlineRuntimeConfig())
+	run, _, _, err := sm.factory.Build(t.Context(), sess, agentFilename, currentAgent, sm.sessionElicitationSink(sess.ID))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = run.Close() })
 }
@@ -208,6 +208,31 @@ func TestAuthorSafetyDefault_ClientChoiceBeforeFirstRunWins(t *testing.T) {
 	assert.Equal(t, session.SafetyPolicyStrict, sess.GetSafetyPolicy())
 }
 
+// Explicitly setting safety_policy to "" (the documented legacy mode)
+// between CreateSession and the first run must clear the pending author
+// safety default so a config declaring strict does not overwrite it.
+func TestAuthorSafetyDefault_ExplicitEmptyPolicyBeforeFirstRunWins(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	sm, store := newAuthorSafetySessionManager(t)
+
+	created, err := sm.CreateSession(ctx, session.New())
+	require.NoError(t, err)
+	require.NoError(t, sm.SetSessionSafetyPolicy(ctx, created.ID, ""))
+
+	sess, err := store.GetSession(ctx, created.ID)
+	require.NoError(t, err)
+	buildRuntime(t, sm, sess, "strict.yaml", "root")
+
+	assert.Equal(t, session.SafetyPolicy(""), sess.GetSafetyPolicy(),
+		"an explicit legacy empty safety_policy choice must not be overwritten by author defaults")
+	stored, err := store.GetSession(ctx, created.ID)
+	require.NoError(t, err)
+	assert.Equal(t, session.SafetyPolicy(""), stored.GetSafetyPolicy(),
+		"the stored safety_policy must stay empty after first runtime build")
+}
+
 // The pending marker is consumed by the first runtime build even when the
 // loaded config declares no default, so a later rebuild (restart, agent or
 // config switch) can never re-default the session.
@@ -267,10 +292,10 @@ func TestAuthorSafetyDefault_FailedBuildKeepsMarkerForRetry(t *testing.T) {
 	// safety: balanced, so a default is selectable), then runtime
 	// construction fails.
 	buildErr := errors.New("synthetic runtime construction failure")
-	sm.newRuntime = func(context.Context, *team.Team, ...runtime.Opt) (runtime.Runtime, error) {
+	sm.factory.newRuntime = func(context.Context, *team.Team, ...runtime.Opt) (runtime.Runtime, error) {
 		return nil, buildErr
 	}
-	run, _, _, err := sm.runtimeForSession(ctx, sess, "agent.yaml", "root", offlineRuntimeConfig())
+	run, _, _, err := sm.factory.Build(ctx, sess, "agent.yaml", "root", sm.sessionElicitationSink(sess.ID))
 	require.ErrorIs(t, err, buildErr)
 	require.Nil(t, run, "a failed build must not hand back a runtime")
 
@@ -280,12 +305,12 @@ func TestAuthorSafetyDefault_FailedBuildKeepsMarkerForRetry(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, session.SafetyPolicy(""), stored.GetSafetyPolicy(),
 		"a failed build must not persist any default")
-	_, pending := sm.pendingSafetyDefaults.Load(sess.ID)
+	_, pending := sm.factory.pendingSafetyDefaults.Load(sess.ID)
 	assert.True(t, pending, "the pending marker must survive a failed build")
 
 	// Retry with a valid config declaring a different default: the retry
 	// must apply and persist that default, not the failed attempt's.
-	sm.newRuntime = nil
+	sm.factory.newRuntime = nil
 	buildRuntime(t, sm, sess, "strict.yaml", "root")
 
 	assert.Equal(t, session.SafetyPolicyStrict, sess.GetSafetyPolicy())
@@ -293,6 +318,6 @@ func TestAuthorSafetyDefault_FailedBuildKeepsMarkerForRetry(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, session.SafetyPolicyStrict, stored.GetSafetyPolicy(),
 		"the retry's default must be persisted")
-	_, pending = sm.pendingSafetyDefaults.Load(sess.ID)
+	_, pending = sm.factory.pendingSafetyDefaults.Load(sess.ID)
 	assert.False(t, pending, "the marker must be consumed by the successful build")
 }
