@@ -9,9 +9,7 @@ import (
 // callback listener, browser opener). Tests using them must not run in parallel.
 
 func setAuthBaseURLForTests(url string) (restore func()) {
-	old := authBaseURL
-	authBaseURL = url
-	return func() { authBaseURL = old }
+	return SetAuthBaseURLForTests(url)
 }
 
 func setCallbackAddrForTests(addr string) (restore func()) {
