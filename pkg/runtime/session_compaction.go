@@ -1,11 +1,13 @@
 package runtime
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 	"uuid"
@@ -26,6 +28,8 @@ import (
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/telemetry/genai"
 	"github.com/docker/docker-agent/pkg/tools"
+	agenttool "github.com/docker/docker-agent/pkg/tools/builtin/agent"
+	"github.com/docker/docker-agent/pkg/tools/builtin/backgroundjobs"
 )
 
 var errCompactionBudgetExceeded = errors.New("compaction budget exhausted")
@@ -62,6 +66,7 @@ type compactionDeps struct {
 	emitError              func(ctx context.Context, sess *session.Session, code, msg string, events EventSink)
 	getTools               func(ctx context.Context, sess *session.Session, a *agent.Agent, span trace.Span, events EventSink, allowStart bool) ([]tools.Tool, error)
 	prepareMessages        func(ctx context.Context, sess *session.Session, a *agent.Agent, p provider.Provider, msgs []chat.Message) []chat.Message
+	activeBackgroundWork   func(sess *session.Session, a *agent.Agent) ([]activeBackgroundJob, []agenttool.RunningTask)
 	budget                 compactionBudget
 }
 
@@ -402,11 +407,30 @@ func (c *compactionCoordinator) applyResult(ctx context.Context, sess *session.S
 	// the new summary's estimated size.
 	preInputTokens, preOutputTokens := sess.Usage()
 
+	summary := result.Summary
+	inputTokens := result.InputTokens
+	if !result.Verbatim {
+		if bgNote := c.activeBackgroundSummary(sess, a); bgNote != "" {
+			summary = summary + "\n\n" + bgNote
+			baseTokens := compaction.EstimateMessageTokens(&chat.Message{
+				Role:    chat.MessageRoleUser,
+				Content: session.SummaryMessageContent(result.Summary),
+			})
+			updatedTokens := compaction.EstimateMessageTokens(&chat.Message{
+				Role:    chat.MessageRoleUser,
+				Content: session.SummaryMessageContent(summary),
+			})
+			if delta := updatedTokens - baseTokens; delta > 0 {
+				inputTokens += delta
+			}
+		}
+	}
+
 	// Apply and persist the summary as one intrinsic successful-compaction step.
 	compactionID := uuid.NewV4().String()
 	item := session.Item{
 		CompactionID:   compactionID,
-		Summary:        result.Summary,
+		Summary:        summary,
 		FirstKeptEntry: result.FirstKeptEntry,
 		Cost:           result.Cost,
 		Unpriced:       result.Unpriced,
@@ -417,7 +441,7 @@ func (c *compactionCoordinator) applyResult(ctx context.Context, sess *session.S
 	// Atomically persist the metadata and summary before mutating the live
 	// session. A failed write is a failed compaction: no success summary event
 	// is emitted and the in-memory continuation remains unchanged.
-	if err := c.deps.persistCompaction(ctx, sess, result.InputTokens, 0, item); err != nil {
+	if err := c.deps.persistCompaction(ctx, sess, inputTokens, 0, item); err != nil {
 		slog.ErrorContext(ctx, "Failed to persist session compaction", "session_id", sess.ID, "error", err)
 		c.deps.emitError(ctx, sess, "", fmt.Sprintf("Failed to persist session compaction: %v", err), events)
 		return CompactionOutcomeFailed
@@ -426,8 +450,8 @@ func (c *compactionCoordinator) applyResult(ctx context.Context, sess *session.S
 	if result.Compaction != nil && c.deps.toolDeferrals != nil {
 		c.deps.toolDeferrals.Reset(sess.ID)
 	}
-	slog.DebugContext(ctx, "Generated session summary", "session_id", sess.ID, "summary_length", len(result.Summary))
-	events.Emit(SessionSummaryWithID(sess.ID, compactionID, result.Summary, a.Name(), result.FirstKeptEntry, result.Cost, result.Model, summaryUsage(result)))
+	slog.DebugContext(ctx, "Generated session summary", "session_id", sess.ID, "summary_length", len(summary))
+	events.Emit(SessionSummaryWithID(sess.ID, compactionID, summary, a.Name(), result.FirstKeptEntry, result.Cost, result.Model, summaryUsage(result)))
 
 	// after_compaction: observational. Fired only when a summary was
 	// actually applied to the session. The hook receives the
@@ -435,8 +459,78 @@ func (c *compactionCoordinator) applyResult(ctx context.Context, sess *session.S
 	// handlers can compute "compacted from X to Y"; the new (lower)
 	// counts live on sess.InputTokens / sess.OutputTokens after this
 	// returns and are exposed via the next TokenUsageEvent.
-	c.deps.hooks.afterCompaction(ctx, sess, a, reason, contextLimit, preInputTokens, preOutputTokens, result.Summary, events)
+	c.deps.hooks.afterCompaction(ctx, sess, a, reason, contextLimit, preInputTokens, preOutputTokens, summary, events)
 	return CompactionOutcomeApplied
+}
+
+type activeBackgroundJob struct {
+	job         backgroundjobs.RunningJob
+	ownerAgent  string // non-empty when owned by another agent's toolset (e.g. before a handoff)
+	canHandBack bool   // true when the compacting agent can hand back to ownerAgent
+}
+
+func (c *compactionCoordinator) activeBackgroundSummary(sess *session.Session, a *agent.Agent) string {
+	if c.deps.activeBackgroundWork == nil {
+		return ""
+	}
+	jobs, tasks := c.deps.activeBackgroundWork(sess, a)
+	if len(jobs) == 0 && len(tasks) == 0 {
+		return ""
+	}
+	now := time.Now
+	if c.deps.now != nil {
+		now = c.deps.now
+	}
+	return formatActiveBackgroundWork(now(), jobs, tasks)
+}
+
+func formatActiveBackgroundWork(now time.Time, jobs []activeBackgroundJob, tasks []agenttool.RunningTask) string {
+	if len(jobs) == 0 && len(tasks) == 0 {
+		return ""
+	}
+
+	var ownJobs, otherAgentJobs []activeBackgroundJob
+	for _, j := range jobs {
+		if j.ownerAgent == "" {
+			ownJobs = append(ownJobs, j)
+		} else {
+			otherAgentJobs = append(otherAgentJobs, j)
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString("## Active Background Work\n")
+	b.WriteString("The following background work was still running when the conversation was compacted:")
+
+	if len(ownJobs) > 0 {
+		b.WriteString("\n\n### Background Jobs (inspect with `view_background_job` or wait with `wait_background_job`)")
+		for _, j := range ownJobs {
+			elapsed := max(now.Sub(j.job.StartTime).Round(time.Second), 0)
+			fmt.Fprintf(&b, "\n- `%s` (running for %s)", j.job.ID, elapsed)
+		}
+	}
+
+	if len(otherAgentJobs) > 0 {
+		b.WriteString("\n\n### Background Jobs (owned by another agent; not accessible via this agent's background job tools)")
+		for _, j := range otherAgentJobs {
+			elapsed := max(now.Sub(j.job.StartTime).Round(time.Second), 0)
+			if j.canHandBack {
+				fmt.Fprintf(&b, "\n- `%s` (owner agent `%s`; hand back to `%s` to inspect or wait; running for %s)", j.job.ID, j.ownerAgent, j.ownerAgent, elapsed)
+			} else {
+				fmt.Fprintf(&b, "\n- `%s` (owner agent `%s`; running for %s)", j.job.ID, j.ownerAgent, elapsed)
+			}
+		}
+	}
+
+	if len(tasks) > 0 {
+		b.WriteString("\n\n### Background Subagents (inspect with `view_background_agent` or wait with `wait_background_agents`)")
+		for _, task := range tasks {
+			elapsed := max(now.Sub(task.StartTime).Round(time.Second), 0)
+			fmt.Fprintf(&b, "\n- `%s`: agent `%s` (running for %s)", task.ID, task.AgentName, elapsed)
+		}
+	}
+
+	return b.String()
 }
 
 // summaryUsage lifts a result's usage into the *chat.Usage form session
@@ -475,6 +569,7 @@ func summaryFromHook(sess *session.Session, a *agent.Agent, pre *hooks.Result, c
 		// Estimate the summary's token count for session bookkeeping;
 		// no LLM was called so Cost stays at the zero value.
 		InputTokens: summaryTokens,
+		Verbatim:    true,
 	}
 }
 
@@ -764,6 +859,7 @@ func (r *LocalRuntime) compactionDeps() compactionDeps {
 		emitError:              r.emitError,
 		getTools:               r.toolsets.getTools,
 		prepareMessages:        r.prepareMessagesForCompaction,
+		activeBackgroundWork:   r.activeBackgroundWork,
 		budget: compactionBudget{
 			prepareChild: func(ctx context.Context) (Opt, func(parent *session.Session, a *agent.Agent, events EventSink)) {
 				budget := r.ensureBudgetFor(ctx)
@@ -788,6 +884,70 @@ func (r *LocalRuntime) compactionDeps() compactionDeps {
 			recordNative: r.recordBudget,
 		},
 	}
+}
+
+func (r *LocalRuntime) activeBackgroundWork(sess *session.Session, a *agent.Agent) ([]activeBackgroundJob, []agenttool.RunningTask) {
+	var jobs []activeBackgroundJob
+	if sess != nil && sess.ID != "" {
+		seen := make(map[*backgroundjobs.ToolSet]struct{})
+		collectJobs := func(toolSets []tools.ToolSet, ownerAgent string, canHandBack bool) {
+			for _, ts := range toolSets {
+				for _, bg := range tools.FindAll[*backgroundjobs.ToolSet](ts) {
+					if _, ok := seen[bg]; ok {
+						continue
+					}
+					seen[bg] = struct{}{}
+					for _, job := range bg.RunningJobs() {
+						if job.SessionID != sess.ID {
+							continue
+						}
+						jobs = append(jobs, activeBackgroundJob{
+							job:         job,
+							ownerAgent:  ownerAgent,
+							canHandBack: canHandBack,
+						})
+					}
+				}
+			}
+		}
+		if a != nil {
+			collectJobs(a.ToolSets(), "", false)
+		}
+		collectJobs(sess.ExtraToolSets, "", false)
+		if r.team != nil {
+			handoffsAllowed := sess.AgentName == "" || sess.AllowsAgentHandoffs()
+			for _, other := range r.team.ReachableAgents() {
+				if other == nil || other == a {
+					continue
+				}
+				canHandBack := handoffsAllowed && a != nil && slices.ContainsFunc(a.Handoffs(), func(target *agent.Agent) bool {
+					return target != nil && target.Name() == other.Name()
+				})
+				collectJobs(other.ToolSets(), other.Name(), canHandBack)
+			}
+		}
+		if len(jobs) > 1 {
+			slices.SortFunc(jobs, func(a, b activeBackgroundJob) int {
+				if c := a.job.StartTime.Compare(b.job.StartTime); c != 0 {
+					return c
+				}
+				if c := cmp.Compare(a.job.ID, b.job.ID); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.ownerAgent, b.ownerAgent)
+			})
+		}
+	}
+
+	var tasks []agenttool.RunningTask
+	if r.delegation.bgAgents != nil {
+		for _, task := range r.delegation.bgAgents.RunningTasks() {
+			if sess == nil || task.ParentSessionID == "" || task.ParentSessionID == sess.ID {
+				tasks = append(tasks, task)
+			}
+		}
+	}
+	return jobs, tasks
 }
 
 // Summarize generates a summary for the session based on the conversation history.

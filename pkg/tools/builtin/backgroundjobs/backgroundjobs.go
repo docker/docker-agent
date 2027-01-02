@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
+	"github.com/docker/docker-agent/pkg/httpclient"
 	"github.com/docker/docker-agent/pkg/safety"
 	"github.com/docker/docker-agent/pkg/shellpath"
 	"github.com/docker/docker-agent/pkg/tools"
@@ -63,6 +65,44 @@ type ToolSet struct {
 	handler *backgroundJobsHandler
 }
 
+// RunningJob is a read-only snapshot of an active background shell job.
+type RunningJob struct {
+	ID        string
+	Cmd       string
+	Cwd       string
+	SessionID string
+	StartTime time.Time
+}
+
+// RunningJobs returns a deterministic snapshot of currently running background jobs.
+func (t *ToolSet) RunningJobs() []RunningJob {
+	if t == nil || t.handler == nil {
+		return nil
+	}
+
+	var running []RunningJob
+	t.handler.jobs.Range(func(_ string, job *backgroundJob) bool {
+		if job.status.Load() == statusRunning {
+			running = append(running, RunningJob{
+				ID:        job.id,
+				Cmd:       job.cmd,
+				Cwd:       job.cwd,
+				SessionID: job.sessionID,
+				StartTime: job.startTime,
+			})
+		}
+		return true
+	})
+
+	slices.SortFunc(running, func(a, b RunningJob) int {
+		if c := a.StartTime.Compare(b.StartTime); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+	return running
+}
+
 // Verify interface compliance
 var (
 	_ tools.ToolSet      = (*ToolSet)(nil)
@@ -96,6 +136,7 @@ type backgroundJob struct {
 	id            string
 	cmd           string
 	cwd           string
+	sessionID     string
 	process       *os.Process
 	processGroup  *processgroup.Group
 	outputMu      sync.RWMutex
@@ -271,6 +312,7 @@ func (h *backgroundJobsHandler) runBackgroundJob(ctx context.Context, rt tools.R
 		id:        jobID,
 		cmd:       params.Cmd,
 		cwd:       params.Cwd,
+		sessionID: httpclient.SessionIDFromContext(ctx),
 		output:    &bytes.Buffer{},
 		startTime: time.Now(),
 		done:      make(chan struct{}),
