@@ -77,7 +77,10 @@ func makeUnionsLazy(dir string) error {
 		return fmt.Errorf("unexpected SDK union decoder in %s", path)
 	}
 	updated := strings.NewReplacer(unionLookup, lazyLookup, unionType, lazyType).Replace(string(src))
-	return os.WriteFile(path, []byte(updated), 0o600)
+	if err := os.WriteFile(path, []byte(updated), 0o600); err != nil {
+		return err
+	}
+	return patchParamEncoder(dir)
 }
 
 func lazySource(name string, src []byte) ([]byte, error) {

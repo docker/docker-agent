@@ -137,10 +137,12 @@ unchanged. Finally, `wasm-opt -Oz` optimizes the packed binary for size.
 
 The task uses `scripts/wasmsmall` to prepare local copies of pinned
 dependencies. It makes Anthropic request-union metadata and OpenAI union and
-enum metadata lazy so the linker can drop unused API types. It also omits
-the ordered-map YAML adapter to avoid linking a second YAML parser. The
-ordered-map JSON support and the agent config YAML parser are unchanged.
-Native and default WASM builds use the unmodified dependencies.
+enum metadata lazy so the linker can drop unused API types, and removes
+per-struct generic monomorphization in the SDK `param` encoders and OpenAI
+constant and validator helpers. It also omits the ordered-map YAML adapter to
+avoid linking a second YAML parser. The ordered-map JSON support and the agent
+config YAML parser are unchanged. Native and default WASM builds use the
+unmodified dependencies.
 
 `e2e/dependencies_test.go` guards the profile's dependency closure and
 `node/small_test.js` its size.
