@@ -885,6 +885,15 @@ echo '{}'
 exit 0
 ```
 
+### Enforcing business rules on state-changing tools
+
+An authorization rule stated only in the agent's `instruction` is advisory:
+the model can skip it, or confirm an action it never called. Put the rule in a
+`tool_guard`, which checks every call's arguments, even under `--yolo`, and
+denies the call before the tool runs. Record executed calls with
+`post_tool_use`, and treat that log, not the model's reply, as the record of
+what changed. See [the complete example](https://github.com/docker/docker-agent/blob/main/examples/guarded_state_changes.yaml).
+
 ### Audit Logging
 
 A post-tool-use hook that logs all tool calls:
