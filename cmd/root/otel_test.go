@@ -23,7 +23,7 @@ func TestNewOTelResourceUsesCurrentSchemaURL(t *testing.T) {
 
 	res, err := newOTelResource()
 	require.NoError(t, err)
-	assert.Equal(t, "https://opentelemetry.io/schemas/1.43.0", res.SchemaURL())
+	assert.Equal(t, "https://opentelemetry.io/schemas/1.45.0", res.SchemaURL())
 }
 
 // TestTraceExportEmitsResourceSchemaURL verifies the schema URL on the
@@ -96,7 +96,7 @@ func TestTraceExportEmitsResourceSchemaURL(t *testing.T) {
 	require.NoError(t, proto.Unmarshal(got.body, &req))
 	require.Len(t, req.ResourceSpans, 1)
 	rs := req.ResourceSpans[0]
-	assert.Equal(t, "https://opentelemetry.io/schemas/1.43.0", rs.SchemaUrl)
+	assert.Equal(t, "https://opentelemetry.io/schemas/1.45.0", rs.SchemaUrl)
 	require.Len(t, rs.ScopeSpans, 1)
 	assert.Empty(t, rs.ScopeSpans[0].SchemaUrl)
 }

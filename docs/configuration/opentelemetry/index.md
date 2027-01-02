@@ -150,17 +150,17 @@ Attributes in the `cagent.*` namespace (`cagent.agent.name`, `cagent.delegation.
 Every OTLP export — traces, metrics, and logs — carries a resource `schema_url` that declares which version of the [semantic conventions](https://opentelemetry.io/docs/specs/semconv/) the resource attributes follow. Docker Agent emits:
 
 ```text
-https://opentelemetry.io/schemas/1.43.0
+https://opentelemetry.io/schemas/1.45.0
 ```
 
-The URL resolves to the published [1.43.0 schema](https://opentelemetry.io/schemas/1.43.0) and identifies the conventions the data was produced under. Docker Agent sets no schema URL on its own tracer, meter, or logger scopes, so their instrumentation-scope `schema_url` fields are empty. Bundled instrumentation can set one — the ADK tracer (`gcp.vertex.agent`, active when serving A2A) declares `1.36.0` on its scope. A non-empty scope `schema_url` applies only to that scope's data and is independent of the resource `schema_url`.
+The URL resolves to the published [1.45.0 schema](https://opentelemetry.io/schemas/1.45.0) and identifies the conventions the data was produced under. Docker Agent sets no schema URL on its own tracer, meter, or logger scopes, so their instrumentation-scope `schema_url` fields are empty. Bundled instrumentation can set its own scope schema URL independently of the `1.45.0` resource schema: when serving A2A, the ADK tracer (`gcp.vertex.agent`) declares `https://opentelemetry.io/schemas/1.44.0` by default (or `1.36.0` when legacy mode is enabled via `ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN=otel_semconv_1_36`). A non-empty scope `schema_url` applies only to that scope's data and is independent of the resource `schema_url`.
 
 For most consumers this is pass-through metadata: collectors and backends that ingest or forward OTLP need no changes when the version advances. Schema-aware consumers can use the URL to translate telemetry between convention versions.
 
 > [!NOTE]
 > **Pipelines that validate or translate schemas**
 >
-> If your pipeline checks schema URLs against an allowlist or translates telemetry from bundled schema definitions (for example the Collector's schema processor), add `1.43.0` to its supported versions when upgrading Docker Agent — before the OTel SDK 1.45 migration, Docker Agent emitted `https://opentelemetry.io/schemas/1.41.0`. No published schema transformation applies to Docker Agent telemetry in the move from `1.41.0` to `1.43.0`: the `1.42.0` schema's only transform renames a `v8js` metric Docker Agent does not emit, and `1.43.0` lists no transforms.
+> If your pipeline checks schema URLs against an allowlist or translates telemetry from bundled schema definitions (for example the Collector's schema processor), add `1.45.0` (for resource attributes) — and `1.44.0` if serving A2A (for the `gcp.vertex.agent` instrumentation scope) — to its supported versions when upgrading Docker Agent. Before this update, Docker Agent emitted `https://opentelemetry.io/schemas/1.43.0` on resources and `1.36.0` on the ADK scope.
 
 ## Inspecting traces locally
 
