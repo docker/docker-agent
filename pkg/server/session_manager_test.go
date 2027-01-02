@@ -140,15 +140,13 @@ func newTestSessionManager(t *testing.T, sess *session.Session, fake runtime.Run
 	require.NoError(t, store.AddSession(ctx, sess))
 
 	sm := &SessionManager{
-		runtimeSessions:   concurrent.NewMap[string, *activeRuntimes](),
-		deletedSessions:   concurrent.NewMap[string, *activeRuntimes](),
-		eventLogReg:       newEventLogRegistry(),
-		followUpInjectors: concurrent.NewMap[string, FollowUpInjector](),
-		recallInjectors:   concurrent.NewMap[string, RecallInjector](),
-		followUpKeys:      concurrent.NewMap[string, *idempotencyCache](),
-		sessionStore:      store,
-		Sources:           config.Sources{},
-		sessionReady:      make(chan struct{}),
+		runtimeSessions: concurrent.NewMap[string, *activeRuntimes](),
+		deletedSessions: concurrent.NewMap[string, *activeRuntimes](),
+		eventLogReg:     newEventLogRegistry(),
+		inputRouter:     newTurnInputRouter(),
+		sessionStore:    store,
+		Sources:         config.Sources{},
+		sessionReady:    make(chan struct{}),
 	}
 
 	// Pre-register a runtime for this session so RunSession skips agent loading.
@@ -736,7 +734,7 @@ func TestRunSession_DifferentSessionsConcurrently(t *testing.T) {
 	sm := &SessionManager{
 		runtimeSessions: concurrent.NewMap[string, *activeRuntimes](),
 		deletedSessions: concurrent.NewMap[string, *activeRuntimes](),
-		followUpKeys:    concurrent.NewMap[string, *idempotencyCache](),
+		inputRouter:     newTurnInputRouter(),
 		sessionStore:    store,
 		Sources:         config.Sources{},
 		sessionReady:    make(chan struct{}),
