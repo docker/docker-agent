@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 	"unicode/utf8"
 
 	"charm.land/bubbles/v2/key"
@@ -16,13 +15,11 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/docker/docker-agent/pkg/tui/animation"
 	messagecomponents "github.com/docker/docker-agent/pkg/tui/components/messages"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
 	"github.com/docker/docker-agent/pkg/tui/components/scrollview"
 	"github.com/docker/docker-agent/pkg/tui/core"
 	"github.com/docker/docker-agent/pkg/tui/core/layout"
-	"github.com/docker/docker-agent/pkg/tui/dialog/common"
 	"github.com/docker/docker-agent/pkg/tui/styles"
 )
 
@@ -69,6 +66,8 @@ type logoutTickMsg struct {
 // BroadcastToDialogs implements Broadcastable.
 func (logoutTickMsg) BroadcastToDialogs() {}
 
+var logoutSpinnerFrames = []string{"⠋", "⠙", "⠹", "⠸"}
+
 var logoutDialogKeys = struct {
 	Close, Enter, Yes, No, Retry, Copy key.Binding
 }{
@@ -86,10 +85,8 @@ var logoutDialogKeys = struct {
 // viewports scroll warnings while keeping the confirmation prompt and keys
 // fixed at the bottom.
 type logoutDialog struct {
-	BaseDialog
+	authDialogChrome
 
-	ctx           context.Context //nolint:containedctx // Dialog owns the interactive sign-out cancellation scope.
-	provider      LoginProvider
 	step          logoutStep
 	status        LoginStatus
 	statusLoading bool
@@ -97,17 +94,10 @@ type logoutDialog struct {
 	statusSeq     int
 	logoutSeq     int
 	cancel        context.CancelFunc
-	closed        bool
 	cancelling    bool
-	startedAt     time.Time
-	frame         int
 	removed       bool
 	staleNotice   string
 	err           error
-	scrollview    *scrollview.Model
-	now           func() time.Time
-	onSuccess     tea.Cmd
-	onDiscard     tea.Cmd
 }
 
 // LogoutDialogOption configures a sign-out dialog.
@@ -123,15 +113,9 @@ func WithLogoutSuccessCommand(cmd tea.Cmd) LogoutDialogOption {
 // credential status asynchronously in Init so construction never blocks the UI.
 func NewLogoutDialog(ctx context.Context, provider LoginProvider, opts ...LogoutDialogOption) Dialog {
 	d := &logoutDialog{
-		ctx:           ctx,
-		provider:      provider,
-		step:          logoutStepConfirm,
-		statusLoading: provider.Status != nil,
-		scrollview: scrollview.New(
-			scrollview.WithKeyMap(scrollview.ReadOnlyScrollKeyMap()),
-			scrollview.WithReserveScrollbarSpace(true),
-			scrollview.WithWheelStep(1),
-		),
+		authDialogChrome: newAuthDialogChrome(ctx, provider, scrollview.WithWheelStep(1)),
+		step:             logoutStepConfirm,
+		statusLoading:    provider.Status != nil,
 	}
 	for _, opt := range opts {
 		opt(d)
@@ -147,13 +131,6 @@ func IsLogoutDialog(d Dialog) bool {
 
 // FixedPosition keeps confirmation, progress, and results centered.
 func (d *logoutDialog) FixedPosition() bool { return true }
-
-func (d *logoutDialog) currentTime() time.Time {
-	if d.now != nil {
-		return d.now()
-	}
-	return time.Now()
-}
 
 func (d *logoutDialog) closeSelfCmd() tea.Cmd {
 	return core.CmdHandler(CloseLogoutDialogMsg{Owner: d})
@@ -190,20 +167,6 @@ func (d *logoutDialog) cancelActive() {
 	d.cancelling = false
 }
 
-func (d *logoutDialog) providerName() string {
-	if d.provider.Name != "" {
-		return d.provider.Name
-	}
-	return "Provider"
-}
-
-func (d *logoutDialog) dialogTitle() string {
-	if d.provider.Name != "" {
-		return "Sign Out — " + d.provider.Name
-	}
-	return "Sign Out"
-}
-
 func (d *logoutDialog) hasRemovableCredentials() bool {
 	return !d.status.Unreadable && (d.status.SignedIn || d.status.Corrupt || d.status.HasStoredFile)
 }
@@ -221,8 +184,7 @@ func (d *logoutDialog) startStatusLoad() tea.Cmd {
 	}
 
 	d.statusLoading = true
-	d.startedAt = d.currentTime()
-	d.frame = 0
+	d.resetSpinner()
 	seq := d.statusSeq
 	statusFn := d.provider.Status
 
@@ -233,7 +195,7 @@ func (d *logoutDialog) startStatusLoad() tea.Cmd {
 			status: statusFn(),
 		}
 	}
-	return tea.Batch(loadCmd, d.tick())
+	return tea.Batch(loadCmd, d.spinnerTick(logoutTickMsg{owner: d}))
 }
 
 func (d *logoutDialog) startLogout() tea.Cmd {
@@ -250,14 +212,13 @@ func (d *logoutDialog) startLogout() tea.Cmd {
 
 	if d.provider.Logout == nil {
 		d.step = logoutStepError
-		d.err = fmt.Errorf("sign-out is not configured for provider %q", d.providerName())
+		d.err = fmt.Errorf("sign-out is not configured for provider %q", d.providerDisplayName())
 		return nil
 	}
 
 	expected := d.status.Fingerprint
 	d.step = logoutStepRemoving
-	d.startedAt = d.currentTime()
-	d.frame = 0
+	d.resetSpinner()
 	seq := d.logoutSeq
 	logoutCtx, cancel := context.WithCancel(d.ctx)
 	d.cancel = cancel
@@ -272,13 +233,7 @@ func (d *logoutDialog) startLogout() tea.Cmd {
 			err:     err,
 		}
 	}
-	return tea.Batch(removeCmd, d.tick())
-}
-
-func (d *logoutDialog) tick() tea.Cmd {
-	return tea.Tick(loginSpinnerFrameDuration, func(time.Time) tea.Msg {
-		return logoutTickMsg{owner: d}
-	})
+	return tea.Batch(removeCmd, d.spinnerTick(logoutTickMsg{owner: d}))
 }
 
 func (d *logoutDialog) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
@@ -366,8 +321,8 @@ func (d *logoutDialog) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 			return d, nil
 		}
 		if d.step == logoutStepRemoving || d.statusLoading {
-			d.frame = animation.TimedStep(d.currentTime().Sub(d.startedAt), loginSpinnerFrameDuration)
-			cmd := d.tick()
+			d.advanceSpinner()
+			cmd := d.spinnerTick(logoutTickMsg{owner: d})
 			return d, cmd
 		}
 		return d, nil
@@ -412,7 +367,7 @@ func (d *logoutDialog) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 			d.Close()
 			return tea.Sequence(
 				d.closeSelfCmd(),
-				notification.InfoCmd(d.providerName()+" sign-out cancellation requested; removal may still finish if already in progress."),
+				notification.InfoCmd(d.providerDisplayName()+" sign-out cancellation requested; removal may still finish if already in progress."),
 				d.onDiscard,
 			)
 		}
@@ -442,7 +397,7 @@ func (d *logoutDialog) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 }
 
 func (d *logoutDialog) closeAfterCancellation(removed bool, err error) tea.Cmd {
-	name := d.providerName()
+	name := d.providerDisplayName()
 	var notice tea.Cmd
 	switch {
 	case errors.Is(err, context.Canceled):
@@ -457,71 +412,27 @@ func (d *logoutDialog) closeAfterCancellation(removed bool, err error) tea.Cmd {
 	return tea.Sequence(d.closeSelfCmd(), notice, d.onDiscard)
 }
 
-type logoutLayout struct {
-	dialogWidth  int
-	contentWidth int
-	viewport     int
-	title        string
-	bodyLines    []string
-	footerLines  []string
-	compact      string
-}
-
-func (l logoutLayout) dialogHeight() int {
-	if l.compact != "" {
-		return lipgloss.Height(l.compact)
-	}
-	return l.viewport + styles.DialogStyle.GetVerticalFrameSize() + lipgloss.Height(l.title) + 1 + footerRows(l.footerLines)
-}
-
-func (d *logoutDialog) layout() logoutLayout {
-	dialogWidth := d.ComputeDialogWidth(loginDialogWidthPercent, loginDialogMinWidth, loginDialogMaxWidth)
-	contentWidth := max(1, d.ContentWidth(dialogWidth, 2))
-	innerWidth := max(1, contentWidth-d.scrollview.ReservedCols())
-
-	title := RenderTitle(d.dialogTitle(), contentWidth, styles.DialogTitleStyle)
-	maxHeight := 32
-	if screenH := d.Height(); screenH > 0 {
-		if screenH <= 18 {
-			maxHeight = screenH
-		} else {
-			maxHeight = min(screenH, max(12, screenH*85/100))
-		}
-	}
-
-	fixedHeight := styles.DialogStyle.GetVerticalFrameSize() + lipgloss.Height(title) + 1
-	bodyLines := strings.Split(d.renderBody(innerWidth), "\n")
-	footerLines := d.renderFooterLines(contentWidth, false)
-
+func (d *logoutDialog) layout() authModalLayout {
 	// On confirm with removable credentials, refuse blind confirmation if the
 	// terminal cannot display the status and the first line of warnings.
 	confirming := d.step == logoutStepConfirm && !d.statusLoading && d.hasRemovableCredentials()
-	minViewport := 1
+	var minViewport func(int) int
 	if confirming {
-		minViewport = lipgloss.Height(d.renderStatusSummary(innerWidth)) + 1
+		minViewport = func(innerWidth int) int {
+			return lipgloss.Height(d.renderStatusSummary(innerWidth)) + 1
+		}
 	}
-	avail := maxHeight - fixedHeight - footerRows(footerLines)
-	if len(bodyLines) > avail {
-		footerLines = d.renderFooterLines(contentWidth, true)
-		avail = maxHeight - fixedHeight - footerRows(footerLines)
-	}
-	if (d.Width() > 0 && dialogWidth > d.Width()) || (d.Height() > 0 && avail < minViewport) {
-		return d.compactLayout(confirming)
-	}
-	viewport := max(1, min(len(bodyLines), avail))
-
-	return logoutLayout{
-		dialogWidth:  dialogWidth,
-		contentWidth: contentWidth,
-		viewport:     viewport,
-		title:        title,
-		bodyLines:    bodyLines,
-		footerLines:  footerLines,
-	}
+	return d.computeModalLayout(authModalSpec{
+		title:         d.formatTitle("Sign Out"),
+		renderBody:    d.renderBody,
+		renderFooter:  d.renderFooterLines,
+		minViewport:   minViewport,
+		renderCompact: func() string { return d.compactView(confirming) },
+	})
 }
 
 // Keep the active keys visible without the frame, even on a single row.
-func (d *logoutDialog) compactLayout(confirming bool) logoutLayout {
+func (d *logoutDialog) compactView(confirming bool) string {
 	width, height := max(1, d.Width()), max(1, d.Height())
 	var body, help string
 	if confirming {
@@ -543,23 +454,7 @@ func (d *logoutDialog) compactLayout(confirming bool) logoutLayout {
 	for i, line := range lines {
 		lines[i] = ansi.Truncate(line, width, "…")
 	}
-	view := strings.Join(append(lines, help), "\n")
-	return logoutLayout{dialogWidth: lipgloss.Width(view), compact: view}
-}
-
-func renderWrappedHelpLines(width int, pairs ...string) []string {
-	if len(pairs) == 0 {
-		return nil
-	}
-	var lines []string
-	start := 0
-	for i := 2; i <= len(pairs); i += 2 {
-		if i > start+2 && common.HelpKeysWidth(pairs[start:i]...) > width {
-			lines = append(lines, strings.Split(RenderHelpKeys(width, pairs[start:i-2]...), "\n")...)
-			start = i - 2
-		}
-	}
-	return append(lines, strings.Split(RenderHelpKeys(width, pairs[start:]...), "\n")...)
+	return strings.Join(append(lines, help), "\n")
 }
 
 func (d *logoutDialog) renderFooterLines(width int, scrollable bool) []string {
@@ -571,9 +466,9 @@ func (d *logoutDialog) renderFooterLines(width int, scrollable bool) []string {
 		case d.statusLoading:
 			pairs = []string{"Esc", "cancel"}
 		case d.hasRemovableCredentials():
-			question := fmt.Sprintf("Remove local %s credentials?", d.providerName())
+			question := fmt.Sprintf("Remove local %s credentials?", d.providerDisplayName())
 			if d.status.Corrupt {
-				question = fmt.Sprintf("Remove corrupt local %s credentials file?", d.providerName())
+				question = fmt.Sprintf("Remove corrupt local %s credentials file?", d.providerDisplayName())
 			}
 			lines = append(lines, strings.Split(styles.DialogQuestionStyle.Width(width).Render(question), "\n")...)
 			if scrollable {
@@ -614,34 +509,11 @@ func (d *logoutDialog) renderFooterLines(width int, scrollable bool) []string {
 }
 
 func (d *logoutDialog) Position() (row, col int) {
-	l := d.layout()
-	return CenterPosition(d.Width(), d.Height(), l.dialogWidth, l.dialogHeight())
+	return d.centerModalPosition(d.layout())
 }
 
 func (d *logoutDialog) View() string {
-	l := d.layout()
-	if l.compact != "" {
-		return l.compact
-	}
-	d.scrollview.SetSize(l.contentWidth, l.viewport)
-	d.scrollview.SetContent(l.bodyLines, len(l.bodyLines))
-
-	row, col := CenterPosition(d.Width(), d.Height(), l.dialogWidth, l.dialogHeight())
-	frameTop := styles.DialogStyle.GetBorderTopSize() + styles.DialogStyle.GetPaddingTop()
-	frameLeft := styles.DialogStyle.GetBorderLeftSize() + styles.DialogStyle.GetPaddingLeft()
-	d.scrollview.SetPosition(col+frameLeft, row+frameTop+lipgloss.Height(l.title)+1)
-
-	parts := []string{
-		l.title,
-		RenderSeparator(l.contentWidth),
-	}
-	parts = append(parts, strings.Split(d.scrollview.View(), "\n")...)
-	if len(l.footerLines) > 0 {
-		parts = append(parts, "")
-		parts = append(parts, l.footerLines...)
-	}
-
-	return styles.DialogStyle.Width(l.dialogWidth).Render(lipgloss.JoinVertical(lipgloss.Left, parts...))
+	return d.renderModal(d.layout())
 }
 
 func (d *logoutDialog) renderBody(width int) string {
@@ -678,9 +550,8 @@ func (d *logoutDialog) renderStatusSummary(width int) string {
 
 func (d *logoutDialog) renderConfirmBody(width int) string {
 	if d.statusLoading {
-		frames := []string{"⠋", "⠙", "⠹", "⠸"}
 		return styles.InfoStyle.Width(width).Render(
-			frames[d.frame%len(frames)] + " Checking local " + d.providerName() + " credentials…",
+			d.spinnerGlyph(logoutSpinnerFrames) + " Checking local " + d.providerDisplayName() + " credentials…",
 		)
 	}
 
@@ -729,7 +600,7 @@ func (d *logoutDialog) renderConfirmBody(width int) string {
 		return strings.Join(blocks, "\n")
 	}
 
-	name := d.providerName()
+	name := d.providerDisplayName()
 	blocks := []string{d.renderStatusSummary(width)}
 	if d.staleNotice != "" {
 		blocks = append(blocks, styles.WarningStyle.Width(width).Render(d.staleNotice))
@@ -764,10 +635,9 @@ func (d *logoutDialog) renderConfirmBody(width int) string {
 }
 
 func (d *logoutDialog) renderRemovingBody(width int) string {
-	frames := []string{"⠋", "⠙", "⠹", "⠸"}
-	msg := frames[d.frame%len(frames)] + " Removing local " + d.providerName() + " credentials…"
+	msg := d.spinnerGlyph(logoutSpinnerFrames) + " Removing local " + d.providerDisplayName() + " credentials…"
 	if d.cancelling {
-		msg = frames[d.frame%len(frames)] + " Cancelling sign-out…"
+		msg = d.spinnerGlyph(logoutSpinnerFrames) + " Cancelling sign-out…"
 	}
 	return styles.InfoStyle.Width(width).Render(msg)
 }
@@ -776,7 +646,7 @@ func (d *logoutDialog) renderSuccessBody(width int) string {
 	if d.statusLoading {
 		return styles.MutedStyle.Width(width).Render("Checking active configuration…")
 	}
-	name := d.providerName()
+	name := d.providerDisplayName()
 	var blocks []string
 
 	switch {

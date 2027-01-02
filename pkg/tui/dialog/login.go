@@ -9,87 +9,26 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
 	"github.com/atotto/clipboard"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/docker/docker-agent/pkg/tui/animation"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
-	"github.com/docker/docker-agent/pkg/tui/components/scrollview"
 	"github.com/docker/docker-agent/pkg/tui/core"
 	"github.com/docker/docker-agent/pkg/tui/core/layout"
-	"github.com/docker/docker-agent/pkg/tui/dialog/common"
 	"github.com/docker/docker-agent/pkg/tui/styles"
 )
 
-const (
-	loginDialogWidthPercent   = 75
-	loginDialogMinWidth       = 52
-	loginDialogMaxWidth       = 92
-	loginSpinnerFrameDuration = animation.ChatSpinnerFrameDuration
-	loginAuthURLHyperlinkID   = "id=login-auth-url"
-)
+const loginAuthURLHyperlinkID = "id=login-auth-url"
 
 // CloseLoginDialogMsg removes the matching /login dialog instance from the
 // dialog stack without popping any other dialog (such as a tool confirmation)
 // that may have stacked on top before this message was delivered.
 type CloseLoginDialogMsg struct {
 	Owner Dialog
-}
-
-// ErrLogoutCredentialsChanged is returned by LoginProvider.Logout when the
-// stored credentials changed (or became unverifiable) between confirmation and
-// removal.
-var ErrLogoutCredentialsChanged = errors.New("stored credentials changed before sign-out")
-
-// LoginStatus describes a provider's current local credential state for
-// display in the /login and /logout dialogs. It intentionally excludes secrets.
-type LoginStatus struct {
-	SignedIn                bool
-	HasStoredFile           bool
-	AccountLabel            string
-	Corrupt                 bool
-	Unreadable              bool
-	CredentialsPath         string
-	EnvOverrideActive       bool
-	ActiveModelUsesProvider bool
-	// Fingerprint carries an opaque non-secret snapshot token passed back to
-	// LoginProvider.Logout so sign-out can refuse deleting a replacement login.
-	Fingerprint any
-}
-
-// LoginOutcome summarizes a completed sign-in for display. It carries only
-// non-secret display metadata.
-type LoginOutcome struct {
-	AccountLabel string
-}
-
-// LoginFlow represents an in-progress interactive login started by a
-// LoginProvider. Implementations own any local callback listener and must
-// release resources when Cancel or Close is called.
-type LoginFlow interface {
-	AuthURL() string
-	OpenBrowser(ctx context.Context) error
-	Wait(ctx context.Context) (LoginOutcome, error)
-	// Cancel returns context.Canceled or the result that settled first.
-	Cancel() (LoginOutcome, error)
-	Close() error
-}
-
-// LoginProvider describes one authentication provider supported by /login
-// and /logout.
-type LoginProvider struct {
-	ID           string
-	Name         string
-	CallbackNote string
-	EffectNote   string
-	Status       func() LoginStatus
-	Start        func(ctx context.Context) (LoginFlow, error)
-	Logout       func(ctx context.Context, expected any) (removed bool, err error)
 }
 
 // LoginDialogOption customizes a login dialog (primarily for testing).
@@ -108,30 +47,6 @@ func WithLoginClipboardWriter(fn func(string) error) LoginDialogOption {
 // WithLoginSuccessCommand runs cmd after the user dismisses a successful login.
 func WithLoginSuccessCommand(cmd tea.Cmd) LoginDialogOption {
 	return func(d *loginDialog) { d.onSuccess = cmd }
-}
-
-// SetAuthDiscardCommand configures cmd before an authentication dialog opens.
-func SetAuthDiscardCommand(d Dialog, cmd tea.Cmd) {
-	switch d := d.(type) {
-	case *loginDialog:
-		d.onDiscard = cmd
-	case *logoutDialog:
-		d.onDiscard = cmd
-	}
-}
-
-// DiscardAuthDialog releases a rejected dialog and reports any held prompts.
-func DiscardAuthDialog(d Dialog) tea.Cmd {
-	switch d := d.(type) {
-	case *loginDialog:
-		d.Close()
-		return d.onDiscard
-	case *logoutDialog:
-		d.Close()
-		return d.onDiscard
-	default:
-		return nil
-	}
 }
 
 type loginStep int
@@ -252,10 +167,8 @@ var loginDialogKeys = struct {
 // Each instance starts once on Init(); to retry after an error, dismiss with
 // Esc and run /login again.
 type loginDialog struct {
-	BaseDialog
+	authDialogChrome
 
-	ctx            context.Context //nolint:containedctx // Dialog owns the interactive login cancellation scope.
-	provider       LoginProvider
 	step           loginStep
 	status         LoginStatus
 	wasSignedIn    bool
@@ -265,12 +178,7 @@ type loginDialog struct {
 	authURL        string
 	cancel         context.CancelFunc
 	stopShutdown   func() bool
-	closed         bool
-	plainCopy      bool
-	plainOffset    int
-	now            func() time.Time
-	startedAt      time.Time
-	frame          int
+	plainCopy      loginPlainCopy
 	browserNotice  string
 	browserFailed  bool
 	copiedNotice   string
@@ -280,24 +188,15 @@ type loginDialog struct {
 	outcome        LoginOutcome
 	err            error
 	clipboardWrite func(string) error
-	onSuccess      tea.Cmd
-	onDiscard      tea.Cmd
-	scrollview     *scrollview.Model
 }
 
 // NewLoginDialog creates the /login modal for provider and starts its sign-in
 // flow on Init (without auto-launching a browser).
 func NewLoginDialog(ctx context.Context, provider LoginProvider, opts ...LoginDialogOption) Dialog {
 	d := &loginDialog{
-		ctx:            ctx,
-		provider:       provider,
-		step:           loginStepStarting,
-		now:            time.Now,
-		clipboardWrite: clipboard.WriteAll,
-		scrollview: scrollview.New(
-			scrollview.WithReserveScrollbarSpace(true),
-			scrollview.WithKeyMap(scrollview.ReadOnlyScrollKeyMap()),
-		),
+		authDialogChrome: newAuthDialogChrome(ctx, provider),
+		step:             loginStepStarting,
+		clipboardWrite:   clipboard.WriteAll,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -314,16 +213,11 @@ func IsLoginDialog(d Dialog) bool {
 	return ok
 }
 
-// IsAuthDialog reports whether d is either the /login or /logout dialog.
-func IsAuthDialog(d Dialog) bool {
-	return IsLoginDialog(d) || IsLogoutDialog(d)
-}
-
 // FixedPosition reports whether the dialog is currently showing the borderless
 // full-width plain-text URL copy view, which must stay anchored at column 0
 // with no drag offset.
 func (d *loginDialog) FixedPosition() bool {
-	return d.step == loginStepAuthorizing && d.plainCopy
+	return d.step == loginStepAuthorizing && d.plainCopy.active
 }
 
 // UsesNativeTextSelection reports whether the dialog is showing its borderless
@@ -334,23 +228,11 @@ func (d *loginDialog) UsesNativeTextSelection() bool {
 }
 
 func (d *loginDialog) setPlainCopy(on bool) {
-	if d.plainCopy == on {
-		return
-	}
-	d.plainCopy = on
-	d.plainOffset = 0
-	if on {
+	if d.plainCopy.setActive(on) && on {
 		// Release any active scrollbar pointer/animation lease before
 		// activeScrollview() hides the scrollview from the dialog manager.
 		d.scrollview.ClearScrollbarPointer()
 	}
-}
-
-func (d *loginDialog) currentTime() time.Time {
-	if d.now != nil {
-		return d.now()
-	}
-	return time.Now()
 }
 
 func (d *loginDialog) closeSelfCmd() tea.Cmd {
@@ -388,8 +270,7 @@ func (d *loginDialog) cancelActive() <-chan loginCompletedMsg {
 	}
 	d.flow = nil
 	d.authURL = ""
-	d.plainCopy = false
-	d.plainOffset = 0
+	d.plainCopy = loginPlainCopy{}
 	d.browserNotice = ""
 	d.browserFailed = false
 	d.copiedNotice = ""
@@ -433,8 +314,7 @@ func (d *loginDialog) start() tea.Cmd {
 	}
 
 	d.step = loginStepStarting
-	d.startedAt = d.currentTime()
-	d.frame = 0
+	d.resetSpinner()
 	flowCtx, cancel := context.WithCancel(d.ctx)
 	d.flowCtx = flowCtx
 	d.cancel = cancel
@@ -457,7 +337,7 @@ func (d *loginDialog) start() tea.Cmd {
 		}
 		return loginStartedMsg{owner: d, flow: flow, err: err}
 	}
-	return tea.Batch(startCmd, d.tick())
+	return tea.Batch(startCmd, d.spinnerTick(loginTickMsg{owner: d}))
 }
 
 func (d *loginDialog) waitForFlow(flow LoginFlow, waitCtx context.Context) tea.Cmd {
@@ -465,12 +345,6 @@ func (d *loginDialog) waitForFlow(flow LoginFlow, waitCtx context.Context) tea.C
 		outcome, err := flow.Wait(waitCtx)
 		return loginCompletedMsg{owner: d, outcome: outcome, err: err}
 	}
-}
-
-func (d *loginDialog) tick() tea.Cmd {
-	return tea.Tick(loginSpinnerFrameDuration, func(time.Time) tea.Msg {
-		return loginTickMsg{owner: d}
-	})
 }
 
 func (d *loginDialog) openInBrowser() tea.Cmd {
@@ -570,8 +444,7 @@ func (d *loginDialog) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		cmd := d.SetSize(msg.Width, msg.Height)
 		if d.FixedPosition() {
-			_, _, offset, _ := d.plainCopyLayout()
-			d.plainOffset = offset
+			d.plainCopy.clampOffset(d.authURL, d.Width(), d.Height())
 		}
 		return d, cmd
 
@@ -709,8 +582,8 @@ func (d *loginDialog) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 			return d, nil
 		}
 		if d.step == loginStepStarting || d.step == loginStepAuthorizing {
-			d.frame = animation.TimedStep(d.currentTime().Sub(d.startedAt), loginSpinnerFrameDuration)
-			cmd := d.tick()
+			d.advanceSpinner()
+			cmd := d.spinnerTick(loginTickMsg{owner: d})
 			return d, cmd
 		}
 		return d, nil
@@ -746,10 +619,10 @@ func (d *loginDialog) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 			case key.Matches(msg, loginDialogKeys.Save):
 				return d.saveAuthURL()
 			case key.Matches(msg, loginDialogKeys.Plain):
-				d.setPlainCopy(!d.plainCopy)
+				d.setPlainCopy(!d.plainCopy.active)
 			default:
 				if d.FixedPosition() {
-					d.handlePlainCopyScrollKey(msg)
+					d.plainCopy.handleScrollKey(msg, d.authURL, d.Width(), d.Height())
 				}
 			}
 		}
@@ -766,20 +639,6 @@ func (d *loginDialog) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 		}
 	}
 	return nil
-}
-
-func (d *loginDialog) providerDisplayName() string {
-	if d.provider.Name != "" {
-		return d.provider.Name
-	}
-	return "Provider"
-}
-
-func (d *loginDialog) dialogTitle() string {
-	if d.provider.Name != "" {
-		return "Sign In — " + d.provider.Name
-	}
-	return "Sign In"
 }
 
 func (d *loginDialog) closeWithCancelNotice() tea.Cmd {
@@ -806,69 +665,15 @@ func (d *loginDialog) cancelNotice(outcome LoginOutcome, err error) tea.Cmd {
 	return tea.Sequence(notification.SuccessCmd(msg), d.onSuccess)
 }
 
-type loginLayout struct {
-	dialogWidth  int
-	contentWidth int
-	viewport     int
-	title        string
-	bodyLines    []string
-	helpLines    []string
-}
-
-func (l loginLayout) dialogHeight() int {
-	footer := 0
-	if len(l.helpLines) > 0 {
-		footer = 1 + len(l.helpLines)
-	}
-	return l.viewport + styles.DialogStyle.GetVerticalFrameSize() + lipgloss.Height(l.title) + 1 + footer
-}
-
-func (d *loginDialog) layout() loginLayout {
-	dialogWidth := d.ComputeDialogWidth(loginDialogWidthPercent, loginDialogMinWidth, loginDialogMaxWidth)
-	contentWidth := max(1, d.ContentWidth(dialogWidth, 2))
-	innerWidth := max(1, contentWidth-d.scrollview.ReservedCols())
-
-	bodyLines := strings.Split(d.renderBody(innerWidth), "\n")
-	title := RenderTitle(d.dialogTitle(), contentWidth, styles.DialogTitleStyle)
-
-	maxHeight := 32
-	if screenH := d.Height(); screenH > 0 {
-		if screenH <= 18 {
-			maxHeight = screenH
-		} else {
-			maxHeight = min(screenH, max(12, screenH*85/100))
-		}
-	}
-
-	fixedHeight := styles.DialogStyle.GetVerticalFrameSize() + lipgloss.Height(title) + 1
-	helpLines := d.renderHelpLines(contentWidth, false)
-	viewport := max(1, min(len(bodyLines), maxHeight-fixedHeight-footerRows(helpLines)))
-	if len(bodyLines) > viewport {
-		helpLines = d.renderHelpLines(contentWidth, true)
-	}
-
-	// Keep the last help line (which contains Esc) visible on short screens.
-	maxHelp := max(1, maxHeight-fixedHeight-2)
-	if len(helpLines) > maxHelp {
-		helpLines = helpLines[len(helpLines)-maxHelp:]
-	}
-	viewport = max(1, min(len(bodyLines), maxHeight-fixedHeight-footerRows(helpLines)))
-
-	return loginLayout{
-		dialogWidth:  dialogWidth,
-		contentWidth: contentWidth,
-		viewport:     viewport,
-		title:        title,
-		bodyLines:    bodyLines,
-		helpLines:    helpLines,
-	}
-}
-
-func footerRows(helpLines []string) int {
-	if len(helpLines) == 0 {
-		return 0
-	}
-	return 1 + len(helpLines)
+func (d *loginDialog) layout() authModalLayout {
+	return d.computeModalLayout(authModalSpec{
+		title:      d.formatTitle("Sign In"),
+		renderBody: d.renderBody,
+		renderFooter: func(w int, scrollable bool) []string {
+			return renderWrappedHelpLines(w, d.helpPairs(scrollable)...)
+		},
+		trimFooterToFit: true,
+	})
 }
 
 func (d *loginDialog) helpPairs(scrollable bool) []string {
@@ -891,149 +696,18 @@ func (d *loginDialog) helpPairs(scrollable bool) []string {
 	return pairs
 }
 
-func (d *loginDialog) renderHelpLines(width int, scrollable bool) []string {
-	pairs := d.helpPairs(scrollable)
-	if len(pairs) == 0 {
-		return nil
-	}
-	var lines []string
-	start := 0
-	for i := 2; i <= len(pairs); i += 2 {
-		if i > start+2 && common.HelpKeysWidth(pairs[start:i]...) > width {
-			lines = append(lines, strings.Split(RenderHelpKeys(width, pairs[start:i-2]...), "\n")...)
-			start = i - 2
-		}
-	}
-	return append(lines, strings.Split(RenderHelpKeys(width, pairs[start:]...), "\n")...)
-}
-
-func (d *loginDialog) handlePlainCopyScrollKey(msg tea.KeyPressMsg) {
-	_, urlLines, offset, visible := d.plainCopyLayout()
-	maxOffset := max(0, len(urlLines)-visible)
-	if maxOffset == 0 {
-		d.plainOffset = 0
-		return
-	}
-	switch {
-	case key.Matches(msg, loginDialogKeys.Up):
-		d.plainOffset = max(0, offset-1)
-	case key.Matches(msg, loginDialogKeys.Down):
-		d.plainOffset = min(maxOffset, offset+1)
-	case key.Matches(msg, loginDialogKeys.PgUp):
-		d.plainOffset = max(0, offset-visible)
-	case key.Matches(msg, loginDialogKeys.PgDown):
-		d.plainOffset = min(maxOffset, offset+visible)
-	case key.Matches(msg, loginDialogKeys.Home):
-		d.plainOffset = 0
-	case key.Matches(msg, loginDialogKeys.End):
-		d.plainOffset = maxOffset
-	}
-}
-
-func (d *loginDialog) plainCopyWidth() int {
-	if d.Width() > 0 {
-		return d.Width()
-	}
-	return loginDialogMaxWidth
-}
-
-func (d *loginDialog) plainCopyLayout() (width int, urlLines []string, offset, visible int) {
-	width = max(1, d.plainCopyWidth())
-	urlLines = strings.Split(wrapHard(d.authURL, width), "\n")
-	visible = len(urlLines)
-	if screenH := d.Height(); screenH > 0 {
-		visible = min(visible, max(1, screenH-1))
-	}
-	maxOffset := max(0, len(urlLines)-visible)
-	offset = min(max(0, d.plainOffset), maxOffset)
-	return width, urlLines, offset, visible
-}
-
 func (d *loginDialog) Position() (row, col int) {
 	if d.FixedPosition() {
-		_, _, _, visible := d.plainCopyLayout()
-		height := visible + 1
-		return max(0, (d.Height()-height)/2), 0
+		return d.plainCopy.position(d.authURL, d.Width(), d.Height())
 	}
-	l := d.layout()
-	return CenterPosition(d.Width(), d.Height(), l.dialogWidth, l.dialogHeight())
+	return d.centerModalPosition(d.layout())
 }
 
 func (d *loginDialog) View() string {
 	if d.FixedPosition() {
-		return d.renderPlainCopy()
+		return d.plainCopy.render(d.authURL, d.Width(), d.Height(), d.copyPending, d.copyFailed, d.copiedNotice != "")
 	}
-
-	l := d.layout()
-	d.scrollview.SetSize(l.contentWidth, l.viewport)
-	d.scrollview.SetContent(l.bodyLines, len(l.bodyLines))
-
-	row, col := CenterPosition(d.Width(), d.Height(), l.dialogWidth, l.dialogHeight())
-	frameTop := styles.DialogStyle.GetBorderTopSize() + styles.DialogStyle.GetPaddingTop()
-	frameLeft := styles.DialogStyle.GetBorderLeftSize() + styles.DialogStyle.GetPaddingLeft()
-	d.scrollview.SetPosition(col+frameLeft, row+frameTop+lipgloss.Height(l.title)+1)
-
-	parts := []string{
-		l.title,
-		RenderSeparator(l.contentWidth),
-	}
-	parts = append(parts, strings.Split(d.scrollview.View(), "\n")...)
-	if len(l.helpLines) > 0 {
-		parts = append(parts, "")
-		parts = append(parts, l.helpLines...)
-	}
-
-	return styles.DialogStyle.Width(l.dialogWidth).Render(lipgloss.JoinVertical(lipgloss.Left, parts...))
-}
-
-func (d *loginDialog) renderPlainCopy() string {
-	width, urlLines, offset, visible := d.plainCopyLayout()
-	rows := make([]string, 0, visible+1)
-	for _, seg := range urlLines[offset : offset+visible] {
-		pad := strings.Repeat(" ", max(0, width-ansi.StringWidth(seg)))
-		rows = append(rows,
-			ansi.SetHyperlink(d.authURL, loginAuthURLHyperlinkID)+
-				styles.InfoStyle.Render(seg)+
-				ansi.ResetHyperlink()+
-				styles.BaseStyle.Render(pad),
-		)
-	}
-	rows = append(rows, d.renderPlainCopyHelpLine(width, offset, visible, len(urlLines)))
-	return strings.Join(rows, "\n")
-}
-
-func (d *loginDialog) renderPlainCopyHelpLine(width, offset, visible, total int) string {
-	var prefix string
-	switch {
-	case d.copyPending:
-		prefix = styles.MutedStyle.Render("Copying…") + "  "
-	case d.copyFailed:
-		prefix = styles.WarningStyle.Render("Copy failed") + "  "
-	case d.copiedNotice != "":
-		prefix = styles.SuccessStyle.Render("Copied") + "  "
-	case total > visible:
-		prefix = styles.MutedStyle.Render(fmt.Sprintf("%d-%d/%d", offset+1, offset+visible, total)) + "  "
-	default:
-		prefix = styles.MutedStyle.Render("Select URL") + "  "
-	}
-
-	var keys []string
-	if total > visible {
-		keys = []string{"s", "save", "↑/↓", "", "p", "dialog", "Esc", "cancel"}
-	} else {
-		keys = []string{"s", "save", "p", "dialog", "Esc", "cancel", "o", "open", "c", "copy"}
-	}
-	parts := make([]string, 0, len(keys)/2)
-	for i := 0; i < len(keys); i += 2 {
-		part := styles.HighlightWhiteStyle.Render(keys[i])
-		if keys[i+1] != "" {
-			part += " " + styles.SecondaryStyle.Render(keys[i+1])
-		}
-		parts = append(parts, part)
-	}
-	line := ansi.Truncate(prefix+strings.Join(parts, " "), width, "…")
-	pad := strings.Repeat(" ", max(0, width-ansi.StringWidth(line)))
-	return line + styles.BaseStyle.Render(pad)
+	return d.renderModal(d.layout())
 }
 
 func (d *loginDialog) renderBody(width int) string {
@@ -1051,16 +725,8 @@ func (d *loginDialog) renderBody(width int) string {
 	}
 }
 
-func (d *loginDialog) spinnerGlyph() string {
-	frames := animation.Chat.Frames()
-	if len(frames) == 0 {
-		return "⠋"
-	}
-	return frames[d.frame%len(frames)]
-}
-
 func (d *loginDialog) renderStartingBody(width int) string {
-	return styles.InfoStyle.Width(width).Render(d.spinnerGlyph() + " Starting local sign-in callback…")
+	return styles.InfoStyle.Width(width).Render(d.spinnerGlyph(animation.Chat.Frames()) + " Starting local sign-in callback…")
 }
 
 func (d *loginDialog) renderAuthorizingBody(width int) string {
@@ -1068,7 +734,7 @@ func (d *loginDialog) renderAuthorizingBody(width int) string {
 	if d.saveNotice != "" {
 		c.AddContent(styles.InfoStyle.Width(width).Render(d.saveNotice))
 	}
-	c.AddContent(styles.InfoStyle.Width(width).Render(d.spinnerGlyph() + " Waiting for sign-in to complete…"))
+	c.AddContent(styles.InfoStyle.Width(width).Render(d.spinnerGlyph(animation.Chat.Frames()) + " Waiting for sign-in to complete…"))
 
 	// Keep the shared-scope warning visible before authorization on short screens.
 
@@ -1184,41 +850,10 @@ func (d *loginDialog) renderErrorBody(width int) string {
 	return c.Build()
 }
 
-// sanitizeTerminalText strips ANSI escape sequences and replaces any remaining
-// C0/C1 control characters so untrusted error strings cannot inject terminal
-// control sequences into the rendered modal.
-func sanitizeTerminalText(s string) string {
-	stripped := ansi.Strip(s)
-	return strings.Map(func(r rune) rune {
-		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
-			return ' '
-		}
-		return r
-	}, stripped)
-}
-
 func renderHyperlinkedURL(url string, width int) string {
 	lines := strings.Split(wrapHard(url, width), "\n")
 	for i, seg := range lines {
 		lines[i] = ansi.SetHyperlink(url, loginAuthURLHyperlinkID) + styles.InfoStyle.Render(seg) + ansi.ResetHyperlink()
 	}
 	return strings.Join(lines, "\n")
-}
-
-// wrapHard breaks s into lines of at most width runes so long URLs stay inside
-// the dialog border without truncating query parameters.
-func wrapHard(s string, width int) string {
-	if width <= 0 || len(s) <= width {
-		return s
-	}
-	runes := []rune(s)
-	var b strings.Builder
-	for i := 0; i < len(runes); i += width {
-		if i > 0 {
-			b.WriteByte('\n')
-		}
-		end := min(i+width, len(runes))
-		b.WriteString(string(runes[i:end]))
-	}
-	return b.String()
 }
