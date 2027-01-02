@@ -275,6 +275,9 @@ func (s *Session) Restart() error {
 	s.cancelActiveLocked()
 	if rt, ok := s.rt.(*dagentruntime.LocalRuntime); ok {
 		rt.ForgetMCPApps()
+		if s.session != nil && s.session.ID != "" {
+			rt.ReleaseSession(s.session.ID)
+		}
 	}
 	s.resetConversationLocked()
 	return nil

@@ -180,8 +180,10 @@ func (c *remoteMCPClient) Initialize(ctx context.Context, req *gomcp.InitializeR
 		opts.Capabilities.AddExtension(tasksExtension, nil)
 	}
 	client := gomcp.NewClient(impl, opts)
+	var skills *skillClient
 	if c.skillsEnabled() {
-		if err := c.enableSkills(client); err != nil {
+		skills, err = newSkillClient(client)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -204,7 +206,7 @@ func (c *remoteMCPClient) Initialize(ctx context.Context, req *gomcp.InitializeR
 		return nil, enrichConnectError(err, oauthT)
 	}
 
-	c.setSessionWithTasks(session, tasks)
+	c.setSessionWithTasksAndSkills(session, tasks, skills)
 	c.mu.RLock()
 	hasEvents := c.events != nil
 	c.mu.RUnlock()

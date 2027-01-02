@@ -510,6 +510,7 @@ func (d *delegationRunner) runForwarding(ctx context.Context, parent *session.Se
 
 	req.worktreePrompt = d.worktreePrompt
 	s := newSubSession(parent, req.SubSessionConfig, child)
+	defer r.ReleaseSession(s.ID)
 
 	if switchCurrent {
 		defer d.swapCurrentAgent(ctx, parent, s.ID, callerAgent, child, evts)()
@@ -608,6 +609,7 @@ func (d *delegationRunner) runCollecting(ctx context.Context, executionRuntime *
 	}
 
 	s = newSubSession(parent, cfg, child)
+	defer executionRuntime.ReleaseSession(s.ID)
 	d.emitEvent(ctx, BackgroundAgentStatus(s.ID, cfg.AgentName, true))
 
 	// subagent_stop fires after the background sub-session has fully

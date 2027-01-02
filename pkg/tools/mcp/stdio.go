@@ -83,8 +83,11 @@ func (c *stdioMCPClient) Initialize(ctx context.Context, req *gomcp.InitializeRe
 		Version: "1.0.0",
 	}, opts)
 
+	var skills *skillClient
 	if c.skillsEnabled() {
-		if err := c.enableSkills(client); err != nil {
+		var err error
+		skills, err = newSkillClient(client)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -159,7 +162,7 @@ func (c *stdioMCPClient) Initialize(ctx context.Context, req *gomcp.InitializeRe
 		return nil, connectCtx.Err()
 	}
 
-	c.setSessionWithTasks(session, tasks)
+	c.setSessionWithTasksAndSkills(session, tasks, skills)
 
 	return session.InitializeResult(), nil
 }

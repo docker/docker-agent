@@ -36,8 +36,17 @@ func (a *App) retireActiveRun() {
 }
 
 func (a *App) switchSession(ctx context.Context, sess *session.Session) {
+	var prevSessionID string
+	if a.session != nil {
+		prevSessionID = a.session.ID
+	}
 	a.applyAgentLimits(sess)
 	a.session = sess
+	if prevSessionID != "" && (sess == nil || sess.ID != prevSessionID) {
+		if releaser, ok := a.runtime.(interface{ ReleaseSession(sessionID string) }); ok {
+			releaser.ReleaseSession(prevSessionID)
+		}
+	}
 	a.notifySessionChange(ctx, sess)
 	// Clear first message so it won't be re-sent on re-init
 	a.firstMessage = nil

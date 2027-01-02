@@ -3137,3 +3137,66 @@ func TestTransferTask_NestedForegroundEmitsSwitchingAndRestores(t *testing.T) {
 		{false, "lead", "root"},
 	}, got)
 }
+
+type recordingSessionReleaserToolSet struct {
+	mu       sync.Mutex
+	released []string
+}
+
+func (s *recordingSessionReleaserToolSet) Tools(context.Context) ([]tools.Tool, error) {
+	return nil, nil
+}
+
+func (s *recordingSessionReleaserToolSet) ReleaseSession(sessionID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.released = append(s.released, sessionID)
+}
+
+func TestDelegationReleasesChildSessionOnCompletion(t *testing.T) {
+	t.Parallel()
+
+	ts := &recordingSessionReleaserToolSet{}
+	worker := agent.New("worker", "worker agent",
+		agent.WithModel(&queueProvider{
+			id: "test/worker-model",
+			streams: []chat.MessageStream{
+				newStreamBuilder().AddContent("worker-done").AddStopWithUsage(10, 5).Build(),
+			},
+		}),
+		agent.WithToolSets(ts),
+	)
+	root := agent.New("root", "root agent",
+		agent.WithModel(&queueProvider{
+			id: "test/root-model",
+			streams: []chat.MessageStream{
+				newStreamBuilder().AddToolCallWithStop("tc_worker", transfertask.ToolNameTransferTask, `{"agent":"worker","task":"do work"}`).Build(),
+				newStreamBuilder().AddContent("root-done").AddStopWithUsage(10, 5).Build(),
+			},
+		}),
+		agent.WithSubAgents(worker),
+		agent.WithToolSets(transfertask.New()),
+	)
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root, worker)), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+	sess := session.New(session.WithUserMessage("Delegate"), session.WithToolsApproved(true))
+	var childID string
+	for ev := range rt.RunStream(t.Context(), sess) {
+		if done, ok := ev.(*SubSessionCompletedEvent); ok {
+			if sub, ok := done.SubSession.(*session.Session); ok {
+				childID = sub.ID
+			}
+		}
+	}
+
+	require.NotEmpty(t, childID)
+	require.NotEqual(t, sess.ID, childID)
+
+	ts.mu.Lock()
+	released := slices.Clone(ts.released)
+	ts.mu.Unlock()
+	assert.Contains(t, released, childID)
+	assert.NotContains(t, released, sess.ID)
+}

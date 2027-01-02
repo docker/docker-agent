@@ -96,6 +96,28 @@ func (r *LocalRuntime) ForgetMCPApps() {
 	}
 }
 
+// ReleaseSession releases per-conversation acting-window state held by toolsets
+// (such as MCP skill manifests) for a retired conversation ID.
+func (r *LocalRuntime) ReleaseSession(sessionID string) {
+	if sessionID == "" || r.team == nil {
+		return
+	}
+	type sessionReleaser interface {
+		ReleaseSession(sessionID string)
+	}
+	for _, name := range r.team.AgentNames() {
+		a, err := r.team.Agent(name)
+		if err != nil {
+			continue
+		}
+		for _, set := range a.ToolSets() {
+			for _, rel := range tools.FindAll[sessionReleaser](set) {
+				rel.ReleaseSession(sessionID)
+			}
+		}
+	}
+}
+
 func (apps *appRegistry) close() {
 	apps.mu.Lock()
 	defer apps.mu.Unlock()
