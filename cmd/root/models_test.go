@@ -997,6 +997,29 @@ func providerLookupWithEndpoint(provider, endpoint string) func(string) (catalog
 	}
 }
 
+func TestModelsListCommand_HIPSLiveDiscovery(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v1/models", r.URL.Path)
+		assert.Equal(t, "Bearer hips_test", r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"glm-live-only"},{"id":"qwen3-embedding-8b"}]}`))
+	}))
+	defer server.Close()
+
+	var buf bytes.Buffer
+	cmd := newModelsCmdWithProviderLookup(
+		providerLookupWithEndpoint("hips", server.URL+"/v1"),
+		withTestConfig(map[string]string{"HIPS_API_KEY": "hips_test"}),
+	)
+	cmd.SetOut(&buf)
+	cmd.SetErr(&buf)
+	cmd.SetArgs([]string{"--provider", "hips"})
+	require.NoError(t, cmd.Execute())
+	assert.Contains(t, buf.String(), "glm-live-only")
+	assert.Contains(t, buf.String(), "deepseek-v4.1-flash")
+	assert.NotContains(t, buf.String(), "qwen3-embedding-8b")
+}
+
 func TestModelsListCommand_LunarouteLiveDiscovery(t *testing.T) {
 	var requests atomic.Int32
 	original, ok := catalog.Find("lunaroute")
