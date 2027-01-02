@@ -317,7 +317,7 @@ func (d *ToolSet) Tools(context.Context) ([]tools.Tool, error) {
 				ReadOnlyHint: true,
 			},
 		},
-		{
+		tools.WithCatalogActivator(tools.Tool{
 			Name:         ToolNameAddTool,
 			Category:     "deferred",
 			Description:  "Activate a deferred tool by name, making it available for use. Use search_tool first to find available tools.",
@@ -328,7 +328,7 @@ func (d *ToolSet) Tools(context.Context) ([]tools.Tool, error) {
 				Title:        "Add Tool",
 				ReadOnlyHint: true,
 			},
-		},
+		}, d),
 	}
 
 	for _, tool := range d.activatedTools {
