@@ -316,7 +316,14 @@ func configuredCompactionBudgetWarnings(r *LocalRuntime, c *compactionBudget) {
 		r.ensureBudget()
 		budget := r.currentBudget()
 		warnUnpriced := !budget.unpricedSpend()
-		return withSharedBudget(budget), func(parent *session.Session, a *agent.Agent, events EventSink) {
+		shareBudget := func(child *LocalRuntime) {
+			withSharedBudget(budget)(child)
+			if budget != nil {
+				// A synchronous summary has its own runtime, but its POST stream belongs to the caller.
+				child.delegation.setRetainedPOSTBudgetWarningHandler(r.root().delegation.handoffPOSTBudgetWarning)
+			}
+		}
+		return shareBudget, func(parent *session.Session, a *agent.Agent, events EventSink) {
 			if budget == nil {
 				return
 			}
