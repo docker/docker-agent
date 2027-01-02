@@ -81,10 +81,10 @@ func TestElicitationInputsRefreshOnThemeChange(t *testing.T) {
 	d := NewElicitationDialog("Enter a value", nil, nil)
 	el := d.(*ElicitationDialog)
 	before := switchToContrastingTheme(t)
-	require.Equal(t, before, el.responseInput.Styles())
+	require.Equal(t, before, el.form.responseInput.Styles())
 
 	updated, _ := d.Update(messages.ThemeChangedMsg{})
-	assert.Equal(t, styles.DialogInputStyle, updated.(*ElicitationDialog).responseInput.Styles())
+	assert.Equal(t, styles.DialogInputStyle, updated.(*ElicitationDialog).form.responseInput.Styles())
 }
 
 func TestMCPPromptInputsRefreshOnThemeChange(t *testing.T) {
@@ -114,5 +114,5 @@ func TestThemeChangeReachesStackedDialogs(t *testing.T) {
 
 	_, _ = mgr.Update(messages.ThemeChangedMsg{})
 	assert.Equal(t, styles.DialogInputStyle, mgr.stack[0].dialog.(*commandPaletteDialog).textInput.Styles(), "bottom dialog")
-	assert.Equal(t, styles.DialogInputStyle, mgr.stack[1].dialog.(*ElicitationDialog).responseInput.Styles(), "top dialog")
+	assert.Equal(t, styles.DialogInputStyle, mgr.stack[1].dialog.(*ElicitationDialog).form.responseInput.Styles(), "top dialog")
 }

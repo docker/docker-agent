@@ -72,7 +72,7 @@ func TestNewElicitationDialog(t *testing.T) {
 			require.True(t, ok)
 			assert.Equal(t, tt.message, ed.message)
 			assert.Equal(t, tt.expectedTitle, ed.title)
-			assert.Equal(t, tt.hasFreeFormInput, ed.hasFreeFormInput())
+			assert.Equal(t, tt.hasFreeFormInput, ed.form.IsFreeForm())
 		})
 	}
 }
@@ -108,7 +108,7 @@ func TestElicitationDialog_collectAndValidate(t *testing.T) {
 				"properties": map[string]any{"name": map[string]any{"type": "string"}},
 				"required":   []any{"name"},
 			},
-			setupInputs:   func(d *ElicitationDialog) { d.inputs[0].SetValue("test_name") },
+			setupInputs:   func(d *ElicitationDialog) { d.form.inputs[0].SetValue("test_name") },
 			expectedValid: true,
 			expectedKeys:  []string{"name"},
 		},
@@ -118,7 +118,7 @@ func TestElicitationDialog_collectAndValidate(t *testing.T) {
 				"type":       "object",
 				"properties": map[string]any{"enabled": map[string]any{"type": "boolean"}},
 			},
-			setupInputs:   func(d *ElicitationDialog) { d.boolValues[0] = true },
+			setupInputs:   func(d *ElicitationDialog) { d.form.boolValues[0] = true },
 			expectedValid: true,
 			expectedKeys:  []string{"enabled"},
 		},
@@ -129,7 +129,7 @@ func TestElicitationDialog_collectAndValidate(t *testing.T) {
 				"properties": map[string]any{"count": map[string]any{"type": "integer"}},
 				"required":   []any{"count"},
 			},
-			setupInputs:   func(d *ElicitationDialog) { d.inputs[0].SetValue("not_a_number") },
+			setupInputs:   func(d *ElicitationDialog) { d.form.inputs[0].SetValue("not_a_number") },
 			expectedValid: false,
 		},
 		{
@@ -139,7 +139,7 @@ func TestElicitationDialog_collectAndValidate(t *testing.T) {
 				"properties": map[string]any{"count": map[string]any{"type": "integer"}},
 				"required":   []any{"count"},
 			},
-			setupInputs:   func(d *ElicitationDialog) { d.inputs[0].SetValue("42") },
+			setupInputs:   func(d *ElicitationDialog) { d.form.inputs[0].SetValue("42") },
 			expectedValid: true,
 			expectedKeys:  []string{"count"},
 		},
@@ -150,7 +150,7 @@ func TestElicitationDialog_collectAndValidate(t *testing.T) {
 				"properties": map[string]any{"color": map[string]any{"type": "string", "enum": []any{"red", "green", "blue"}}},
 				"required":   []any{"color"},
 			},
-			setupInputs:   func(d *ElicitationDialog) { d.enumIndexes[0] = 0 }, // select "red"
+			setupInputs:   func(d *ElicitationDialog) { d.form.enumIndexes[0] = 0 }, // select "red"
 			expectedValid: true,
 			expectedKeys:  []string{"color"},
 		},
@@ -161,7 +161,7 @@ func TestElicitationDialog_collectAndValidate(t *testing.T) {
 				"title":     "Name",
 				"minLength": float64(5),
 			},
-			setupInputs:   func(d *ElicitationDialog) { d.inputs[0].SetValue("abc") }, // 3 chars, need 5
+			setupInputs:   func(d *ElicitationDialog) { d.form.inputs[0].SetValue("abc") }, // 3 chars, need 5
 			expectedValid: false,
 		},
 		{
@@ -171,7 +171,7 @@ func TestElicitationDialog_collectAndValidate(t *testing.T) {
 				"title":     "Name",
 				"minLength": float64(3),
 			},
-			setupInputs:   func(d *ElicitationDialog) { d.inputs[0].SetValue("abcde") },
+			setupInputs:   func(d *ElicitationDialog) { d.form.inputs[0].SetValue("abcde") },
 			expectedValid: true,
 			expectedKeys:  []string{"Name"},
 		},
@@ -182,7 +182,7 @@ func TestElicitationDialog_collectAndValidate(t *testing.T) {
 				"title":  "Email",
 				"format": "email",
 			},
-			setupInputs:   func(d *ElicitationDialog) { d.inputs[0].SetValue("not-an-email") },
+			setupInputs:   func(d *ElicitationDialog) { d.form.inputs[0].SetValue("not-an-email") },
 			expectedValid: false,
 		},
 		{
@@ -192,7 +192,7 @@ func TestElicitationDialog_collectAndValidate(t *testing.T) {
 				"title":  "Email",
 				"format": "email",
 			},
-			setupInputs:   func(d *ElicitationDialog) { d.inputs[0].SetValue("test@example.com") },
+			setupInputs:   func(d *ElicitationDialog) { d.form.inputs[0].SetValue("test@example.com") },
 			expectedValid: true,
 			expectedKeys:  []string{"Email"},
 		},
@@ -203,7 +203,7 @@ func TestElicitationDialog_collectAndValidate(t *testing.T) {
 				"title":  "Website",
 				"format": "uri",
 			},
-			setupInputs:   func(d *ElicitationDialog) { d.inputs[0].SetValue("not-a-url") },
+			setupInputs:   func(d *ElicitationDialog) { d.form.inputs[0].SetValue("not-a-url") },
 			expectedValid: false,
 		},
 		{
@@ -213,7 +213,7 @@ func TestElicitationDialog_collectAndValidate(t *testing.T) {
 				"title":  "Website",
 				"format": "uri",
 			},
-			setupInputs:   func(d *ElicitationDialog) { d.inputs[0].SetValue("https://example.com") },
+			setupInputs:   func(d *ElicitationDialog) { d.form.inputs[0].SetValue("https://example.com") },
 			expectedValid: true,
 			expectedKeys:  []string{"Website"},
 		},
@@ -224,7 +224,7 @@ func TestElicitationDialog_collectAndValidate(t *testing.T) {
 				"title":  "Birthday",
 				"format": "date",
 			},
-			setupInputs:   func(d *ElicitationDialog) { d.inputs[0].SetValue("2024-01-15") },
+			setupInputs:   func(d *ElicitationDialog) { d.form.inputs[0].SetValue("2024-01-15") },
 			expectedValid: true,
 			expectedKeys:  []string{"Birthday"},
 		},
@@ -235,7 +235,7 @@ func TestElicitationDialog_collectAndValidate(t *testing.T) {
 				"title":   "Code",
 				"pattern": "^[A-Z]{3}$",
 			},
-			setupInputs:   func(d *ElicitationDialog) { d.inputs[0].SetValue("abc") },
+			setupInputs:   func(d *ElicitationDialog) { d.form.inputs[0].SetValue("abc") },
 			expectedValid: false,
 		},
 		{
@@ -245,7 +245,7 @@ func TestElicitationDialog_collectAndValidate(t *testing.T) {
 				"title":   "Code",
 				"pattern": "^[A-Z]{3}$",
 			},
-			setupInputs:   func(d *ElicitationDialog) { d.inputs[0].SetValue("ABC") },
+			setupInputs:   func(d *ElicitationDialog) { d.form.inputs[0].SetValue("ABC") },
 			expectedValid: true,
 			expectedKeys:  []string{"Code"},
 		},
@@ -256,7 +256,7 @@ func TestElicitationDialog_collectAndValidate(t *testing.T) {
 				"title":   "Age",
 				"minimum": float64(18),
 			},
-			setupInputs:   func(d *ElicitationDialog) { d.inputs[0].SetValue("15") },
+			setupInputs:   func(d *ElicitationDialog) { d.form.inputs[0].SetValue("15") },
 			expectedValid: false,
 		},
 		{
@@ -266,7 +266,7 @@ func TestElicitationDialog_collectAndValidate(t *testing.T) {
 				"title":   "Age",
 				"minimum": float64(18),
 			},
-			setupInputs:   func(d *ElicitationDialog) { d.inputs[0].SetValue("25") },
+			setupInputs:   func(d *ElicitationDialog) { d.form.inputs[0].SetValue("25") },
 			expectedValid: true,
 			expectedKeys:  []string{"Age"},
 		},
@@ -277,7 +277,7 @@ func TestElicitationDialog_collectAndValidate(t *testing.T) {
 				"title":   "Count",
 				"maximum": float64(100),
 			},
-			setupInputs:   func(d *ElicitationDialog) { d.inputs[0].SetValue("150") },
+			setupInputs:   func(d *ElicitationDialog) { d.form.inputs[0].SetValue("150") },
 			expectedValid: false,
 		},
 	}
@@ -290,7 +290,7 @@ func TestElicitationDialog_collectAndValidate(t *testing.T) {
 				tt.setupInputs(dialog)
 			}
 
-			content, firstErrorIdx := dialog.collectAndValidate()
+			content, firstErrorIdx := dialog.form.CollectAndValidate()
 			valid := firstErrorIdx < 0
 			assert.Equal(t, tt.expectedValid, valid)
 
@@ -316,12 +316,12 @@ func TestElicitationDialog_PasswordFieldMaskedAndUntrimmed(t *testing.T) {
 	dialog := NewElicitationDialog("sudo", schema, nil, "").(*ElicitationDialog)
 
 	// The password input is masked, not echoed in clear text.
-	assert.Equal(t, textinput.EchoPassword, dialog.inputs[0].EchoMode)
+	assert.Equal(t, textinput.EchoPassword, dialog.form.inputs[0].EchoMode)
 
 	// A password with surrounding whitespace must round-trip unchanged
 	// (regular string fields are trimmed, secret ones are not).
-	dialog.inputs[0].SetValue("  s p a c e d  ")
-	content, firstErrorIdx := dialog.collectAndValidate()
+	dialog.form.inputs[0].SetValue("  s p a c e d  ")
+	content, firstErrorIdx := dialog.form.CollectAndValidate()
 	assert.Equal(t, -1, firstErrorIdx)
 	assert.Equal(t, "  s p a c e d  ", content["password"])
 }
@@ -342,8 +342,8 @@ func TestElicitationDialog_LongEnumScrolls(t *testing.T) {
 	}
 
 	dialog := NewElicitationDialog("Choose an option:", schema, nil, "").(*ElicitationDialog)
-	require.Len(t, dialog.fields, 1)
-	require.Len(t, dialog.fields[0].EnumValues, 30)
+	require.Len(t, dialog.form.Fields(), 1)
+	require.Len(t, dialog.form.Fields()[0].EnumValues, 30)
 
 	_, _ = dialog.Update(tea.WindowSizeMsg{Width: 100, Height: 20})
 	_ = dialog.View() // populate fieldStarts and configure the scrollview
@@ -352,7 +352,7 @@ func TestElicitationDialog_LongEnumScrolls(t *testing.T) {
 	assert.True(t, dialog.scrollview.NeedsScrollbar(), "30 enum options on a 20-row terminal must require scrolling")
 
 	// Selecting an option far down the list must auto-scroll it into view.
-	dialog.enumIndexes[0] = 25
+	dialog.form.enumIndexes[0] = 25
 	dialog.ensureFocusVisible()
 	_ = dialog.View()
 	offset := dialog.scrollview.ScrollOffset()
@@ -383,7 +383,7 @@ func TestElicitationDialog_FieldsBelowFold_AreReachable(t *testing.T) {
 
 	// Tab through every field; each one must end up within the scroll viewport.
 	for i := range 15 {
-		for dialog.currentField != i {
+		for dialog.form.CurrentField() != i {
 			dialog.moveFocus(1)
 		}
 		_ = dialog.View()
@@ -541,9 +541,10 @@ func TestElicitationDialog_ResizeReanchorsFocus(t *testing.T) {
 	_ = dialog.View()
 
 	// Focus the last field; the wide layout scrolls it into view.
-	dialog.focusField(len(dialog.fields) - 1)
+	dialog.form.FocusField(len(dialog.form.Fields()) - 1)
+	dialog.ensureFocusVisible()
 	_ = dialog.View()
-	require.Equal(t, 1, dialog.fieldGeoms[dialog.currentField].labelHeight,
+	require.Equal(t, 1, dialog.fieldGeoms[dialog.form.CurrentField()].labelHeight,
 		"test setup: titles must fit on one row at 120 columns")
 	staleOffset := dialog.scrollview.ScrollOffset()
 
@@ -552,7 +553,7 @@ func TestElicitationDialog_ResizeReanchorsFocus(t *testing.T) {
 	_, _ = dialog.Update(tea.WindowSizeMsg{Width: 20, Height: 30})
 	_ = dialog.View()
 
-	require.Greater(t, dialog.fieldGeoms[dialog.currentField].labelHeight, 1,
+	require.Greater(t, dialog.fieldGeoms[dialog.form.CurrentField()].labelHeight, 1,
 		"test setup: titles must wrap at 20 columns")
 	first, last := dialog.focusRange()
 	require.GreaterOrEqual(t, first, 0)
@@ -687,18 +688,18 @@ func TestElicitationDialog_LongEnumOptionWrapsAndClicks(t *testing.T) {
 	// Every wrapped row of the long option must select it on click.
 	start := dialog.fieldStarts[0]
 	for row := range geom.optionHeights[1] {
-		dialog.enumIndexes[0] = 0
+		dialog.form.enumIndexes[0] = 0
 		clickBodyLine(t, dialog, start+geom.optionStarts[1]+row)
-		assert.Equal(t, 1, dialog.enumIndexes[0], "click on wrapped row %d must select the long option", row)
+		assert.Equal(t, 1, dialog.form.EnumIndex(0), "click on wrapped row %d must select the long option", row)
 	}
 
 	// Options shifted down by the wrapping must still map correctly.
 	clickBodyLine(t, dialog, start+geom.optionStarts[2])
-	assert.Equal(t, 2, dialog.enumIndexes[0])
+	assert.Equal(t, 2, dialog.form.EnumIndex(0))
 
 	// Label rows must not select any option.
 	clickBodyLine(t, dialog, start)
-	assert.Equal(t, 2, dialog.enumIndexes[0], "clicking the label must not change the selection")
+	assert.Equal(t, 2, dialog.form.EnumIndex(0), "clicking the label must not change the selection")
 }
 
 // TestElicitationDialog_WrappedOptionFocusStaysVisible pins that
@@ -728,7 +729,7 @@ func TestElicitationDialog_WrappedOptionFocusStaysVisible(t *testing.T) {
 		dialog.moveSelection(1)
 		_ = dialog.View()
 
-		idx := dialog.enumIndexes[0]
+		idx := dialog.form.EnumIndex(0)
 		geom := dialog.fieldGeoms[0]
 		first := dialog.fieldStarts[0] + geom.optionStarts[idx]
 		last := first + geom.optionHeights[idx] - 1
@@ -769,14 +770,14 @@ func TestElicitationDialog_ExplicitNewlinesShiftRows(t *testing.T) {
 
 	// Row 2 is "Yes" (the old one-row-per-label math mapped it to "No").
 	clickBodyLine(t, dialog, start+2)
-	assert.True(t, dialog.boolValues[0], "row below the two-line label must be Yes")
+	assert.True(t, dialog.form.BoolValue(0), "row below the two-line label must be Yes")
 
 	clickBodyLine(t, dialog, start+3)
-	assert.False(t, dialog.boolValues[0], "next row must be No")
+	assert.False(t, dialog.form.BoolValue(0), "next row must be No")
 
 	// The label's second row must not toggle anything.
 	clickBodyLine(t, dialog, start+1)
-	assert.False(t, dialog.boolValues[0])
+	assert.False(t, dialog.form.BoolValue(0))
 }
 
 func petsSchema(extra map[string]any) map[string]any {
@@ -818,7 +819,7 @@ func TestElicitationDialog_MultiSelectKeyboard(t *testing.T) {
 	assert.Contains(t, view, "  [ ] Dog")
 	assert.Contains(t, view, "  [x] Fish")
 
-	content, firstErr := dialog.collectAndValidate()
+	content, firstErr := dialog.form.CollectAndValidate()
 	assert.Equal(t, -1, firstErr)
 	assert.Equal(t, map[string]any{"pets": []any{"cat", "fish"}}, content, "values come back in option order")
 }
@@ -827,7 +828,7 @@ func TestElicitationDialog_MultiSelectEmptyAndCounts(t *testing.T) {
 	t.Parallel()
 
 	empty := NewElicitationDialog("Pick:", petsSchema(nil), nil).(*ElicitationDialog)
-	content, firstErr := empty.collectAndValidate()
+	content, firstErr := empty.form.CollectAndValidate()
 	assert.Equal(t, -1, firstErr)
 	assert.Equal(t, map[string]any{"pets": []any{}}, content)
 
@@ -843,13 +844,13 @@ func TestElicitationDialog_MultiSelectEmptyAndCounts(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			dialog := NewElicitationDialog("Pick:", petsSchema(tt.extra), nil).(*ElicitationDialog)
-			dialog.multiChecked[0] = tt.checked
-			_, firstErr := dialog.collectAndValidate()
+			dialog.form.multiChecked[0] = tt.checked
+			_, firstErr := dialog.form.CollectAndValidate()
 			assert.Equal(t, 0, firstErr)
-			assert.Equal(t, tt.want, dialog.fieldErrors[0])
+			assert.Equal(t, tt.want, dialog.form.Error(0))
 
-			dialog.toggleOption(0, 2)
-			assert.Empty(t, dialog.fieldErrors[0], "changing the selection clears the error")
+			dialog.form.ToggleMultiSelect(0, 2)
+			assert.Empty(t, dialog.form.Error(0), "changing the selection clears the error")
 		})
 	}
 }
@@ -867,15 +868,19 @@ func TestElicitationDialog_MultiSelectClicks(t *testing.T) {
 	start := dialog.fieldStarts[0]
 
 	clickBodyLine(t, dialog, start+geom.optionStarts[0]+1)
-	assert.Equal(t, []bool{true, false, false}, dialog.multiChecked[0], "a click on the description toggles its option")
+	checked, _ := dialog.form.MultiSelectState(0)
+	assert.Equal(t, []bool{true, false, false}, checked, "a click on the description toggles its option")
 	clickBodyLine(t, dialog, start+geom.optionStarts[2])
-	assert.Equal(t, []bool{true, false, true}, dialog.multiChecked[0])
-	assert.Equal(t, 2, dialog.multiCursor[0], "the click moves the cursor")
+	checked, cursor := dialog.form.MultiSelectState(0)
+	assert.Equal(t, []bool{true, false, true}, checked)
+	assert.Equal(t, 2, cursor, "the click moves the cursor")
 	clickBodyLine(t, dialog, start+geom.optionStarts[0])
-	assert.Equal(t, []bool{false, false, true}, dialog.multiChecked[0])
+	checked, _ = dialog.form.MultiSelectState(0)
+	assert.Equal(t, []bool{false, false, true}, checked)
 
 	clickBodyLine(t, dialog, start)
-	assert.Equal(t, []bool{false, false, true}, dialog.multiChecked[0], "clicking the label toggles nothing")
+	checked, _ = dialog.form.MultiSelectState(0)
+	assert.Equal(t, []bool{false, false, true}, checked, "clicking the label toggles nothing")
 }
 
 func TestElicitationDialog_TitledSingleSelect(t *testing.T) {
@@ -896,7 +901,7 @@ func TestElicitationDialog_TitledSingleSelect(t *testing.T) {
 	assert.NotContains(t, view, "space toggle")
 
 	_, _ = dialog.Update(tea.KeyPressMsg{Code: tea.KeyDown})
-	content, firstErr := dialog.collectAndValidate()
+	content, firstErr := dialog.form.CollectAndValidate()
 	assert.Equal(t, -1, firstErr)
 	assert.Equal(t, map[string]any{"color": "b"}, content, "the choice's const is submitted, not its title")
 }
