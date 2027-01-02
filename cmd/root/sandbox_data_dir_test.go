@@ -212,6 +212,22 @@ func TestSandboxConfigMountRejectsSymlinkedConfigRoot(t *testing.T) {
 	require.ErrorContains(t, err, "--config-dir and --data-dir")
 }
 
+func TestSandboxConfigMountRejectsConfigContainingCacheRoot(t *testing.T) {
+	configDir := t.TempDir()
+	paths.SetConfigDir(configDir)
+	paths.SetCacheDir(filepath.Join(configDir, "cache"))
+	paths.SetDataDir(t.TempDir())
+	t.Cleanup(func() {
+		paths.SetConfigDir("")
+		paths.SetCacheDir("")
+		paths.SetDataDir("")
+	})
+
+	_, err := sandboxConfigMountDir()
+	require.ErrorContains(t, err, "would expose the cache directory")
+	require.ErrorContains(t, err, "--config-dir and --cache-dir")
+}
+
 func TestSandboxConfigMountExcludesDataRoot(t *testing.T) {
 	configDir := t.TempDir()
 	dataDir := t.TempDir()
