@@ -1041,34 +1041,69 @@ func TestDoctorCommand_DoesNotRefreshStoredChatGPTLogin(t *testing.T) {
 	t.Cleanup(chatgpt.SetAuthBaseURLForTests(issuer.URL))
 
 	credsPath := filepath.Join(home, "chatgpt-auth.json")
-	expiring := fmt.Sprintf(`{"access_token":"stored-access-token","refresh_token":"stored-refresh-token","expires_at":%q}`,
-		time.Now().Add(time.Minute).UTC().Format(time.RFC3339))
-	require.NoError(t, os.WriteFile(credsPath, []byte(expiring), 0o600))
 	t.Cleanup(chatgpt.SetCredentialsPathForTests(credsPath))
-	before, err := os.ReadFile(credsPath)
-	require.NoError(t, err)
 
-	stdout, err := runRootCommandWithOutput(t, "doctor", "--json")
-	require.NoError(t, err, stdout)
-
-	var report doctorReport
-	require.NoError(t, json.Unmarshal([]byte(stdout), &report))
-	var found *doctorProviderStatus
-	for i := range report.Providers {
-		if report.Providers[i].Provider == chatgpt.ProviderName {
-			found = &report.Providers[i]
+	chatgptStatus := func(t *testing.T, report *doctorReport) doctorProviderStatus {
+		t.Helper()
+		for _, p := range report.Providers {
+			if p.Provider == chatgpt.ProviderName {
+				return p
+			}
 		}
+		require.FailNow(t, "the report must list the chatgpt provider")
+		return doctorProviderStatus{}
 	}
-	require.NotNil(t, found)
-	assert.True(t, found.Found, "the stored login must supply the provider credential")
-	assert.Equal(t, "chatgpt-login", found.Source)
-	assert.Equal(t, "chatgpt", report.AutoModel.Provider, "the model check must use the stored login too")
-	assert.True(t, report.AutoModel.Usable)
 
-	assert.Zero(t, refreshes.Load(), "doctor must not refresh a stored login nearing expiry")
-	after, err := os.ReadFile(credsPath)
-	require.NoError(t, err)
-	assert.Equal(t, before, after, "doctor must leave the credentials file unchanged")
+	t.Run("valid stored login is found", func(t *testing.T) {
+		creds := fmt.Sprintf(`{"access_token":"stored-access-token","refresh_token":"stored-refresh-token","expires_at":%q}`,
+			time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+		require.NoError(t, os.WriteFile(credsPath, []byte(creds), 0o600))
+		before, err := os.ReadFile(credsPath)
+		require.NoError(t, err)
+
+		stdout, err := runRootCommandWithOutput(t, "doctor", "--json")
+		require.NoError(t, err, stdout)
+
+		var report doctorReport
+		require.NoError(t, json.Unmarshal([]byte(stdout), &report))
+		found := chatgptStatus(t, &report)
+		assert.True(t, found.Found, "the stored login must supply the provider credential")
+		assert.False(t, found.Expired)
+		assert.Equal(t, "chatgpt-login", found.Source)
+		assert.Equal(t, "chatgpt", report.AutoModel.Provider, "the model check must use the stored login too")
+		assert.True(t, report.AutoModel.Usable)
+
+		assert.Zero(t, refreshes.Load(), "doctor must not refresh a stored login nearing expiry")
+		after, err := os.ReadFile(credsPath)
+		require.NoError(t, err)
+		assert.Equal(t, before, after, "doctor must leave the credentials file unchanged")
+	})
+
+	t.Run("expired stored login is reported expired", func(t *testing.T) {
+		creds := fmt.Sprintf(`{"access_token":"stored-access-token","expires_at":%q}`,
+			time.Now().Add(-time.Hour).UTC().Format(time.RFC3339))
+		require.NoError(t, os.WriteFile(credsPath, []byte(creds), 0o600))
+		before, err := os.ReadFile(credsPath)
+		require.NoError(t, err)
+
+		stdout, err := runRootCommandWithOutput(t, "doctor", "--json")
+		var report doctorReport
+		require.NoError(t, json.Unmarshal([]byte(stdout), &report), "doctor --json must print a report: %v", err)
+		expired := chatgptStatus(t, &report)
+		assert.False(t, expired.Found, "an expired login supplies no usable credential")
+		assert.True(t, expired.Expired)
+		assert.Equal(t, "CHATGPT_OAUTH_TOKEN", expired.EnvVar)
+		assert.Equal(t, "chatgpt-login", expired.Source)
+		assert.NotEqual(t, "chatgpt", report.AutoModel.Provider, "the model check must not select an expired login")
+
+		text, _ := runRootCommandWithOutput(t, "doctor")
+		assert.Regexp(t, `(?m)chatgpt\s+expired\s+CHATGPT_OAUTH_TOKEN\s+chatgpt-login`, text)
+
+		assert.Zero(t, refreshes.Load(), "doctor must not refresh a stored login even when it is expired")
+		after, err := os.ReadFile(credsPath)
+		require.NoError(t, err)
+		assert.Equal(t, before, after, "doctor must leave the credentials file unchanged")
+	})
 }
 
 func TestDoctorEvaluatorGatewayCredentials(t *testing.T) {

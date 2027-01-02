@@ -48,16 +48,17 @@ func SetAuthBaseURLForTests(url string) (restore func()) {
 	return func() { authBaseURL = old }
 }
 
-// StoredAccessToken returns the stored access token exactly as saved, without
-// refreshing it even when it is expired or close to expiry and without writing
-// the credentials file. Diagnostics that must leave stored credentials
-// untouched use it instead of [AccessToken].
-func StoredAccessToken() (string, error) {
+// StoredAccessTokenStatus returns the stored access token exactly as saved,
+// without refreshing it even when it is expired or close to expiry and without
+// writing the credentials file, together with whether it is expired.
+// Diagnostics that must leave stored credentials untouched use it instead of
+// [AccessToken].
+func StoredAccessTokenStatus() (token string, expired bool, err error) {
 	creds, _, err := loadWithRaw()
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	return creds.AccessToken, nil
+	return creds.AccessToken, creds.Expired(), nil
 }
 
 // AccessToken returns a valid access token for the ChatGPT Codex backend,

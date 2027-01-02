@@ -67,8 +67,12 @@ type doctorProviderStatus struct {
 	Provider string   `json:"provider"`
 	EnvVars  []string `json:"env_vars"`
 	Found    bool     `json:"found"`
-	EnvVar   string   `json:"env_var,omitempty"`
-	Source   string   `json:"source,omitempty"`
+	// Expired is set when the source holds a stored credential that is past
+	// its expiry and serves no value, such as the ChatGPT login read without
+	// refreshing it.
+	Expired bool   `json:"expired,omitempty"`
+	EnvVar  string `json:"env_var,omitempty"`
+	Source  string `json:"source,omitempty"`
 	// FoundAs is set when the value came from DOCKER_AGENT_ENV_<EnvVar>.
 	FoundAs string `json:"found_as,omitempty"`
 }
@@ -246,6 +250,10 @@ func (f *doctorFlags) buildReport(ctx context.Context, agentRef string) (*doctor
 				if foundAs != name {
 					status.FoundAs = foundAs
 				}
+				break
+			}
+			if source, expired := environment.ExpiredCredential(ctx, sources, name); expired {
+				status.Expired, status.EnvVar, status.Source = true, name, source
 				break
 			}
 		}
@@ -607,9 +615,12 @@ func printDoctorReport(w io.Writer, report *doctorReport) {
 	tw := tabwriter.NewWriter(w, 0, 2, 3, ' ', 0)
 	fmt.Fprintln(tw, "  PROVIDER\tSTATUS\tCREDENTIAL\tSOURCE")
 	for _, p := range report.Providers {
-		if p.Found {
+		switch {
+		case p.Found:
 			fmt.Fprintf(tw, "  %s\tfound\t%s\t%s\n", p.Provider, p.EnvVar, sourceLabel(p.Source, p.FoundAs))
-		} else {
+		case p.Expired:
+			fmt.Fprintf(tw, "  %s\texpired\t%s\t%s\n", p.Provider, p.EnvVar, p.Source)
+		default:
 			fmt.Fprintf(tw, "  %s\tnot set\t%s\t-\n", p.Provider, credentialCandidates(p.EnvVars))
 		}
 	}
