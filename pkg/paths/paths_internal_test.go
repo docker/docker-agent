@@ -467,6 +467,17 @@ func TestOverlappingXDGConfigAndDataStaySeparate(t *testing.T) {
 	}
 }
 
+// Case-insensitive filesystems treat differently-cased XDG bases as the same
+// directory, so the config root still needs its own subdirectory.
+func TestOverlapIgnoresCaseOnDarwin(t *testing.T) {
+	freshInstall(t, "darwin")
+	base := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", base)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(base, "CAGENT"))
+
+	assert.Equal(t, filepath.Join(base, "cagent", "config"), GetConfigDir())
+}
+
 func TestConfigOnlyChangeKeepsDataRoot(t *testing.T) {
 	freshInstall(t, runtime.GOOS)
 	base := t.TempDir()

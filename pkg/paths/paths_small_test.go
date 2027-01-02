@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // The small profile shares its resolver with the full build; these tests keep
@@ -46,7 +47,7 @@ func TestSmallProfileOverlapFollowsSymlinks(t *testing.T) {
 		t.Skipf("cannot create symlink: %v", err)
 	}
 	// The data base is reached through a symlink into the config base, so
-	// only symlink resolution sees that the data root is inside config.
+	// only file-identity comparison sees that the data root is inside config.
 	t.Setenv("XDG_CONFIG_HOME", realBase)
 	t.Setenv("XDG_DATA_HOME", filepath.Join(alias, "cagent"))
 
@@ -54,20 +55,49 @@ func TestSmallProfileOverlapFollowsSymlinks(t *testing.T) {
 	assert.Equal(t, filepath.Join(alias, "cagent", "cagent"), GetDataDir())
 }
 
-func TestSmallProfileOverlapIgnoresCaseOnDarwin(t *testing.T) {
+// An explicit override must win over a valid absolute XDG base, and clearing
+// the override must return to that XDG base instead of sticking to the
+// override or falling back to the native default.
+func TestSmallProfileOverrideBeatsXDGDefaultAndClearingFallsBack(t *testing.T) {
 	isolateSmallHome(t)
 	previous := currentOS
-	currentOS = "darwin"
+	currentOS = "linux"
 	t.Cleanup(func() { currentOS = previous })
+	t.Cleanup(func() { SetRoot("") })
 
-	base := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", base)
-	t.Setenv("XDG_DATA_HOME", filepath.Join(base, "CAGENT"))
+	configurationBase := t.TempDir()
+	dataBase := t.TempDir()
+	cacheBase := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", configurationBase)
+	t.Setenv("XDG_DATA_HOME", dataBase)
+	t.Setenv("XDG_CACHE_HOME", cacheBase)
 
-	assert.Equal(t, filepath.Join(base, "cagent", "config"), GetConfigDir())
+	tests := []struct {
+		name     string
+		set      func(string)
+		get      func() string
+		override string
+		wantXDG  string
+	}{
+		{"ConfigDir", SetConfigDir, GetConfigDir, "/custom/config", filepath.Join(configurationBase, "cagent")},
+		{"DataDir", SetDataDir, GetDataDir, "/custom/data", filepath.Join(dataBase, "cagent")},
+		{"CacheDir", SetCacheDir, GetCacheDir, "/custom/cache", filepath.Join(cacheBase, "cagent")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.wantXDG, tt.get())
+
+			tt.set(tt.override)
+			assert.Equal(t, filepath.Clean(tt.override), tt.get())
+
+			tt.set("")
+			assert.Equal(t, tt.wantXDG, tt.get())
+		})
+	}
 }
 
-func TestSmallProfileOverridesAndRelativeXDG(t *testing.T) {
+func TestSmallProfileRelativeXDGIsIgnored(t *testing.T) {
 	home := isolateSmallHome(t)
 	previous := currentOS
 	currentOS = "linux"
@@ -78,13 +108,20 @@ func TestSmallProfileOverridesAndRelativeXDG(t *testing.T) {
 
 	assert.Equal(t, filepath.Join(home, ".config", "cagent"), GetConfigDir())
 	assert.Equal(t, filepath.Join(home, ".local", "share", "cagent"), GetDataDir())
+}
 
+func TestSmallProfileSetRoot(t *testing.T) {
+	home := isolateSmallHome(t)
+	previous := currentOS
+	currentOS = "linux"
+	t.Cleanup(func() { currentOS = previous })
 	t.Cleanup(func() { SetRoot("") })
-	SetConfigDir("/custom/config")
-	assert.Equal(t, filepath.Clean("/custom/config"), GetConfigDir())
 
 	SetRoot("/custom/root")
 	assert.Equal(t, filepath.Clean("/custom/root/data"), GetDataDir())
 	assert.Equal(t, filepath.Clean("/custom/root/config"), GetConfigDir())
 	assert.Equal(t, filepath.Clean("/custom/root/cache"), GetCacheDir())
+
+	SetRoot("")
+	assert.Equal(t, filepath.Join(home, ".config", "cagent"), GetConfigDir())
 }

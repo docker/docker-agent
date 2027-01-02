@@ -58,47 +58,80 @@ func xdgOr(env string, native func() string) string {
 }
 
 func configContainsData(config, data string) bool {
-	return samePath(config, data) || pathContains(config, data)
+	return pathContains(config, data)
 }
 
-func caseInsensitivePaths() bool {
-	return currentOS == "darwin" || currentOS == "windows"
+// existingPrefix splits a path into its deepest existing ancestor and the
+// remaining tail. The ancestor is compared by file identity (os.SameFile), so
+// symlink and hard-link aliases match without resolving the whole path.
+type existingPrefix struct {
+	info os.FileInfo
+	path string
+	tail string
 }
 
-func samePath(a, b string) bool {
-	resolvedA, resolvedB := resolvePathForComparison(a), resolvePathForComparison(b)
-	if resolvedA == resolvedB {
-		return true
+func (p existingPrefix) full() string {
+	if p.tail == "" {
+		return p.path
 	}
-	return caseInsensitivePaths() && strings.EqualFold(resolvedA, resolvedB)
+	return filepath.Join(p.path, p.tail)
 }
 
-func resolvePathForComparison(path string) string {
-	path = filepath.Clean(path)
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return resolved
-	}
-	prefix := path
+func deepestExisting(p string) existingPrefix {
+	p = filepath.Clean(p)
 	var tail []string
 	for {
-		parent := filepath.Dir(prefix)
-		if parent == prefix {
-			return path
+		if info, err := os.Stat(p); err == nil {
+			t := filepath.Join(tail...)
+			if t == "." {
+				t = ""
+			}
+			return existingPrefix{info: info, path: p, tail: t}
 		}
-		tail = append([]string{filepath.Base(prefix)}, tail...)
-		prefix = parent
-		if resolved, err := filepath.EvalSymlinks(prefix); err == nil {
-			return filepath.Join(append([]string{resolved}, tail...)...)
+		parent := filepath.Dir(p)
+		if parent == p {
+			return existingPrefix{path: p}
 		}
+		tail = append([]string{filepath.Base(p)}, tail...)
+		p = parent
 	}
 }
 
 func pathContains(parent, child string) bool {
-	resolvedParent, resolvedChild := resolvePathForComparison(parent), resolvePathForComparison(child)
-	if caseInsensitivePaths() {
-		resolvedParent, resolvedChild = strings.ToLower(resolvedParent), strings.ToLower(resolvedChild)
+	pp, cp := deepestExisting(parent), deepestExisting(child)
+	if pp.info == nil || cp.info == nil {
+		return lexicalContains(pathKey(pp.full()), pathKey(cp.full()))
 	}
-	rel, err := filepath.Rel(resolvedParent, resolvedChild)
+	if os.SameFile(pp.info, cp.info) {
+		return lexicalContains(tailKey(pp.tail), tailKey(cp.tail))
+	}
+	// The parent itself must exist to contain a different existing child
+	// anchor, and the child anchor must sit below the parent.
+	return pp.tail == "" && anchorWithin(pp.info, cp.path)
+}
+
+func anchorWithin(parentInfo os.FileInfo, childAnchor string) bool {
+	for dir := childAnchor; ; {
+		if info, err := os.Stat(dir); err == nil && os.SameFile(parentInfo, info) {
+			return true
+		}
+		next := filepath.Dir(dir)
+		if next == dir {
+			return false
+		}
+		dir = next
+	}
+}
+
+func tailKey(tail string) string {
+	if tail == "" {
+		return "."
+	}
+	return pathKey(tail)
+}
+
+func lexicalContains(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
