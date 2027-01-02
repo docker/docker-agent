@@ -12,7 +12,7 @@ Atlas Cloud provides access to multiple model families through an OpenAI-compati
 
 ## Setup
 
-1. [Create an Atlas Cloud API key](https://www.atlascloud.ai/docs/api-keys)
+1. [Create an Atlas Cloud API key](https://www.atlascloud.ai/docs/api-keys?utm_source=github&utm_medium=link&utm_campaign=docker-agent)
 2. Set the environment variable:
 
    ```bash
@@ -60,7 +60,7 @@ Atlas Cloud's catalog includes the following exact model ID used by the examples
 | --- | --- |
 | `qwen/qwen3.8-max` | Qwen3.8 Max |
 
-Model IDs are case-sensitive. Check the [Atlas Cloud model catalog](https://www.atlascloud.ai/models)
+Model IDs are case-sensitive. Check the [Atlas Cloud model catalog](https://www.atlascloud.ai/models?utm_source=github&utm_medium=link&utm_campaign=docker-agent)
 or the live [`/v1/models` endpoint](https://api.atlascloud.ai/v1/models) for current IDs
 and availability. A catalog listing does not guarantee that inference is currently available.
 
