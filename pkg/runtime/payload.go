@@ -20,10 +20,11 @@ import (
 // are tagged json:"-" until they get one. Round-trip tests live in
 // payload_test.go.
 type LoadTeamRequest struct {
-	Source         config.Source         `json:"-"`
-	ModelOverrides []string              `json:"model_overrides,omitempty"`
-	PromptFiles    []string              `json:"prompt_files,omitempty"`
-	RunConfig      *config.RuntimeConfig `json:"-"`
+	Source          config.Source         `json:"-"`
+	ModelOverrides  []string              `json:"model_overrides,omitempty"`
+	EffortOverrides []string              `json:"effort_overrides,omitempty"`
+	PromptFiles     []string              `json:"prompt_files,omitempty"`
+	RunConfig       *config.RuntimeConfig `json:"-"`
 }
 
 // CreateSessionRequest is the typed input to a backend's session creation.

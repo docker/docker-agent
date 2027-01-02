@@ -8,10 +8,11 @@ import (
 // loadTeamRequest builds a runtime.LoadTeamRequest from the current flags.
 func (f *runExecFlags) loadTeamRequest(agentSource config.Source) runtime.LoadTeamRequest {
 	return runtime.LoadTeamRequest{
-		Source:         agentSource,
-		ModelOverrides: f.modelOverrides,
-		PromptFiles:    f.promptFiles,
-		RunConfig:      &f.runConfig,
+		Source:          agentSource,
+		ModelOverrides:  f.modelOverrides,
+		EffortOverrides: f.effortOverrides,
+		PromptFiles:     f.promptFiles,
+		RunConfig:       &f.runConfig,
 	}
 }
 

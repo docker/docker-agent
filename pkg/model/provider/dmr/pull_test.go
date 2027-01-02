@@ -14,7 +14,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/model/provider/dmr/dmrmodels"
+	"github.com/docker/docker-agent/pkg/model/provider/options"
 )
 
 const testQwenBlobURL = "https://production.cloudfront.docker.com/registry-v2/docker/registry/v2/blobs/sha256/b5/b505f0cf69207567fdc6acec5a6d36303673a7da8cddf030f041677c85681729/data?Expires=1&Signature=x"
@@ -254,4 +256,30 @@ func TestAutomaticPullOutputCanBeRedirected(t *testing.T) {
 	assert.Contains(t, diagnostics.String(), "Pulling model ai/test")
 	assert.Contains(t, diagnostics.String(), "download progress")
 	assert.Contains(t, diagnostics.String(), "pulled successfully")
+}
+
+func TestNewClientRejectsEffortOverrideBeforePull(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell Docker shim")
+	}
+	dir := t.TempDir()
+	pullMarker := filepath.Join(dir, "pull-called")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = model ] && [ \"$2\" = status ]; then\n" +
+		"  printf '{\"running\":true,\"engine\":\"llama.cpp\",\"endpoint\":\"http://127.0.0.1:12434/engines/v1/\"}\\n'\n" +
+		"  exit 0\n" +
+		"fi\n" +
+		"touch \"" + pullMarker + "\"\n" +
+		"exit 0\n"
+	writeMockCLI(t, filepath.Join(dir, "docker"), script)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("MODEL_RUNNER_HOST", "")
+
+	_, err := NewClient(
+		t.Context(),
+		&latest.ModelConfig{Provider: "dmr", Model: "ai/not-installed"},
+		options.WithEffortOverride("low"),
+	)
+	require.ErrorIs(t, err, ErrEffortOverrideUnsupported)
+	assert.NoFileExists(t, pullMarker, "must reject unsupported --effort before checking/pulling the model")
 }

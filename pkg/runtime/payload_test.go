@@ -12,8 +12,9 @@ func TestLoadTeamRequest_RoundTrip(t *testing.T) {
 	t.Parallel()
 
 	in := LoadTeamRequest{
-		ModelOverrides: []string{"openai/gpt-4o", "anthropic/claude-3-5-sonnet-20240620"},
-		PromptFiles:    []string{"prompts/role.md", "prompts/tone.md"},
+		ModelOverrides:  []string{"openai/gpt-4o", "anthropic/claude-3-5-sonnet-20240620"},
+		EffortOverrides: []string{"high", "reviewer=low"},
+		PromptFiles:     []string{"prompts/role.md", "prompts/tone.md"},
 	}
 
 	data, err := json.Marshal(in)
@@ -23,6 +24,7 @@ func TestLoadTeamRequest_RoundTrip(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &out))
 
 	assert.Equal(t, in.ModelOverrides, out.ModelOverrides)
+	assert.Equal(t, in.EffortOverrides, out.EffortOverrides)
 	assert.Equal(t, in.PromptFiles, out.PromptFiles)
 }
 

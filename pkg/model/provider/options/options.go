@@ -25,6 +25,7 @@ type ModelOptions struct {
 	textOnly             bool
 	noThinking           bool
 	auxiliaryNoThinking  bool
+	effortOverride       effortOverrideField
 	disableAutoPull      bool
 	maxTokens            int64
 	maxTokensInheritable bool
@@ -352,6 +353,9 @@ func FromModelOptions(m ModelOptions) []Opt {
 		} else {
 			out = append(out, WithNoThinking())
 		}
+	}
+	if EffortOverrideEnabled {
+		out = appendEffortOverrideOption(out, m)
 	}
 	if m.disableAutoPull {
 		out = append(out, WithDisableAutoPull())

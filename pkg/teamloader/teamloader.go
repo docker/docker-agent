@@ -44,6 +44,8 @@ import (
 const defaultMaxTokens int64 = 32000
 
 type loadOptions struct {
+	effortLoadOptions
+
 	workingDir       string
 	modelOverrides   []string
 	promptFiles      []string
@@ -222,6 +224,8 @@ func WithStrict(features ...config.Feature) Opt {
 // LoadResult contains the result of loading an agent team, including
 // the team and configuration needed for runtime model switching.
 type LoadResult struct {
+	effortLoadResult
+
 	Team      *team.Team
 	Models    map[string]latest.ModelConfig
 	Providers map[string]latest.ProviderConfig
@@ -353,6 +357,14 @@ func LoadWithConfig(ctx context.Context, agentSource config.Source, runConfig *c
 	// Apply model overrides from CLI flags before checking required env vars
 	if err := config.ApplyModelOverrides(cfg, loadOpts.modelOverrides); err != nil {
 		return nil, err
+	}
+
+	var effortOverrides map[string]string
+	if effortOverridesEnabled {
+		effortOverrides, err = resolveEffortOverrides(&loadOpts.effortLoadOptions, cfg)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Strict mode audits the config before anything reaches the network or
@@ -521,9 +533,20 @@ func LoadWithConfig(ctx context.Context, agentSource config.Source, runConfig *c
 			if harnessCfg.Model == "" {
 				harnessCfg.Model = agentConfig.Model
 			}
+			if effortOverridesEnabled {
+				if level, ok := effortOverrides[agentConfig.Name]; ok {
+					harnessCfg.Effort = level
+				}
+			}
 			opts = append(opts, agent.WithHarness(&harnessCfg))
 		} else {
-			models, err := getModelsForAgent(ctx, cfg, &agentConfig, autoModel, dmrFallbackSelectors, runConfig, loadOpts.providerRegistry, loadOpts.modelOpts)
+			agentModelOpts := loadOpts.modelOpts
+			if effortOverridesEnabled {
+				if level := effortOverrides[agentConfig.Name]; level != "" {
+					agentModelOpts = append(slices.Clip(loadOpts.modelOpts), options.WithEffortOverride(level))
+				}
+			}
+			models, err := getModelsForAgent(ctx, cfg, &agentConfig, autoModel, dmrFallbackSelectors, runConfig, loadOpts.providerRegistry, agentModelOpts)
 			if err != nil {
 				// Return auto model fallback errors, DMR not installed errors and
 				// model pull/availability errors (which carry their own guidance
@@ -546,7 +569,7 @@ func LoadWithConfig(ctx context.Context, agentSource config.Source, runConfig *c
 			// Load fallback models if configured
 			fallbackModelRefs := agentConfig.GetFallbackModels()
 			if len(fallbackModelRefs) > 0 {
-				fallbackModels, err := getFallbackModelsForAgent(ctx, cfg, &agentConfig, runConfig, loadOpts.providerRegistry, loadOpts.modelOpts)
+				fallbackModels, err := getFallbackModelsForAgent(ctx, cfg, &agentConfig, runConfig, loadOpts.providerRegistry, agentModelOpts)
 				if err != nil {
 					return nil, fmt.Errorf("failed to get fallback models: %w", err)
 				}
@@ -706,7 +729,7 @@ func LoadWithConfig(ctx context.Context, agentSource config.Source, runConfig *c
 		runtimeSafety = cfg.Runtime.Safety
 	}
 
-	return &LoadResult{
+	loadResult := &LoadResult{
 		Team: team.New(
 			team.WithAgents(agents...),
 			team.WithEvaluators(evaluators),
@@ -722,7 +745,11 @@ func LoadWithConfig(ctx context.Context, agentSource config.Source, runConfig *c
 		Budgets:            cfg.Budgets,
 		AgentBudgets:       agentBudgets,
 		EncryptedConfig:    runConfig.EncryptedConfig,
-	}, nil
+	}
+	if effortOverridesEnabled {
+		loadResult.effortLoadResult = resultEffortState(effortOverrides)
+	}
+	return loadResult, nil
 }
 
 // agentModelFactory obtains the shared store once; catalog and environment

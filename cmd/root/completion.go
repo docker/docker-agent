@@ -10,6 +10,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/legacy"
 	"github.com/docker/docker-agent/pkg/config/sources"
+	"github.com/docker/docker-agent/pkg/effort"
 	"github.com/docker/docker-agent/pkg/tui/styles"
 	"github.com/docker/docker-agent/pkg/userconfig"
 )
@@ -93,6 +94,24 @@ func completeMessage(cmd *cobra.Command, args []string, toComplete string) ([]st
 	for k, v := range agentCfg.Commands {
 		if strings.HasPrefix("/"+k, toComplete) {
 			candidates = append(candidates, "/"+k+"\t"+v.DisplayText())
+		}
+	}
+
+	return candidates, cobra.ShellCompDirectiveNoFileComp
+}
+
+func completeEffort(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	prefix := ""
+	levelPrefix := toComplete
+	if agent, partial, ok := strings.Cut(toComplete, "="); ok {
+		prefix = agent + "="
+		levelPrefix = partial
+	}
+
+	var candidates []string
+	for _, level := range effort.AllValid() {
+		if strings.HasPrefix(level, levelPrefix) {
+			candidates = append(candidates, prefix+level)
 		}
 	}
 

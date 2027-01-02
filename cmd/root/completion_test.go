@@ -8,6 +8,8 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/docker/docker-agent/pkg/effort"
 )
 
 func TestCompleteBuiltinAgents(t *testing.T) {
@@ -391,6 +393,57 @@ func TestCompleteTheme(t *testing.T) {
 
 			assert.NotEqual(t, cobra.ShellCompDirective(0), directive&cobra.ShellCompDirectiveNoFileComp,
 				"expected NoFileComp directive to be set")
+		})
+	}
+}
+
+func TestCompleteEffort(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		toComplete string
+		want       []string
+	}{
+		{
+			name:       "empty prefix lists all valid efforts",
+			toComplete: "",
+			want:       effort.AllValid(),
+		},
+		{
+			name:       "partial level filters matches",
+			toComplete: "hi",
+			want:       []string{"high"},
+		},
+		{
+			name:       "adaptive slash lists adaptive sub-levels",
+			toComplete: "adaptive/",
+			want:       []string{"adaptive/low", "adaptive/medium", "adaptive/high", "adaptive/xhigh", "adaptive/max"},
+		},
+		{
+			name:       "agent-scoped prefix preserves agent name",
+			toComplete: "coder=x",
+			want:       []string{"coder=xhigh"},
+		},
+		{
+			name:       "agent-scoped partial level filters with prefix",
+			toComplete: "reviewer=l",
+			want:       []string{"reviewer=low"},
+		},
+		{
+			name:       "non-matching prefix yields empty list",
+			toComplete: "bogus",
+			want:       nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			completions, directive := completeEffort(nil, nil, tt.toComplete)
+			assert.Equal(t, tt.want, completions)
+			assert.Equal(t, cobra.ShellCompDirectiveNoFileComp, directive)
 		})
 	}
 }

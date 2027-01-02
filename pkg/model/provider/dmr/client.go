@@ -43,6 +43,10 @@ const (
 // match it with errors.Is.
 var ErrNotInstalled = dmrmodels.ErrNotInstalled
 
+// ErrEffortOverrideUnsupported is returned when --effort is used with a local
+// DMR engine whose reasoning budget is configured model-wide (e.g. llama.cpp).
+var ErrEffortOverrideUnsupported = errors.New("--effort is not supported for local DMR models with model-wide reasoning budgets")
+
 // Client represents an DMR client wrapper
 // It implements the provider.Provider interface
 type Client struct {
@@ -102,6 +106,9 @@ func NewClient(ctx context.Context, cfg *latest.ModelConfig, opts ...options.Opt
 				endpoint, engine, err = dmrmodels.DockerModelEndpointAndEngine(ctx)
 				switch {
 				case err == nil:
+					if err := checkLocalEffortOverride(gateway, engine, cfg.Model, &globalOptions); err != nil {
+						return nil, err
+					}
 					if !globalOptions.DisableAutoPull() {
 						if err := pullDockerModelIfNeeded(ctx, cfg.Model); err != nil {
 							slog.DebugContext(ctx, "docker model pull failed", "error", err)
@@ -125,6 +132,10 @@ func NewClient(ctx context.Context, cfg *latest.ModelConfig, opts ...options.Opt
 		}
 
 		baseURL, httpClient = dmrmodels.ResolveBaseURL(ctx, cfg, endpoint)
+	}
+
+	if err := checkLocalEffortOverride(gateway, engine, cfg.Model, &globalOptions); err != nil {
+		return nil, err
 	}
 
 	// Ensure we always have a non-nil HTTP client for both OpenAI adapter and direct HTTP calls (rerank).
@@ -187,6 +198,14 @@ func NewClient(ctx context.Context, cfg *latest.ModelConfig, opts ...options.Opt
 		engine:         engine,
 		attachmentCaps: modelinfo.CapsWith(parsed.supportsImages, parsed.supportsPDF, false, false),
 	}, nil
+}
+
+func checkLocalEffortOverride(gateway, engine, model string, globalOptions *options.ModelOptions) error {
+	if gateway == "" && !globalOptions.GeneratingTitle() && !globalOptions.Compacting() &&
+		options.EffortOverride(globalOptions) != "" && (engine == "" || engine == engineLlamaCpp) {
+		return fmt.Errorf("%w: model %q on %s", ErrEffortOverrideUnsupported, model, cmp.Or(engine, engineLlamaCpp))
+	}
+	return nil
 }
 
 // convertMessages converts chat messages to OpenAI format and merges consecutive

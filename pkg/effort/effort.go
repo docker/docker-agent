@@ -77,6 +77,22 @@ func ValidNames() string {
 	return "none, minimal, low, medium, high, xhigh, max, adaptive, adaptive/<effort>"
 }
 
+// AllValid returns all recognised effort strings in canonical order, suitable
+// for shell completion.
+func AllValid() []string {
+	out := make([]string, 0, len(orderedLevels)+1+len(adaptiveEfforts))
+	for _, l := range orderedLevels {
+		out = append(out, string(l))
+	}
+	out = append(out, "adaptive")
+	for _, l := range orderedLevels {
+		if adaptiveEfforts[l] {
+			out = append(out, "adaptive/"+string(l))
+		}
+	}
+	return out
+}
+
 // ---------------------------------------------------------------------------
 // Capability-driven level selection (TUI shift+tab cycling)
 // ---------------------------------------------------------------------------
