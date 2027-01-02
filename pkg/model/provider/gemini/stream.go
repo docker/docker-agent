@@ -52,6 +52,9 @@ func newStreamAdapter(ctx context.Context, open func(context.Context) (*eventStr
 }
 
 func (a *streamAdapter) Recv() (chat.MessageStreamResponse, error) {
+	if a.isClosed() {
+		return chat.MessageStreamResponse{}, io.EOF
+	}
 	if err := a.failure; err != nil {
 		a.failure = nil
 		return chat.MessageStreamResponse{}, err
