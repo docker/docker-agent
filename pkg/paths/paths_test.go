@@ -21,21 +21,6 @@ func TestMain(m *testing.M) {
 	os.Exit(testutil.RunWithTempHome(m.Run))
 }
 
-func defaultDirs(goos, home string) (config, data, cache string) {
-	switch goos {
-	case "darwin":
-		support := filepath.Join(home, "Library", "Application Support", "cagent")
-		return filepath.Join(support, "config"), filepath.Join(support, "data"), filepath.Join(home, "Library", "Caches", "cagent")
-	case "windows":
-		local := filepath.Join(home, "AppData", "Local", "cagent")
-		return filepath.Join(home, "AppData", "Roaming", "cagent"), local, local
-	default:
-		return filepath.Join(home, ".config", "cagent"),
-			filepath.Join(home, ".local", "share", "cagent"),
-			filepath.Join(home, ".cache", "cagent")
-	}
-}
-
 func TestOverrides(t *testing.T) {
 	t.Parallel()
 
@@ -94,7 +79,7 @@ func TestGetHomeDirUsesPlatformNativeHome(t *testing.T) {
 
 	assert.Equal(t, filepath.Clean(userHome), paths.GetHomeDir())
 
-	config, data, cache := defaultDirs(runtime.GOOS, home)
+	config, data, cache := testutil.DefaultDirs(runtime.GOOS, home)
 	assert.Equal(t, config, paths.GetConfigDir())
 	assert.Equal(t, data, paths.GetDataDir())
 	assert.Equal(t, cache, paths.GetCacheDir())
