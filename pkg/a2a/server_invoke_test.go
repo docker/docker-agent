@@ -163,7 +163,7 @@ func TestServer_RejectsNonA2AContextCollision(t *testing.T) {
 	require.Len(t, task.Status.Message.Parts, 1)
 	failure := task.Status.Message.Parts[0]
 	require.IsType(t, a2a.Text(""), failure.Content)
-	require.Equal(t, "agent run failed: context ID is not available", failure.Text())
+	require.Equal(t, "agent run failed", failure.Text())
 	require.Zero(t, executions.Load())
 
 	stored, err := store.GetSession(t.Context(), existing.ID)
