@@ -34,8 +34,26 @@ type attachmentBanner struct {
 	expanded    bool
 	focused     bool
 	theme       *styles.Theme
+	layout      bannerLayout
 	view        string
 	loadPreview func(bannerItem) (AttachmentPreview, bool)
+}
+
+type bannerLayout struct {
+	headerRows    int
+	leftPadding   int
+	rightPadding  int
+	innerWidth    int
+	summaryPills  []bannerLayoutPill
+	overflowCue   bool
+	countText     string
+	expandedItems []bannerItem
+}
+
+type bannerLayoutPill struct {
+	item     bannerItem
+	maxWidth int
+	truncate bool
 }
 
 type bannerItem struct {
@@ -137,12 +155,14 @@ func (b *attachmentBanner) reflow() {
 	b.regions, b.hidden = nil, nil
 	b.canExpand = false
 	b.height = 0
+	b.layout = bannerLayout{}
 	b.view = ""
 	if len(b.attachments) == 0 || b.maxHeight == 0 {
 		b.expanded, b.focused = false, false
 		return
 	}
-	b.height = min(2+attachmentBannerMarginTop, b.maxHeight)
+	headerRows := min(2+attachmentBannerMarginTop, b.maxHeight)
+	b.height = headerRows
 	if b.width <= 0 {
 		b.expanded = false
 		return
@@ -155,8 +175,8 @@ func (b *attachmentBanner) reflow() {
 	if len(b.attachments) != 1 {
 		count += "s"
 	}
-	left, right := b.prepareSummary(innerWidth, count)
-	b.canExpand = len(b.hidden) > 0 && b.maxHeight > b.height && ansi.StringWidth(right) > 0
+	summaryPills, overflowCue, countText := b.prepareSummary(innerWidth, count)
+	b.canExpand = len(b.hidden) > 0 && b.maxHeight > b.height && ansi.StringWidth(countText) > 0
 	if !b.canExpand {
 		b.expanded = false
 	} else {
@@ -164,40 +184,95 @@ func (b *attachmentBanner) reflow() {
 		if b.expanded {
 			chevron = attachmentBannerChevronExpanded
 		}
-		left, right = b.prepareSummary(innerWidth, count+" "+chevron)
-		if b.focused {
-			right = styles.AttachmentSizeStyle.Underline(true).Render(ansi.Strip(right))
+		summaryPills, overflowCue, countText = b.prepareSummary(innerWidth, count+" "+chevron)
+	}
+
+	var expandedItems []bannerItem
+	rowCount := headerRows
+	if b.expanded {
+		for _, item := range b.hidden {
+			if rowCount >= b.maxHeight {
+				break
+			}
+			pill := ansi.Truncate(renderHoveredAttachmentPill(item, 0), innerWidth, "…")
+			b.regions = append(b.regions, bannerRegion{start: 0, end: ansi.StringWidth(pill), y: rowCount, item: item})
+			expandedItems = append(expandedItems, item)
+			rowCount++
 		}
+	}
+	b.height = rowCount
+	b.layout = bannerLayout{
+		headerRows:    headerRows,
+		leftPadding:   leftPadding,
+		rightPadding:  rightPadding,
+		innerWidth:    innerWidth,
+		summaryPills:  summaryPills,
+		overflowCue:   overflowCue,
+		countText:     countText,
+		expandedItems: expandedItems,
+	}
+	b.repaint()
+}
+
+// repaint renders the banner view from cached layout geometry using current
+// hover fade fractions, returning true only when the rendered output changed.
+func (b *attachmentBanner) repaint() bool {
+	if b.height == 0 || b.width <= 0 || b.layout.headerRows == 0 {
+		changed := b.view != ""
+		b.view = ""
+		return changed
+	}
+
+	var leftBuf strings.Builder
+	for i, p := range b.layout.summaryPills {
+		if i > 0 {
+			leftBuf.WriteString("  ")
+		}
+		pill := b.renderPill(p.item)
+		if p.truncate {
+			pill = ansi.Truncate(pill, p.maxWidth, "…")
+		}
+		leftBuf.WriteString(pill)
+	}
+	if b.layout.overflowCue {
+		leftBuf.WriteString(" …")
+	}
+	left := leftBuf.String()
+
+	rightStyle := styles.AttachmentSizeStyle
+	if b.canExpand && b.focused {
+		rightStyle = rightStyle.Underline(true)
+	}
+	right := rightStyle.Render(b.layout.countText)
+	if b.canExpand {
 		countWidth := max(0, ansi.StringWidth(right)-2)
 		right = hoverAttachmentText(ansi.Cut(right, 0, countWidth), b.hoverFade.Fraction("count")) + ansi.Cut(right, countWidth, ansi.StringWidth(right))
 	}
 
-	var rows []string
-	if b.height >= 3 {
+	innerWidth := b.layout.innerWidth
+	rows := make([]string, 0, b.height)
+	if b.layout.headerRows >= 3 {
 		rows = append(rows, strings.Repeat(" ", innerWidth))
 	}
-	if b.height >= 2 {
+	if b.layout.headerRows >= 2 {
 		rows = append(rows, styles.ResizeHandleStyle.Render(strings.Repeat("─", innerWidth)))
 	}
 	gap := max(0, innerWidth-ansi.StringWidth(left)-ansi.StringWidth(right))
 	rows = append(rows, left+strings.Repeat(" ", gap)+right)
-	if b.expanded {
-		for _, item := range b.hidden {
-			if len(rows) >= b.maxHeight {
-				break
-			}
-			pill := ansi.Truncate(b.renderPill(item), innerWidth, "…")
-			b.regions = append(b.regions, bannerRegion{start: 0, end: ansi.StringWidth(pill), y: len(rows), item: item})
-			rows = append(rows, pill+strings.Repeat(" ", max(0, innerWidth-ansi.StringWidth(pill))))
-		}
+	for _, item := range b.layout.expandedItems {
+		pill := ansi.Truncate(b.renderPill(item), innerWidth, "…")
+		rows = append(rows, pill+strings.Repeat(" ", max(0, innerWidth-ansi.StringWidth(pill))))
 	}
-	b.height = len(rows)
-	b.view = lipgloss.NewStyle().Padding(0, rightPadding, 0, leftPadding).Render(strings.Join(rows, "\n"))
+
+	view := lipgloss.NewStyle().Padding(0, b.layout.rightPadding, 0, b.layout.leftPadding).Render(strings.Join(rows, "\n"))
+	changed := view != b.view
+	b.view = view
+	return changed
 }
 
 // prepareSummary retains identities, not a clipped concatenation of pills. The
 // first pill may be truncated; expansion only reveals additional attachments.
-func (b *attachmentBanner) prepareSummary(innerWidth int, count string) (string, string) {
+func (b *attachmentBanner) prepareSummary(innerWidth int, count string) (pills []bannerLayoutPill, overflow bool, countText string) {
 	b.regions, b.hidden = nil, nil
 	// Keep a first attachment visible even when its name needs truncation.
 	rightBudget := max(0, innerWidth-min(4, innerWidth)-2)
@@ -211,8 +286,8 @@ func (b *attachmentBanner) prepareSummary(innerWidth int, count string) (string,
 			right += chevron
 		}
 	}
-	right = styles.AttachmentSizeStyle.Render(right)
-	leftBudget := max(0, innerWidth-ansi.StringWidth(right)-2)
+	rightWidth := ansi.StringWidth(right)
+	leftBudget := max(0, innerWidth-rightWidth-2)
 	if right == "" {
 		leftBudget = innerWidth
 	}
@@ -227,30 +302,32 @@ func (b *attachmentBanner) prepareSummary(innerWidth int, count string) (string,
 	if overflowCue {
 		leftBudget = max(0, leftBudget-2)
 	}
-	var left string
+	usedWidth := 0
 	for i, item := range b.attachments {
-		pill := b.renderPill(item)
-		start := ansi.StringWidth(left)
+		pillWidth := ansi.StringWidth(renderHoveredAttachmentPill(item, 0))
+		start := usedWidth
+		maxWidth := 0
+		truncate := false
 		if i > 0 {
 			start += 2
-			if start+ansi.StringWidth(pill) > leftBudget {
+			if start+pillWidth > leftBudget {
 				b.hidden = b.attachments[i:]
 				break
 			}
-			left += "  "
-		} else {
-			pill = ansi.Truncate(pill, leftBudget, "…")
+			usedWidth += 2
+		} else if pillWidth > leftBudget {
+			maxWidth = leftBudget
+			truncate = true
+			pillWidth = ansi.StringWidth(ansi.Truncate(renderHoveredAttachmentPill(item, 0), leftBudget, "…"))
 		}
-		end := start + ansi.StringWidth(pill)
+		end := start + pillWidth
 		if end > start {
 			b.regions = append(b.regions, bannerRegion{start: start, end: end, y: b.summaryY(), item: item})
 		}
-		left += pill
+		pills = append(pills, bannerLayoutPill{item: item, maxWidth: maxWidth, truncate: truncate})
+		usedWidth += pillWidth
 	}
-	if len(b.hidden) > 0 && overflowCue {
-		left += " …"
-	}
-	return left, right
+	return pills, len(b.hidden) > 0 && overflowCue, right
 }
 
 func (b *attachmentBanner) ToggleAt(x, y int) bool {

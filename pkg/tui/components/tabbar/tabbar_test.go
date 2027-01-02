@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	uv "github.com/charmbracelet/ultraviolet"
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/tui/animation"
+	"github.com/docker/docker-agent/pkg/tui/animation/animationtest"
 	"github.com/docker/docker-agent/pkg/tui/messages"
 	"github.com/docker/docker-agent/pkg/tui/styles"
 )
@@ -132,4 +134,63 @@ func TestTabBar_CannotSpawnHidesPlusAndLastClose(t *testing.T) {
 	// Middle-click on the only tab must be ignored when spawning is unavailable.
 	cmd := tb.Update(tea.MouseClickMsg{X: 2, Y: 0, Button: tea.MouseMiddle})
 	require.Nil(t, cmd)
+}
+
+func TestTabBar_TickHoverMarksDirtyOnlyOnVisualColorChange(t *testing.T) {
+	clock, ar := animationtest.NewClock(time.Unix(1, 0))
+	bar := New(ar, 20)
+	bar.SetWidth(80)
+	bar.SetTabs([]messages.TabInfo{
+		{SessionID: "one", Title: "One", IsActive: true},
+		{SessionID: "two", Title: "Two"},
+	}, 0)
+
+	plain := ansi.Strip(bar.View())
+	before, _, ok := strings.Cut(plain, "+")
+	require.True(t, ok)
+	plusX := ansi.StringWidth(before)
+
+	// Start hover fade on '+'.
+	require.NotNil(t, bar.UpdateHover(plusX))
+
+	// First step (~71ms) changes the quantized 8-bit RGB and marks dirty.
+	tick, ok := ar.Accept(clock.Step(t).(animation.TickMsg))
+	require.True(t, ok)
+	bar.TickHover(tick)
+	require.True(t, tick.Dirty())
+	_ = ar.Continue()
+
+	// Advance into the EaseOutCubic tail (~140ms of 150ms).
+	clock.Advance(68*time.Millisecond - animation.TickRate)
+	tick, ok = ar.Accept(clock.Step(t).(animation.TickMsg))
+	require.True(t, ok)
+	bar.TickHover(tick)
+	require.True(t, tick.Dirty())
+	_ = ar.Continue()
+
+	// A subsequent tail frame (~145ms) quantizes to the exact same 8-bit RGB,
+	// so it must not waste a dirty mark.
+	clock.Advance(5*time.Millisecond - animation.TickRate)
+	tick, ok = ar.Accept(clock.Step(t).(animation.TickMsg))
+	require.True(t, ok)
+	bar.TickHover(tick)
+	require.False(t, tick.Dirty(), "quantized EaseOutCubic tail frame should not mark dirty")
+	_ = ar.Continue()
+
+	// Finish the fade-in cleanly.
+	clock.Advance(buttonHoverDuration)
+	tick, ok = ar.Accept(clock.Step(t).(animation.TickMsg))
+	require.True(t, ok)
+	bar.TickHover(tick)
+	require.Zero(t, ar.ActiveCount())
+
+	// Leaving the button fades back to 0 and prunes it; a single jump to completion
+	// must still mark dirty because the final color actually changes back to base.
+	require.NotNil(t, bar.UpdateHover(-1))
+	clock.Advance(buttonHoverDuration)
+	tick, ok = ar.Accept(clock.Step(t).(animation.TickMsg))
+	require.True(t, ok)
+	bar.TickHover(tick)
+	require.True(t, tick.Dirty(), "final pruned fade-out step with color change must mark dirty")
+	require.Zero(t, bar.buttonHover.Len())
 }
