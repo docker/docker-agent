@@ -135,16 +135,16 @@ func (s *validatedSkill) summary() skills.MCPSkillSummary {
 	}
 }
 
-func (s *validatedSkill) resolveFileURI(rawPath string) (string, error) {
+func resolveSkillFileURI(root, rawPath string) (string, error) {
 	p := strings.TrimSpace(rawPath)
 	if p == "" {
 		return "", errors.New("file path is required")
 	}
-	prefix := s.root + "/"
+	prefix := root + "/"
 	if strings.Contains(p, "://") {
 		rel, ok := strings.CutPrefix(p, prefix)
 		if !ok {
-			return "", fmt.Errorf("file URI %q is outside skill root %q", p, s.root)
+			return "", fmt.Errorf("file URI %q is outside skill root %q", p, root)
 		}
 		if !isSafeRelativeSkillPath(rel) {
 			return "", fmt.Errorf("invalid file URI %q", p)
@@ -161,20 +161,20 @@ func (s *validatedSkill) resolveFileURI(rawPath string) (string, error) {
 	return prefix + cleaned, nil
 }
 
-func (s *validatedSkill) resolveDirURI(rawPath string) (string, error) {
+func resolveSkillDirURI(root, rawPath string) (string, error) {
 	p := strings.TrimSpace(rawPath)
 	if p == "" || p == "." || p == "./" {
-		return s.root, nil
+		return root, nil
 	}
 	p = strings.TrimSuffix(p, "/")
 	if strings.Contains(p, "://") {
-		if p == s.root {
-			return s.root, nil
+		if p == root {
+			return root, nil
 		}
-		prefix := s.root + "/"
+		prefix := root + "/"
 		rel, ok := strings.CutPrefix(p, prefix)
 		if !ok {
-			return "", fmt.Errorf("directory URI %q is outside skill root %q", p, s.root)
+			return "", fmt.Errorf("directory URI %q is outside skill root %q", p, root)
 		}
 		if !isSafeRelativeSkillPath(rel) {
 			return "", fmt.Errorf("invalid directory URI %q", p)
@@ -186,19 +186,19 @@ func (s *validatedSkill) resolveDirURI(rawPath string) (string, error) {
 	}
 	cleaned := path.Clean(p)
 	if cleaned == "." {
-		return s.root, nil
+		return root, nil
 	}
 	if !isSafeRelativeSkillPath(cleaned) {
 		return "", fmt.Errorf("directory path %q escapes skill root", rawPath)
 	}
-	return s.root + "/" + cleaned, nil
+	return root + "/" + cleaned, nil
 }
 
-func (s *validatedSkill) listDir(dirURI string) []*gomcp.Resource {
+func listSkillManifestDir(manifest map[string]skillResource, dirURI string) []*gomcp.Resource {
 	prefix := dirURI + "/"
 	seenDirs := make(map[string]bool)
 	var entries []*gomcp.Resource
-	for uri := range s.manifest {
+	for uri := range manifest {
 		rest, ok := strings.CutPrefix(uri, prefix)
 		if !ok {
 			continue

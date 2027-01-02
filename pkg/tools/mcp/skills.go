@@ -43,22 +43,58 @@ type heldSkillKey struct {
 }
 
 type heldSkill struct {
-	*validatedSkill
+	uri           string
+	root          string
+	dynamic       bool
+	manifest      map[string]skillResource
+	dynamicBytes  int64
+	retainedBytes int64
+}
 
-	dynamicBytes int64
+func heldSkillRetainedBytes(key heldSkillKey, uri, root string, manifest map[string]skillResource) int64 {
+	total := int64(heldSkillEntryOverhead) +
+		int64(len(key.sessionID)) +
+		int64(len(key.uri)) +
+		int64(len(uri)) +
+		int64(len(root))
+	for _, res := range manifest {
+		total += int64(heldSkillResourceOverhead) +
+			int64(len(res.URI)) +
+			int64(len(res.Digest))
+	}
+	return total
 }
 
 const (
 	maxSkillListCacheTTL = 10 * time.Minute
 	maxSkillCacheBytes   = 32 * 1024 * 1024
+	// defaultMaxHeldSkillBytes caps aggregate retained acting-window manifest
+	// metadata across all conversations on one MCP skill client.
+	defaultMaxHeldSkillBytes  = 4 * 1024 * 1024
+	heldSkillEntryOverhead    = 128 // map slot, key/struct headers, and bucket overhead
+	heldSkillResourceOverhead = 64  // manifest map entry headers and bucket overhead
 )
+
+var (
+	errSkillClientClosed    = errors.New("MCP skills session closed")
+	errSkillSessionReleased = errors.New("MCP skills conversation released")
+)
+
+type inflightSkillLoad struct {
+	sessionID string
+	released  bool
+}
 
 // skillClient holds per-conversation acting-window entries, a TTL-bounded
 // listing cache, and a size-bounded verified in-memory content cache, composing
 // skillRPC with validatedSkill. All state is cleared on session close/reconnect.
 type skillClient struct {
 	mu            sync.Mutex
+	closed        bool
 	held          map[heldSkillKey]*heldSkill
+	heldBytes     int64
+	maxHeldBytes  int64
+	inFlight      []*inflightSkillLoad
 	cache         map[skillCacheKey]cachedSkillContent
 	cacheOrder    []skillCacheKey
 	cacheBytes    int64
@@ -72,9 +108,10 @@ func newSkillClient(client *gomcp.Client) (*skillClient, error) {
 		return nil, err
 	}
 	return &skillClient{
-		held:  make(map[heldSkillKey]*heldSkill),
-		cache: make(map[skillCacheKey]cachedSkillContent),
-		now:   time.Now,
+		held:         make(map[heldSkillKey]*heldSkill),
+		maxHeldBytes: defaultMaxHeldSkillBytes,
+		cache:        make(map[skillCacheKey]cachedSkillContent),
+		now:          time.Now,
 	}, nil
 }
 
@@ -94,7 +131,9 @@ func (c *skillClient) currentTime() time.Time {
 func (c *skillClient) reset() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.closed = true
 	clear(c.held)
+	c.heldBytes = 0
 	clear(c.cache)
 	c.cacheOrder = nil
 	c.cacheBytes = 0
@@ -102,17 +141,81 @@ func (c *skillClient) reset() {
 	c.listExpiresAt = time.Time{}
 }
 
-func (c *skillClient) cachedList(now time.Time) ([]skills.MCPSkillSummary, bool) {
+func (c *skillClient) releaseSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.listExpiresAt.IsZero() && now.Before(c.listExpiresAt) {
-		return slices.Clone(c.listCached), true
+	for _, load := range c.inFlight {
+		if load.sessionID == sessionID {
+			load.released = true
+		}
 	}
-	return nil, false
+	for key, held := range c.held {
+		if key.sessionID == sessionID {
+			c.heldBytes -= held.retainedBytes
+			delete(c.held, key)
+		}
+	}
+}
+
+func (c *skillClient) admitHeld(ctx context.Context, key heldSkillKey, held *heldSkill, load *inflightSkillLoad, commit bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return errSkillClientClosed
+	}
+	if load != nil && load.released {
+		return errSkillSessionReleased
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var oldBytes int64
+	if prev, ok := c.held[key]; ok {
+		oldBytes = prev.retainedBytes
+	}
+	baseBytes := c.heldBytes - oldBytes
+	limit := c.maxHeldBytes
+	if limit <= 0 {
+		limit = defaultMaxHeldSkillBytes
+	}
+	if held.retainedBytes > limit || baseBytes > limit-held.retainedBytes {
+		return fmt.Errorf(
+			"MCP skill %q manifest metadata (%d bytes) exceeds acting-window budget (retained: %d bytes, limit: %d bytes)",
+			key.uri, held.retainedBytes, c.heldBytes, limit,
+		)
+	}
+	if !commit {
+		return nil
+	}
+	if c.held == nil {
+		c.held = make(map[heldSkillKey]*heldSkill)
+	}
+	c.held[key] = held
+	c.heldBytes = baseBytes + held.retainedBytes
+	return nil
+}
+
+func (c *skillClient) cachedList(now time.Time) ([]skills.MCPSkillSummary, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, false, errSkillClientClosed
+	}
+	if !c.listExpiresAt.IsZero() && now.Before(c.listExpiresAt) {
+		return slices.Clone(c.listCached), true, nil
+	}
+	return nil, false, nil
 }
 
 func (c *skillClient) listSkills(ctx context.Context, rpc skillRPC) ([]skills.MCPSkillSummary, error) {
-	if cached, ok := c.cachedList(c.currentTime()); ok {
+	cached, ok, err := c.cachedList(c.currentTime())
+	if err != nil {
+		return nil, err
+	}
+	if ok {
 		return cached, nil
 	}
 
@@ -133,6 +236,9 @@ func (c *skillClient) listSkills(ctx context.Context, rpc skillRPC) ([]skills.MC
 	storedAt := c.currentTime()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed {
+		return nil, errSkillClientClosed
+	}
 	if !expiresAt.IsZero() && storedAt.Before(expiresAt) {
 		c.listCached = slices.Clone(summaries)
 		c.listExpiresAt = expiresAt
@@ -145,6 +251,23 @@ func (c *skillClient) listSkills(ctx context.Context, rpc skillRPC) ([]skills.MC
 }
 
 func (c *skillClient) loadSkill(ctx context.Context, rpc skillRPC, uri, origin string) (string, error) {
+	sessionID := httpclient.SessionIDFromContext(ctx)
+	load := &inflightSkillLoad{sessionID: sessionID}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return "", errSkillClientClosed
+	}
+	c.inFlight = append(c.inFlight, load)
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if idx := slices.Index(c.inFlight, load); idx >= 0 {
+			c.inFlight = slices.Delete(c.inFlight, idx, idx+1)
+		}
+	}()
+
 	entry, err := rpc.getSkill(ctx, uri)
 	if err != nil {
 		return "", err
@@ -157,12 +280,24 @@ func (c *skillClient) loadSkill(ctx context.Context, rpc skillRPC, uri, origin s
 		return "", fmt.Errorf("invalid MCP skill entry %q: %w", uri, err)
 	}
 
+	key := heldSkillKey{sessionID: sessionID, uri: entry.URI}
+	held := &heldSkill{
+		uri:           validated.entry.URI,
+		root:          validated.root,
+		dynamic:       validated.isDynamic(),
+		manifest:      validated.manifest,
+		retainedBytes: heldSkillRetainedBytes(key, validated.entry.URI, validated.root, validated.manifest),
+	}
+	if err := c.admitHeld(ctx, key, held, load, false); err != nil {
+		return "", err
+	}
+
 	var raw []byte
 	var mimeType string
 	var isBinary bool
 
-	if !validated.isDynamic() {
-		raw, mimeType, isBinary, err = c.readVerified(ctx, rpc, validated.manifest[entry.URI])
+	if !held.dynamic {
+		raw, mimeType, isBinary, err = c.readVerified(ctx, rpc, held.manifest[entry.URI])
 		if err != nil {
 			return "", fmt.Errorf("verifying SKILL.md for %q: %w", uri, err)
 		}
@@ -183,34 +318,36 @@ func (c *skillClient) loadSkill(ctx context.Context, rpc skillRPC, uri, origin s
 		return "", fmt.Errorf("frontmatter verification failed for %q: %w", uri, err)
 	}
 
-	held := &heldSkill{validatedSkill: validated}
-	if validated.isDynamic() {
+	if held.dynamic {
 		held.dynamicBytes = int64(len(raw))
 	}
 
-	key := heldSkillKey{sessionID: httpclient.SessionIDFromContext(ctx), uri: entry.URI}
-	c.mu.Lock()
-	c.held[key] = held
-	c.mu.Unlock()
+	if err := c.admitHeld(ctx, key, held, load, true); err != nil {
+		return "", err
+	}
 
-	return formatSkillPayload(origin, entry.URI, raw, mimeType, false, validated.isDynamic()), nil
+	return formatSkillPayload(origin, entry.URI, raw, mimeType, false, held.dynamic), nil
 }
 
 func (c *skillClient) readSkillFile(ctx context.Context, rpc skillRPC, skillURI, rawPath, origin string) (string, error) {
 	key := heldSkillKey{sessionID: httpclient.SessionIDFromContext(ctx), uri: skillURI}
 	c.mu.Lock()
+	closed := c.closed
 	held := c.held[key]
 	c.mu.Unlock()
+	if closed {
+		return "", errSkillClientClosed
+	}
 	if held == nil {
 		return "", fmt.Errorf("skill %q is not loaded; load it with read_skill first", skillURI)
 	}
 
-	targetURI, err := held.resolveFileURI(rawPath)
+	targetURI, err := resolveSkillFileURI(held.root, rawPath)
 	if err != nil {
 		return "", err
 	}
 
-	if !held.isDynamic() {
+	if !held.dynamic {
 		res, ok := held.manifest[targetURI]
 		if !ok {
 			return "", fmt.Errorf("file %q is not in the held manifest for skill %q; reload the skill with read_skill", targetURI, skillURI)
@@ -227,6 +364,10 @@ func (c *skillClient) readSkillFile(ctx context.Context, rpc skillRPC, skillURI,
 		return "", err
 	}
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return "", errSkillClientClosed
+	}
 	if int64(len(raw)) > maxSkillTotalBytes-held.dynamicBytes {
 		c.mu.Unlock()
 		return "", fmt.Errorf("dynamic skill %q exceeded maximum total retrieved size of %d bytes", skillURI, maxSkillTotalBytes)
@@ -240,19 +381,23 @@ func (c *skillClient) readSkillFile(ctx context.Context, rpc skillRPC, skillURI,
 func (c *skillClient) listSkillDir(ctx context.Context, rpc skillRPC, skillURI, rawPath string, directoryRead bool) ([]*gomcp.Resource, error) {
 	key := heldSkillKey{sessionID: httpclient.SessionIDFromContext(ctx), uri: skillURI}
 	c.mu.Lock()
+	closed := c.closed
 	held := c.held[key]
 	c.mu.Unlock()
+	if closed {
+		return nil, errSkillClientClosed
+	}
 	if held == nil {
 		return nil, fmt.Errorf("skill %q is not loaded; load it with read_skill first", skillURI)
 	}
 
-	dirURI, err := held.resolveDirURI(rawPath)
+	dirURI, err := resolveSkillDirURI(held.root, rawPath)
 	if err != nil {
 		return nil, err
 	}
 
-	if !held.isDynamic() {
-		return held.listDir(dirURI), nil
+	if !held.dynamic {
+		return listSkillManifestDir(held.manifest, dirURI), nil
 	}
 	if !directoryRead {
 		return nil, errors.New("server does not declare directoryRead support for dynamic skills")
@@ -275,8 +420,12 @@ func (c *skillClient) listSkillDir(ctx context.Context, rpc skillRPC, skillURI, 
 func (c *skillClient) readVerified(ctx context.Context, rpc skillRPC, expected skillResource) ([]byte, string, bool, error) {
 	key := skillCacheKey{uri: expected.URI, digest: expected.Digest}
 	c.mu.Lock()
+	closed := c.closed
 	cached, ok := c.cache[key]
 	c.mu.Unlock()
+	if closed {
+		return nil, "", false, errSkillClientClosed
+	}
 	if ok {
 		if err := verifyDigestAndSize(cached.raw, expected); err == nil {
 			return cached.raw, cached.mimeType, cached.isBinary, nil
@@ -293,6 +442,9 @@ func (c *skillClient) readVerified(ctx context.Context, rpc skillRPC, expected s
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed {
+		return nil, "", false, errSkillClientClosed
+	}
 	c.putCacheLocked(key, cachedSkillContent{raw: raw, mimeType: mimeType, isBinary: isBinary})
 	return raw, mimeType, isBinary, nil
 }
@@ -301,6 +453,9 @@ func (c *skillClient) putCacheLocked(key skillCacheKey, entry cachedSkillContent
 	size := int64(len(entry.raw))
 	if size > maxSkillCacheBytes {
 		return
+	}
+	if c.cache == nil {
+		c.cache = make(map[skillCacheKey]cachedSkillContent)
 	}
 	if prev, exists := c.cache[key]; exists {
 		c.cacheBytes -= int64(len(prev.raw))
@@ -328,6 +483,22 @@ func (ts *Toolset) SetExperimentalSkills(enabled bool) {
 	}
 }
 
+// ReleaseSession releases acting-window MCP skill entries held for a retired conversation.
+func (ts *Toolset) ReleaseSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	client, ok := ts.mcpClient.(skillCapableClient)
+	if !ok {
+		return
+	}
+	_, sc, err := client.currentSkills()
+	if err != nil || sc == nil {
+		return
+	}
+	sc.releaseSession(sessionID)
+}
+
 func (c *sessionClient) setExperimentalSkills(enabled bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -338,17 +509,6 @@ func (c *sessionClient) skillsEnabled() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.experimentalSkills
-}
-
-func (c *sessionClient) enableSkills(client *gomcp.Client) error {
-	sc, err := newSkillClient(client)
-	if err != nil {
-		return err
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.skills = sc
-	return nil
 }
 
 func (c *sessionClient) closeSkills() {

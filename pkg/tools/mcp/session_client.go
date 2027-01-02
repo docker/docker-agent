@@ -80,17 +80,39 @@ func (c *sessionClient) setSessionWithTasks(s *gomcp.ClientSession, tasks *taskC
 	c.tasks = tasks
 }
 
-// clearSession clears c.session and c.tasks only if s is still the active
-// session, so a concurrent reconnect is never clobbered.
+// setSessionWithTasksAndSkills stores the session, task client, and skill
+// client atomically under the write lock, resetting any replaced skill client.
+func (c *sessionClient) setSessionWithTasksAndSkills(s *gomcp.ClientSession, tasks *taskClient, skills *skillClient) {
+	c.mu.Lock()
+	prevSkills := c.skills
+	c.session = s
+	c.tasks = tasks
+	c.skills = skills
+	c.mu.Unlock()
+
+	if prevSkills != nil && prevSkills != skills {
+		prevSkills.reset()
+	}
+}
+
+// clearSession clears c.session, c.tasks, and c.skills only if s is still the
+// active session, so a concurrent reconnect is never clobbered.
 func (c *sessionClient) clearSession(s *gomcp.ClientSession) {
 	if s == nil {
 		return
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	var skills *skillClient
 	if c.session == s {
 		c.session = nil
 		c.tasks = nil
+		skills = c.skills
+		c.skills = nil
+	}
+	c.mu.Unlock()
+
+	if skills != nil {
+		skills.reset()
 	}
 }
 
@@ -206,6 +228,9 @@ func (c *sessionClient) waitBoundSession(b boundSession) error {
 	}
 	err := b.session.Wait()
 	c.clearSession(b.session)
+	if b.skills != nil {
+		b.skills.reset()
+	}
 	return err
 }
 

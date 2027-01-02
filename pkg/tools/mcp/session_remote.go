@@ -91,8 +91,11 @@ func (c *sessionRemoteClient) Initialize(ctx context.Context, _ *gomcp.Initializ
 		opts.Capabilities.AddExtension(tasksExtension, nil)
 	}
 	client := gomcp.NewClient(&gomcp.Implementation{Name: "docker agent", Version: "1.0.0"}, opts)
+	var skills *skillClient
 	if c.skillsEnabled() {
-		if err := c.enableSkills(client); err != nil {
+		var err error
+		skills, err = newSkillClient(client)
+		if err != nil {
 			cancel()
 			return nil, err
 		}
@@ -128,7 +131,7 @@ func (c *sessionRemoteClient) Initialize(ctx context.Context, _ *gomcp.Initializ
 		h.wait()
 		return nil, parent.Err()
 	}
-	c.setSessionWithTasks(session, tasks)
+	c.setSessionWithTasksAndSkills(session, tasks, skills)
 	if c.eventsEnabled() && c.transport == "streamable" {
 		c.watchEventConnection()
 	}

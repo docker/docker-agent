@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -8,11 +9,13 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -124,9 +127,9 @@ func TestValidatedSkill(t *testing.T) {
 
 	vs, err := newValidatedSkill(valid)
 	require.NoError(t, err)
-	_, err = vs.resolveFileURI("%2e%2e/secret.md")
+	_, err = resolveSkillFileURI(vs.root, "%2e%2e/secret.md")
 	require.Error(t, err)
-	_, err = vs.resolveDirURI("refs/%2e%2e")
+	_, err = resolveSkillDirURI(vs.root, "refs/%2e%2e")
 	require.Error(t, err)
 }
 
@@ -144,6 +147,7 @@ type mockSkillsServer struct {
 	listPages []mockSkillListPage
 	files     map[string][]byte
 	dirs      map[string][]map[string]any
+	onMethod  func(method string)
 	readCount atomic.Int64
 	listCount atomic.Int64
 }
@@ -162,6 +166,10 @@ func (m *mockSkillsServer) handler() http.Handler {
 		if len(req.ID) == 0 {
 			w.WriteHeader(http.StatusAccepted)
 			return
+		}
+
+		if m.onMethod != nil {
+			m.onMethod(req.Method)
 		}
 
 		writeJSON := func(v any) {
@@ -804,4 +812,760 @@ func TestMCPSkillsListCacheTTLBoundsAndNoCache(t *testing.T) {
 			assert.Equal(t, int64(2*len(tc.pages)), mock.listCount.Load())
 		})
 	}
+}
+
+func heldCostForEntry(t *testing.T, sessionID string, entry skillEntry) int64 {
+	t.Helper()
+	vs, err := newValidatedSkill(entry)
+	require.NoError(t, err)
+	key := heldSkillKey{sessionID: sessionID, uri: entry.URI}
+	return heldSkillRetainedBytes(key, entry.URI, vs.root, vs.manifest)
+}
+
+func setSkillMaxHeldBytes(sc *skillClient, limit int64) {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	sc.maxHeldBytes = limit
+}
+
+type skillClientState struct {
+	heldCount  int
+	heldBytes  int64
+	cacheCount int
+	cacheBytes int64
+	listCached bool
+	closed     bool
+}
+
+func skillClientSnapshot(sc *skillClient) skillClientState {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	return skillClientState{
+		heldCount:  len(sc.held),
+		heldBytes:  sc.heldBytes,
+		cacheCount: len(sc.cache),
+		cacheBytes: sc.cacheBytes,
+		listCached: sc.listCached != nil,
+		closed:     sc.closed,
+	}
+}
+
+func TestMCPSkillsHeldBudget(t *testing.T) {
+	t.Parallel()
+
+	bigMeta := strings.Repeat("m", 4096)
+	alphaMD := []byte("---\nname: alpha\ndescription: Alpha skill\nextra: " + bigMeta + "\n---\n# Alpha\n")
+	alphaRefA := []byte("alpha ref A\n")
+	alphaRefB := []byte("alpha ref B\n")
+	betaMD := []byte("---\nname: beta\ndescription: Beta skill\n---\n# Beta\n")
+	betaRef := []byte("beta ref\n")
+	dynMD := []byte("---\nname: dyn\ndescription: Dynamic skill\n---\n# Dyn\n")
+	dynSmall := []byte("ok")
+	dynOver := []byte("too big")
+
+	alphaEntry := skillEntry{
+		URI: "skill://alpha/SKILL.md",
+		Frontmatter: map[string]any{
+			"name":        "alpha",
+			"description": "Alpha skill",
+			"extra":       bigMeta,
+		},
+		Meta: map[string]any{"blob": bigMeta},
+		Resources: skillResources{
+			Present: true,
+			Manifest: []skillResource{
+				{URI: "skill://alpha/SKILL.md", Digest: sha256Digest(alphaMD), Size: int64(len(alphaMD))},
+				{URI: "skill://alpha/refs/a.md", Digest: sha256Digest(alphaRefA), Size: int64(len(alphaRefA))},
+			},
+		},
+	}
+	betaEntry := skillEntry{
+		URI:         "skill://beta/SKILL.md",
+		Frontmatter: map[string]any{"name": "beta", "description": "Beta skill"},
+		Resources: skillResources{
+			Present: true,
+			Manifest: []skillResource{
+				{URI: "skill://beta/SKILL.md", Digest: sha256Digest(betaMD), Size: int64(len(betaMD))},
+				{URI: "skill://beta/refs/b.md", Digest: sha256Digest(betaRef), Size: int64(len(betaRef))},
+			},
+		},
+	}
+	dynEntry := skillEntry{
+		URI:         "skill://dyn/SKILL.md",
+		Frontmatter: map[string]any{"name": "dyn", "description": "Dynamic skill"},
+		Resources:   skillResources{Present: true, Dynamic: true},
+	}
+
+	newFixture := func(t *testing.T) (*Toolset, *mockSkillsServer, *skillClient) {
+		t.Helper()
+		mock := &mockSkillsServer{
+			skills: map[string]skillEntry{
+				alphaEntry.URI: alphaEntry,
+				betaEntry.URI:  betaEntry,
+				dynEntry.URI:   dynEntry,
+			},
+			files: map[string][]byte{
+				alphaEntry.URI:                            alphaMD,
+				"skill://alpha/refs/a.md":                 alphaRefA,
+				"skill://alpha/refs/updated-checklist.md": alphaRefB,
+				betaEntry.URI:                             betaMD,
+				"skill://beta/refs/b.md":                  betaRef,
+				dynEntry.URI:                              dynMD,
+				"skill://dyn/small.txt":                   dynSmall,
+				"skill://dyn/over.txt":                    dynOver,
+			},
+		}
+		srv := httptest.NewServer(mock.handler())
+		t.Cleanup(srv.Close)
+
+		ts := NewRemoteToolsetWithAllowPrivateIPs("docs", srv.URL, "streamable", nil, nil, true, lifecycle.Policy{})
+		ts.SetExperimentalSkills(true)
+		require.NoError(t, ts.Start(t.Context()))
+		t.Cleanup(func() { require.NoError(t, ts.Stop(t.Context())) })
+
+		return ts, mock, ts.mcpClient.(*remoteMCPClient).skills
+	}
+
+	t.Run("under-budget load drops frontmatter and meta from retained accounting", func(t *testing.T) {
+		t.Parallel()
+		ts, _, sc := newFixture(t)
+
+		costA := heldCostForEntry(t, "", alphaEntry)
+		assert.Less(t, costA, int64(len(bigMeta)), "retained metadata cost must not include frontmatter/_meta blobs")
+		setSkillMaxHeldBytes(sc, costA)
+
+		out, err := ts.ReadMCPSkill(t.Context(), alphaEntry.URI)
+		require.NoError(t, err)
+		assert.Contains(t, out, "# Alpha")
+
+		snap := skillClientSnapshot(sc)
+		assert.Equal(t, 1, snap.heldCount)
+		assert.Equal(t, costA, snap.heldBytes)
+
+		refOut, err := ts.ReadMCPSkillFile(t.Context(), alphaEntry.URI, "refs/a.md")
+		require.NoError(t, err)
+		assert.Contains(t, refOut, "alpha ref A")
+
+		dirOut, err := ts.ReadMCPSkillFile(t.Context(), alphaEntry.URI, "refs/")
+		require.NoError(t, err)
+		assert.Contains(t, dirOut, "a.md")
+	})
+
+	t.Run("combined over-budget load is rejected without mutating prior state", func(t *testing.T) {
+		t.Parallel()
+		ts, mock, sc := newFixture(t)
+
+		costA := heldCostForEntry(t, "", alphaEntry)
+		costB := heldCostForEntry(t, "", betaEntry)
+		setSkillMaxHeldBytes(sc, costA+costB-1)
+
+		_, err := ts.ReadMCPSkill(t.Context(), alphaEntry.URI)
+		require.NoError(t, err)
+
+		readsBefore := mock.readCount.Load()
+		_, err = ts.ReadMCPSkill(t.Context(), betaEntry.URI)
+		require.ErrorContains(t, err, "exceeds acting-window budget")
+		assert.Equal(t, readsBefore, mock.readCount.Load(), "over-budget load should fail before fetching SKILL.md")
+
+		snap := skillClientSnapshot(sc)
+		assert.Equal(t, 1, snap.heldCount)
+		assert.Equal(t, costA, snap.heldBytes)
+
+		refOut, err := ts.ReadMCPSkillFile(t.Context(), alphaEntry.URI, "refs/a.md")
+		require.NoError(t, err)
+		assert.Contains(t, refOut, "alpha ref A")
+
+		_, err = ts.ReadMCPSkillFile(t.Context(), betaEntry.URI, "refs/b.md")
+		require.ErrorContains(t, err, "not loaded")
+	})
+
+	t.Run("replacement credits old entry and preserves prior state on rejection", func(t *testing.T) {
+		t.Parallel()
+		ts, mock, sc := newFixture(t)
+
+		alphaV2 := alphaEntry
+		alphaV2.Resources = skillResources{
+			Present: true,
+			Manifest: []skillResource{
+				{URI: "skill://alpha/SKILL.md", Digest: sha256Digest(alphaMD), Size: int64(len(alphaMD))},
+				{URI: "skill://alpha/refs/updated-checklist.md", Digest: sha256Digest(alphaRefB), Size: int64(len(alphaRefB))},
+			},
+		}
+
+		costA := heldCostForEntry(t, "", alphaEntry)
+		costA2 := heldCostForEntry(t, "", alphaV2)
+		require.NotEqual(t, costA, costA2, "replacement must have a distinct retained cost to verify accounting delta")
+		costB := heldCostForEntry(t, "", betaEntry)
+		limit := max(costA, costA2) + costB
+		require.Less(t, limit, costA+costA2+costB)
+		setSkillMaxHeldBytes(sc, limit)
+
+		_, err := ts.ReadMCPSkill(t.Context(), alphaEntry.URI)
+		require.NoError(t, err)
+		_, err = ts.ReadMCPSkill(t.Context(), betaEntry.URI)
+		require.NoError(t, err)
+
+		// Successful replacement when old entry is credited.
+		mock.mu.Lock()
+		mock.skills[alphaEntry.URI] = alphaV2
+		mock.mu.Unlock()
+
+		_, err = ts.ReadMCPSkill(t.Context(), alphaEntry.URI)
+		require.NoError(t, err)
+
+		snap := skillClientSnapshot(sc)
+		assert.Equal(t, 2, snap.heldCount)
+		assert.Equal(t, costA2+costB, snap.heldBytes)
+
+		refOut, err := ts.ReadMCPSkillFile(t.Context(), alphaEntry.URI, "refs/updated-checklist.md")
+		require.NoError(t, err)
+		assert.Contains(t, refOut, "alpha ref B")
+		_, err = ts.ReadMCPSkillFile(t.Context(), alphaEntry.URI, "refs/a.md")
+		require.ErrorContains(t, err, "not in the held manifest")
+
+		// Over-budget replacement preserves alphaV2 and beta.
+		alphaOversized := alphaV2
+		alphaOversized.Resources = skillResources{
+			Present: true,
+			Manifest: []skillResource{
+				{URI: "skill://alpha/SKILL.md", Digest: sha256Digest(alphaMD), Size: int64(len(alphaMD))},
+				{URI: "skill://alpha/refs/a.md", Digest: sha256Digest(alphaRefA), Size: int64(len(alphaRefA))},
+				{URI: "skill://alpha/refs/updated-checklist.md", Digest: sha256Digest(alphaRefB), Size: int64(len(alphaRefB))},
+			},
+		}
+		mock.mu.Lock()
+		mock.skills[alphaEntry.URI] = alphaOversized
+		mock.mu.Unlock()
+
+		_, err = ts.ReadMCPSkill(t.Context(), alphaEntry.URI)
+		require.ErrorContains(t, err, "exceeds acting-window budget")
+
+		snap = skillClientSnapshot(sc)
+		assert.Equal(t, 2, snap.heldCount)
+		assert.Equal(t, costA2+costB, snap.heldBytes)
+
+		refOut, err = ts.ReadMCPSkillFile(t.Context(), alphaEntry.URI, "refs/updated-checklist.md")
+		require.NoError(t, err)
+		assert.Contains(t, refOut, "alpha ref B")
+
+		// Failed-verification replacement also preserves alphaV2 and counters.
+		alphaBadDigest := alphaV2
+		alphaBadDigest.Resources = skillResources{
+			Present: true,
+			Manifest: []skillResource{
+				{URI: "skill://alpha/SKILL.md", Digest: sha256Digest([]byte("wrong")), Size: int64(len(alphaMD))},
+			},
+		}
+		mock.mu.Lock()
+		mock.skills[alphaEntry.URI] = alphaBadDigest
+		mock.mu.Unlock()
+
+		_, err = ts.ReadMCPSkill(t.Context(), alphaEntry.URI)
+		require.ErrorContains(t, err, "digest mismatch")
+
+		snap = skillClientSnapshot(sc)
+		assert.Equal(t, 2, snap.heldCount)
+		assert.Equal(t, costA2+costB, snap.heldBytes)
+
+		refOut, err = ts.ReadMCPSkillFile(t.Context(), alphaEntry.URI, "refs/updated-checklist.md")
+		require.NoError(t, err)
+		assert.Contains(t, refOut, "alpha ref B")
+	})
+
+	t.Run("separate conversation keys share the same budget", func(t *testing.T) {
+		t.Parallel()
+		ts, _, sc := newFixture(t)
+
+		ctxA := httpclient.ContextWithSessionID(t.Context(), "session-a")
+		ctxB := httpclient.ContextWithSessionID(t.Context(), "session-b")
+		costA := heldCostForEntry(t, "session-a", alphaEntry)
+		costB := heldCostForEntry(t, "session-b", alphaEntry)
+
+		setSkillMaxHeldBytes(sc, costA+costB-1)
+		_, err := ts.ReadMCPSkill(ctxA, alphaEntry.URI)
+		require.NoError(t, err)
+
+		_, err = ts.ReadMCPSkill(ctxB, alphaEntry.URI)
+		require.ErrorContains(t, err, "exceeds acting-window budget")
+
+		_, err = ts.ReadMCPSkillFile(ctxB, alphaEntry.URI, "refs/a.md")
+		require.ErrorContains(t, err, "not loaded")
+		_, err = ts.ReadMCPSkillFile(ctxA, alphaEntry.URI, "refs/a.md")
+		require.NoError(t, err)
+
+		setSkillMaxHeldBytes(sc, costA+costB)
+		_, err = ts.ReadMCPSkill(ctxB, alphaEntry.URI)
+		require.NoError(t, err)
+
+		snap := skillClientSnapshot(sc)
+		assert.Equal(t, 2, snap.heldCount)
+		assert.Equal(t, costA+costB, snap.heldBytes)
+
+		_, err = ts.ReadMCPSkillFile(ctxB, alphaEntry.URI, "refs/a.md")
+		require.NoError(t, err)
+	})
+
+	t.Run("clearing a retired conversation frees budget for a new conversation without reconnecting", func(t *testing.T) {
+		t.Parallel()
+		ts, _, sc := newFixture(t)
+
+		ctxA := httpclient.ContextWithSessionID(t.Context(), "session-a")
+		ctxB := httpclient.ContextWithSessionID(t.Context(), "session-b")
+		ctxC := httpclient.ContextWithSessionID(t.Context(), "session-c")
+		costA := heldCostForEntry(t, "session-a", alphaEntry)
+		costB := heldCostForEntry(t, "session-b", alphaEntry)
+		costC := heldCostForEntry(t, "session-c", alphaEntry)
+
+		// Budget fits only one conversation's entry.
+		setSkillMaxHeldBytes(sc, max(costA, costB))
+		_, err := ts.ReadMCPSkill(ctxA, alphaEntry.URI)
+		require.NoError(t, err)
+
+		// Second conversation cannot load while session-a occupies the budget.
+		_, err = ts.ReadMCPSkill(ctxB, alphaEntry.URI)
+		require.ErrorContains(t, err, "exceeds acting-window budget")
+
+		// Reclaiming retired session-a frees its budget without reconnecting MCP.
+		ts.ReleaseSession("session-a")
+		assert.Same(t, sc, ts.mcpClient.(*remoteMCPClient).skills)
+		snap := skillClientSnapshot(sc)
+		assert.Zero(t, snap.heldCount)
+		assert.Zero(t, snap.heldBytes)
+
+		_, err = ts.ReadMCPSkillFile(ctxA, alphaEntry.URI, "refs/a.md")
+		require.ErrorContains(t, err, "not loaded")
+
+		// New conversation loads cleanly on the same connection.
+		_, err = ts.ReadMCPSkill(ctxB, alphaEntry.URI)
+		require.NoError(t, err)
+		snap = skillClientSnapshot(sc)
+		assert.Equal(t, 1, snap.heldCount)
+		assert.Equal(t, costB, snap.heldBytes)
+
+		refOut, err := ts.ReadMCPSkillFile(ctxB, alphaEntry.URI, "refs/a.md")
+		require.NoError(t, err)
+		assert.Contains(t, refOut, "alpha ref A")
+
+		// Releasing one conversation leaves other active conversations intact.
+		setSkillMaxHeldBytes(sc, costB+costC)
+		_, err = ts.ReadMCPSkill(ctxC, alphaEntry.URI)
+		require.NoError(t, err)
+		ts.ReleaseSession("session-b")
+		snap = skillClientSnapshot(sc)
+		assert.Equal(t, 1, snap.heldCount)
+		assert.Equal(t, costC, snap.heldBytes)
+		_, err = ts.ReadMCPSkillFile(ctxC, alphaEntry.URI, "refs/a.md")
+		require.NoError(t, err)
+	})
+
+	t.Run("in-flight load for a released conversation cannot commit after ReleaseSession", func(t *testing.T) {
+		t.Parallel()
+		testCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+
+		mock := &mockSkillsServer{
+			skills: map[string]skillEntry{alphaEntry.URI: alphaEntry},
+			files: map[string][]byte{
+				alphaEntry.URI:            alphaMD,
+				"skill://alpha/refs/a.md": alphaRefA,
+			},
+			onMethod: func(method string) {
+				if method != "resources/read" {
+					return
+				}
+				once.Do(func() {
+					close(entered)
+					select {
+					case <-release:
+					case <-testCtx.Done():
+					}
+				})
+			},
+		}
+		srv := httptest.NewServer(mock.handler())
+		defer srv.Close()
+
+		ts := NewRemoteToolsetWithAllowPrivateIPs("docs", srv.URL, "streamable", nil, nil, true, lifecycle.Policy{})
+		ts.SetExperimentalSkills(true)
+		require.NoError(t, ts.Start(testCtx))
+		defer func() { require.NoError(t, ts.Stop(t.Context())) }()
+
+		sc := ts.mcpClient.(*remoteMCPClient).skills
+		costA := heldCostForEntry(t, "session-a", alphaEntry)
+		costB := heldCostForEntry(t, "session-b", alphaEntry)
+		setSkillMaxHeldBytes(sc, max(costA, costB))
+
+		ctxA := httpclient.ContextWithSessionID(testCtx, "session-a")
+		ctxB := httpclient.ContextWithSessionID(testCtx, "session-b")
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := ts.ReadMCPSkill(ctxA, alphaEntry.URI)
+			done <- err
+		}()
+
+		select {
+		case <-entered:
+		case err := <-done:
+			t.Fatalf("ReadMCPSkill exited before resources/read: %v", err)
+		case <-testCtx.Done():
+			t.Fatal("timed out waiting for resources/read")
+		}
+
+		// Retire session-a while its load is in flight, then let the RPC finish.
+		ts.ReleaseSession("session-a")
+		close(release)
+
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, errSkillSessionReleased)
+		case <-testCtx.Done():
+			t.Fatal("timed out waiting for in-flight ReadMCPSkill to finish")
+		}
+
+		snap := skillClientSnapshot(sc)
+		assert.Zero(t, snap.heldCount)
+		assert.Zero(t, snap.heldBytes)
+
+		// New conversation can still use the full budget without reconnecting.
+		_, err := ts.ReadMCPSkill(ctxB, alphaEntry.URI)
+		require.NoError(t, err)
+		snap = skillClientSnapshot(sc)
+		assert.Equal(t, 1, snap.heldCount)
+		assert.Equal(t, costB, snap.heldBytes)
+	})
+
+	t.Run("dynamic skill counts toward budget and keeps dynamic read accounting", func(t *testing.T) {
+		t.Parallel()
+		ts, _, sc := newFixture(t)
+
+		costDyn := heldCostForEntry(t, "", dynEntry)
+		setSkillMaxHeldBytes(sc, costDyn)
+
+		_, err := ts.ReadMCPSkill(t.Context(), dynEntry.URI)
+		require.NoError(t, err)
+
+		snap := skillClientSnapshot(sc)
+		assert.Equal(t, 1, snap.heldCount)
+		assert.Equal(t, costDyn, snap.heldBytes)
+
+		// Pin dynamicBytes near maxSkillTotalBytes to verify cumulative read limit.
+		key := heldSkillKey{uri: dynEntry.URI}
+		sc.mu.Lock()
+		sc.held[key].dynamicBytes = maxSkillTotalBytes - int64(len(dynSmall))
+		sc.mu.Unlock()
+
+		_, err = ts.ReadMCPSkillFile(t.Context(), dynEntry.URI, "over.txt")
+		require.ErrorContains(t, err, "exceeded maximum total retrieved size")
+
+		out, err := ts.ReadMCPSkillFile(t.Context(), dynEntry.URI, "small.txt")
+		require.NoError(t, err)
+		assert.Contains(t, out, "ok")
+
+		sc.mu.Lock()
+		gotDynamicBytes := sc.held[key].dynamicBytes
+		sc.mu.Unlock()
+		assert.Equal(t, int64(maxSkillTotalBytes), gotDynamicBytes)
+	})
+}
+
+func TestMCPSkillsLifecycleResetAndClosedState(t *testing.T) {
+	t.Parallel()
+
+	alphaMD := []byte("---\nname: alpha\ndescription: Alpha skill\n---\n# Alpha\n")
+	alphaRef := []byte("alpha ref\n")
+	alphaEntry := skillEntry{
+		URI:         "skill://alpha/SKILL.md",
+		Frontmatter: map[string]any{"name": "alpha", "description": "Alpha skill"},
+		Resources: skillResources{
+			Present: true,
+			Manifest: []skillResource{
+				{URI: "skill://alpha/SKILL.md", Digest: sha256Digest(alphaMD), Size: int64(len(alphaMD))},
+				{URI: "skill://alpha/refs/a.md", Digest: sha256Digest(alphaRef), Size: int64(len(alphaRef))},
+			},
+		},
+	}
+
+	t.Run("remote stop and reconnect release held state and close old client", func(t *testing.T) {
+		t.Parallel()
+		mock := &mockSkillsServer{
+			listOrder: []string{alphaEntry.URI},
+			skills:    map[string]skillEntry{alphaEntry.URI: alphaEntry},
+			files: map[string][]byte{
+				alphaEntry.URI:            alphaMD,
+				"skill://alpha/refs/a.md": alphaRef,
+			},
+		}
+		srv := httptest.NewServer(mock.handler())
+		defer srv.Close()
+
+		ts := NewRemoteToolsetWithAllowPrivateIPs("docs", srv.URL, "streamable", nil, nil, true, lifecycle.Policy{})
+		ts.SetExperimentalSkills(true)
+		require.NoError(t, ts.Start(t.Context()))
+
+		oldSC := ts.mcpClient.(*remoteMCPClient).skills
+		_, err := ts.ReadMCPSkill(t.Context(), alphaEntry.URI)
+		require.NoError(t, err)
+
+		snap := skillClientSnapshot(oldSC)
+		assert.Equal(t, 1, snap.heldCount)
+		assert.Positive(t, snap.heldBytes)
+		assert.False(t, snap.closed)
+
+		require.NoError(t, ts.Stop(t.Context()))
+		snap = skillClientSnapshot(oldSC)
+		assert.Zero(t, snap.heldCount)
+		assert.Zero(t, snap.heldBytes)
+		assert.Zero(t, snap.cacheCount)
+		assert.Zero(t, snap.cacheBytes)
+		assert.False(t, snap.listCached)
+		assert.True(t, snap.closed)
+
+		// Reconnecting installs a fresh skillClient while oldSC stays closed.
+		require.NoError(t, ts.Start(t.Context()))
+		defer func() { require.NoError(t, ts.Stop(t.Context())) }()
+
+		newSC := ts.mcpClient.(*remoteMCPClient).skills
+		assert.NotSame(t, oldSC, newSC)
+		assert.False(t, skillClientSnapshot(newSC).closed)
+		_, err = ts.ReadMCPSkillFile(t.Context(), alphaEntry.URI, "refs/a.md")
+		require.ErrorContains(t, err, "not loaded")
+	})
+
+	t.Run("stdio stop releases held state and closes client", func(t *testing.T) {
+		t.Parallel()
+		ts := NewToolsetCommand("demo", "go", []string{"run", "../../../examples/mcp-skills"}, nil, "")
+		ts.SetExperimentalSkills(true)
+		require.NoError(t, ts.Start(t.Context()))
+
+		sc := ts.mcpClient.(*stdioMCPClient).skills
+		_, err := ts.ReadMCPSkill(t.Context(), "skill://code-review/SKILL.md")
+		require.NoError(t, err)
+
+		snap := skillClientSnapshot(sc)
+		assert.Equal(t, 1, snap.heldCount)
+		assert.Positive(t, snap.heldBytes)
+		assert.False(t, snap.closed)
+
+		require.NoError(t, ts.Stop(t.Context()))
+		snap = skillClientSnapshot(sc)
+		assert.Zero(t, snap.heldCount)
+		assert.Zero(t, snap.heldBytes)
+		assert.Zero(t, snap.cacheCount)
+		assert.Zero(t, snap.cacheBytes)
+		assert.False(t, snap.listCached)
+		assert.True(t, snap.closed)
+	})
+
+	t.Run("replacing skillClient via setSessionWithTasksAndSkills resets prior client", func(t *testing.T) {
+		t.Parallel()
+		oldSC := &skillClient{
+			held:      map[heldSkillKey]*heldSkill{{uri: alphaEntry.URI}: {uri: alphaEntry.URI, retainedBytes: 128}},
+			heldBytes: 128,
+		}
+		newSC := &skillClient{}
+		sc := &sessionClient{skills: oldSC}
+
+		sc.setSessionWithTasksAndSkills(nil, nil, newSC)
+
+		snap := skillClientSnapshot(oldSC)
+		assert.Zero(t, snap.heldCount)
+		assert.Zero(t, snap.heldBytes)
+		assert.True(t, snap.closed)
+		assert.Same(t, newSC, sc.skills)
+	})
+
+	t.Run("clean exit with no reconnect detaches and resets skill client", func(t *testing.T) {
+		t.Parallel()
+
+		clientTransport, serverTransport := gomcp.NewInMemoryTransports()
+		srv := gomcp.NewServer(&gomcp.Implementation{Name: "test-server", Version: "1.0.0"}, nil)
+		serverSession, err := srv.Connect(t.Context(), serverTransport, nil)
+		require.NoError(t, err)
+		cli := gomcp.NewClient(&gomcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+		oldSC, err := newSkillClient(cli)
+		require.NoError(t, err)
+		clientSession, err := cli.Connect(t.Context(), clientTransport, nil)
+		require.NoError(t, err)
+
+		key := heldSkillKey{sessionID: "session-a", uri: alphaEntry.URI}
+		require.NoError(t, oldSC.admitHeld(t.Context(), key, &heldSkill{uri: alphaEntry.URI, retainedBytes: 128}, nil, true))
+
+		sc := &sessionClient{}
+		sc.setSessionWithTasksAndSkills(clientSession, nil, oldSC)
+		bound := sc.captureBoundSession()
+
+		// Clean server exit with no explicit client Close and no reconnect.
+		require.NoError(t, serverSession.Close())
+		_ = sc.waitBoundSession(bound)
+
+		assert.Nil(t, sc.getSession())
+		sc.mu.RLock()
+		attachedSkills := sc.skills
+		sc.mu.RUnlock()
+		assert.Nil(t, attachedSkills)
+
+		snap := skillClientSnapshot(oldSC)
+		assert.True(t, snap.closed)
+		assert.Zero(t, snap.heldCount)
+		assert.Zero(t, snap.heldBytes)
+
+		// A late load whose RPC already returned cannot commit after clean exit.
+		err = oldSC.admitHeld(t.Context(), key, &heldSkill{uri: alphaEntry.URI, retainedBytes: 128}, nil, true)
+		require.ErrorIs(t, err, errSkillClientClosed)
+	})
+
+	t.Run("clean exit after replacement preserves replacement skill client", func(t *testing.T) {
+		t.Parallel()
+
+		connectPair := func() (*gomcp.ServerSession, *gomcp.ClientSession, *skillClient) {
+			ct, st := gomcp.NewInMemoryTransports()
+			srv := gomcp.NewServer(&gomcp.Implementation{Name: "test-server", Version: "1.0.0"}, nil)
+			ss, err := srv.Connect(t.Context(), st, nil)
+			require.NoError(t, err)
+			cli := gomcp.NewClient(&gomcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+			skillCli, err := newSkillClient(cli)
+			require.NoError(t, err)
+			cs, err := cli.Connect(t.Context(), ct, nil)
+			require.NoError(t, err)
+			return ss, cs, skillCli
+		}
+
+		ss1, cs1, skills1 := connectPair()
+		ss2, cs2, skills2 := connectPair()
+		t.Cleanup(func() {
+			_ = cs2.Close()
+			_ = ss2.Close()
+		})
+
+		sc := &sessionClient{}
+		sc.setSessionWithTasksAndSkills(cs1, nil, skills1)
+		bound1 := sc.captureBoundSession()
+
+		sc.setSessionWithTasksAndSkills(cs2, nil, skills2)
+		require.NoError(t, ss1.Close())
+		_ = sc.waitBoundSession(bound1)
+
+		assert.Same(t, cs2, sc.getSession())
+		sc.mu.RLock()
+		attachedSkills := sc.skills
+		sc.mu.RUnlock()
+		assert.Same(t, skills2, attachedSkills)
+		assert.False(t, skillClientSnapshot(skills2).closed)
+		assert.True(t, skillClientSnapshot(skills1).closed)
+	})
+
+	t.Run("late in-flight operations cannot repopulate closed state", func(t *testing.T) {
+		t.Parallel()
+
+		runInflightReset := func(t *testing.T, targetMethod string, invoke func(ctx context.Context, rpc skillRPC, sc *skillClient) error) {
+			t.Helper()
+			testCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var once sync.Once
+
+			mock := &mockSkillsServer{
+				listOrder: []string{alphaEntry.URI},
+				skills:    map[string]skillEntry{alphaEntry.URI: alphaEntry},
+				files: map[string][]byte{
+					alphaEntry.URI:            alphaMD,
+					"skill://alpha/refs/a.md": alphaRef,
+				},
+				onMethod: func(method string) {
+					if method != targetMethod {
+						return
+					}
+					once.Do(func() {
+						close(entered)
+						select {
+						case <-release:
+						case <-testCtx.Done():
+						}
+					})
+				},
+			}
+			srv := httptest.NewServer(mock.handler())
+			defer srv.Close()
+
+			ts := NewRemoteToolsetWithAllowPrivateIPs("docs", srv.URL, "streamable", nil, nil, true, lifecycle.Policy{})
+			ts.SetExperimentalSkills(true)
+			require.NoError(t, ts.Start(testCtx))
+			defer func() { require.NoError(t, ts.Stop(t.Context())) }()
+
+			rpc, sc, err := ts.mcpClient.(*remoteMCPClient).currentSkills()
+			require.NoError(t, err)
+
+			done := make(chan error, 1)
+			go func() {
+				done <- invoke(testCtx, rpc, sc)
+			}()
+
+			select {
+			case <-entered:
+			case err := <-done:
+				t.Fatalf("%s exited before reaching %s: %v", targetMethod, targetMethod, err)
+			case <-testCtx.Done():
+				t.Fatalf("timed out waiting for %s to start", targetMethod)
+			}
+
+			sc.reset()
+			close(release)
+
+			select {
+			case err = <-done:
+			case <-testCtx.Done():
+				t.Fatalf("timed out waiting for %s to finish", targetMethod)
+			}
+			require.ErrorIs(t, err, errSkillClientClosed)
+
+			snap := skillClientSnapshot(sc)
+			assert.Zero(t, snap.heldCount)
+			assert.Zero(t, snap.heldBytes)
+			assert.Zero(t, snap.cacheCount)
+			assert.Zero(t, snap.cacheBytes)
+			assert.False(t, snap.listCached)
+			assert.True(t, snap.closed)
+
+			// Subsequent operations on the closed client also fail cleanly.
+			_, err = sc.loadSkill(t.Context(), rpc, alphaEntry.URI, "docs")
+			require.ErrorIs(t, err, errSkillClientClosed)
+			_, err = sc.listSkills(t.Context(), rpc)
+			require.ErrorIs(t, err, errSkillClientClosed)
+			_, err = sc.readSkillFile(t.Context(), rpc, alphaEntry.URI, "refs/a.md", "docs")
+			require.ErrorIs(t, err, errSkillClientClosed)
+			_, err = sc.listSkillDir(t.Context(), rpc, alphaEntry.URI, "refs/", false)
+			require.ErrorIs(t, err, errSkillClientClosed)
+		}
+
+		t.Run("loadSkill", func(t *testing.T) {
+			t.Parallel()
+			runInflightReset(t, "skills/get", func(ctx context.Context, rpc skillRPC, sc *skillClient) error {
+				_, err := sc.loadSkill(ctx, rpc, alphaEntry.URI, "docs")
+				return err
+			})
+		})
+
+		t.Run("listSkills", func(t *testing.T) {
+			t.Parallel()
+			runInflightReset(t, "skills/list", func(ctx context.Context, rpc skillRPC, sc *skillClient) error {
+				_, err := sc.listSkills(ctx, rpc)
+				return err
+			})
+		})
+
+		t.Run("readVerified", func(t *testing.T) {
+			t.Parallel()
+			runInflightReset(t, "resources/read", func(ctx context.Context, rpc skillRPC, sc *skillClient) error {
+				_, _, _, err := sc.readVerified(ctx, rpc, alphaEntry.Resources.Manifest[0])
+				return err
+			})
+		})
+	})
 }

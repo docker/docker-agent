@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,9 +13,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/model/provider/base"
+	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
 )
@@ -645,4 +650,48 @@ func TestOverlappingReplaceSessionPreservesFinalSessionAndGuard(t *testing.T) {
 		assert.Zero(t, guardA.locks.Load(), "superseded hook A must not leave its guard active")
 		assert.Equal(t, int32(1), guardB.locks.Load(), "final session B must run under its own guard B")
 	})
+}
+
+type sessionReleasingToolSet struct {
+	mu       sync.Mutex
+	released []string
+}
+
+func (s *sessionReleasingToolSet) Tools(context.Context) ([]tools.Tool, error) { return nil, nil }
+
+func (s *sessionReleasingToolSet) ReleaseSession(sessionID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.released = append(s.released, sessionID)
+}
+
+type stubLifecycleProvider struct{}
+
+func (stubLifecycleProvider) ID() modelsdev.ID { return modelsdev.ParseIDOrZero("test/mock") }
+
+func (stubLifecycleProvider) CreateChatCompletionStream(context.Context, []chat.Message, []tools.Tool) (chat.MessageStream, error) {
+	return nil, nil
+}
+
+func (stubLifecycleProvider) BaseConfig() base.Config { return base.Config{} }
+
+func TestNewSessionReleasesRetiredSessionInRuntime(t *testing.T) {
+	t.Parallel()
+
+	ts := &sessionReleasingToolSet{}
+	root := agent.New("root", "test agent", agent.WithModel(stubLifecycleProvider{}), agent.WithToolSets(ts))
+	rt, err := runtime.NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), runtime.WithSessionCompaction(false))
+	require.NoError(t, err)
+
+	oldSess := session.New()
+	app := New(t.Context(), rt, oldSess)
+
+	app.NewSession()
+	newSess := app.Session()
+	require.NotEqual(t, oldSess.ID, newSess.ID)
+
+	ts.mu.Lock()
+	released := slices.Clone(ts.released)
+	ts.mu.Unlock()
+	assert.Equal(t, []string{oldSess.ID}, released)
 }
