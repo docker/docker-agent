@@ -38,11 +38,15 @@ func TestBudgetCountsSchemaFailures(t *testing.T) {
 		replies      []string
 		wantRequests int
 		wantLimit    string
+		wantWarnings int
 	}{
-		"within budget":            {latest.BudgetConfig{MaxTokens: 1000, MaxCost: 1000}, []string{failure, ok}, 2, ""},
-		"every attempt fails":      {latest.BudgetConfig{MaxTokens: 1000, MaxCost: 1000}, []string{failure}, 3, ""},
-		"max_tokens stops retries": {latest.BudgetConfig{MaxTokens: 30}, []string{failure}, 2, "max_tokens"},
-		"max_cost stops retries":   {latest.BudgetConfig{MaxCost: 30}, []string{failure}, 2, "max_cost"},
+		"within budget":                 {latest.BudgetConfig{MaxTokens: 1000, MaxCost: 1000}, []string{failure, ok}, 2, "", 0},
+		"every attempt fails":           {latest.BudgetConfig{MaxTokens: 1000, MaxCost: 1000}, []string{failure}, 3, "", 0},
+		"max_tokens stops retries":      {latest.BudgetConfig{MaxTokens: 30}, []string{failure}, 2, "max_tokens", 0},
+		"max_cost stops retries":        {latest.BudgetConfig{MaxCost: 30}, []string{failure}, 2, "max_cost", 0},
+		"max_tokens warns before retry": {latest.BudgetConfig{MaxTokens: 21}, []string{failure}, 2, "max_tokens", 1},
+		"max_cost warns before retry":   {latest.BudgetConfig{MaxCost: 21}, []string{failure}, 2, "max_cost", 1},
+		"direct hard stop":              {latest.BudgetConfig{MaxTokens: 17}, []string{failure}, 1, "max_tokens", 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -54,8 +58,14 @@ func TestBudgetCountsSchemaFailures(t *testing.T) {
 
 				var limit string
 				var failed bool
+				warnings := 0
 				for _, ev := range drainRunStream(t, rt, session.New(session.WithUserMessage("go"))) {
 					switch ev := ev.(type) {
+					case *WarningEvent:
+						if ev.IsBudgetWarning() {
+							assert.Empty(t, limit, "warning must precede hard stop")
+							warnings++
+						}
 					case *BudgetExceededEvent:
 						limit = ev.Limit
 					case *ErrorEvent:
@@ -65,6 +75,7 @@ func TestBudgetCountsSchemaFailures(t *testing.T) {
 
 				assert.Len(t, server.Requests(), tc.wantRequests)
 				assert.Equal(t, tc.wantLimit, limit)
+				assert.Equal(t, tc.wantWarnings, warnings)
 				assert.Equal(t, name == "every attempt fails", failed)
 				spent := rt.currentBudget().snapshot()[0].Snapshot
 				assert.Equal(t, int64(17*tc.wantRequests), spent.Tokens)

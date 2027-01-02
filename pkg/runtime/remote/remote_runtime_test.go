@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -391,13 +392,13 @@ func TestRuntime_BackgroundSubscriptionWaitsForEventLogAndDeliversElicitationOnc
 				return
 			}
 			w.Header().Set("Content-Type", "text/event-stream")
-			fmt.Fprint(w, "id: 1\ndata: {\"type\":\"elicitation_request\",\"elicitation_id\":\"eid\"}\n\nid: 2\ndata: {\"type\":\"session_exited\"}\n\n")
+			fmt.Fprint(w, "id: 1\ndata: {\"type\":\"elicitation_request\",\"elicitation_id\":\"eid\"}\n\nid: 2\ndata: {\"type\":\"warning\",\"message\":\"budget\",\"budget_warning_id\":\"warning-id\"}\n\nid: 3\ndata: {\"type\":\"warning\",\"message\":\"ordinary\"}\n\nid: 4\ndata: {\"type\":\"session_exited\"}\n\n")
 		case req.Method == http.MethodPost:
 			runs.Add(1)
 			assert.Eventually(t, func() bool { return attempts.Load() > 0 }, 2*time.Second, time.Millisecond)
 			logAvailable.Store(true)
 			w.Header().Set("Content-Type", "text/event-stream")
-			fmt.Fprint(w, "data: {\"type\":\"elicitation_request\",\"elicitation_id\":\"eid\"}\n\ndata: {\"type\":\"stream_stopped\"}\n\n")
+			fmt.Fprint(w, "data: {\"type\":\"elicitation_request\",\"elicitation_id\":\"eid\"}\n\ndata: {\"type\":\"warning\",\"message\":\"budget\",\"budget_warning_id\":\"warning-id\"}\n\ndata: {\"type\":\"warning\",\"message\":\"ordinary\"}\n\ndata: {\"type\":\"stream_stopped\"}\n\n")
 		}
 	}))
 	t.Cleanup(srv.Close)
@@ -405,30 +406,41 @@ func TestRuntime_BackgroundSubscriptionWaitsForEventLogAndDeliversElicitationOnc
 	rt, err := NewRuntime(client)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, rt.Close()) })
-	background := make(chan agentruntime.Event, 4)
+	background := make(chan agentruntime.Event, 8)
 	rt.OnBackgroundEvent(func(event agentruntime.Event) { background <- event })
 	var foreground []agentruntime.Event
 	for event := range rt.RunStream(t.Context(), &session.Session{ID: "s"}) {
 		foreground = append(foreground, event)
 	}
 	var requests []*agentruntime.ElicitationRequestEvent
-	for _, event := range foreground {
-		if request, ok := event.(*agentruntime.ElicitationRequestEvent); ok {
-			requests = append(requests, request)
+	warnings := make(map[string]int)
+	record := func(event agentruntime.Event) {
+		switch event := event.(type) {
+		case *agentruntime.ElicitationRequestEvent:
+			requests = append(requests, event)
+		case *agentruntime.WarningEvent:
+			warnings[event.Message]++
 		}
+	}
+	for _, event := range foreground {
+		record(event)
 	}
 	require.Eventually(t, func() bool {
 		rt.backgroundMu.Lock()
 		defer rt.backgroundMu.Unlock()
 		return rt.background == nil
 	}, 3*time.Second, time.Millisecond)
-	select {
-	case event := <-background:
-		request, ok := event.(*agentruntime.ElicitationRequestEvent)
-		require.True(t, ok, "got %T", event)
-		requests = append(requests, request)
-	default:
+drain:
+	for {
+		select {
+		case event := <-background:
+			record(event)
+		default:
+			break drain
+		}
 	}
+	assert.Equal(t, map[string]int{"budget": 1, "ordinary": 2}, warnings,
+		"only the mirrored budget warning is deduplicated")
 	require.Len(t, requests, 1, "foreground/background copies must be delivered once")
 	assert.Equal(t, "eid", requests[0].ElicitationID)
 	assert.Empty(t, background)
@@ -672,6 +684,25 @@ func TestRemoteMessageHistoryDeduplicatesElicitationEitherDeliveryOrder(t *testi
 	}
 }
 
+func TestRemoteBudgetWarningHistoryIdentity(t *testing.T) {
+	t.Parallel()
+	history := newRemoteBudgetWarningHistory()
+	warning := func(id string) *agentruntime.WarningEvent {
+		return &agentruntime.WarningEvent{BudgetWarningID: id, Message: "same text", SessionID: "s"}
+	}
+	var delivered int
+	sink := func(agentruntime.Event) bool { delivered++; return true }
+	// A failed handoff must not suppress the other copy.
+	require.False(t, history.deliver(t.Context(), warning("retry"), func(agentruntime.Event) bool { return false }))
+	require.True(t, history.deliver(t.Context(), warning("retry"), sink))
+	require.True(t, history.deliver(t.Context(), warning("retry"), sink))
+	// A new budget warning or an ordinary warning sharing the text is distinct.
+	require.True(t, history.deliver(t.Context(), warning("distinct"), sink))
+	require.True(t, history.deliver(t.Context(), warning(""), sink))
+	require.True(t, history.deliver(t.Context(), warning(""), sink))
+	assert.Equal(t, 4, delivered)
+}
+
 func TestRemoteMessageHistoryRejectsDuplicateSnapshotIDs(t *testing.T) {
 	t.Parallel()
 
@@ -696,7 +727,7 @@ func TestRuntimeRetiredBackgroundSubscriptionDoesNotEmit(t *testing.T) {
 	rt.OnBackgroundEvent(func(event agentruntime.Event) { delivered = append(delivered, event) })
 	rt.RetireBackgroundEvents()
 	<-canceled
-	rt.emitBackgroundEvent(sub, agentruntime.AgentChoice("root", "old", "OLD-ANSWER", "old"))
+	rt.emitBackgroundEvent(t.Context(), sub, agentruntime.AgentChoice("root", "old", "OLD-ANSWER", "old"))
 	require.Empty(t, delivered)
 	require.Nil(t, rt.background)
 }
@@ -831,7 +862,7 @@ func TestRuntimeRecoveryIsAnIdleResetNotAStop(t *testing.T) {
 		}
 	})
 	for _, id := range []string{"s", "s", "child"} {
-		rt.emitBackgroundEvent(sub, agentruntime.StreamStarted(id, "root"))
+		rt.emitBackgroundEvent(t.Context(), sub, agentruntime.StreamStarted(id, "root"))
 	}
 	assert.Equal(t, 2, depth["s"])
 	_, err = rt.reconcileIdleSnapshot(t.Context(), sub, client)
@@ -891,9 +922,9 @@ func TestRuntimeDuplicateElicitationDoesNotRestorePendingOAuth(t *testing.T) {
 	var got []agentruntime.Event
 	rt.OnBackgroundEvent(func(event agentruntime.Event) { got = append(got, event) })
 	request := &agentruntime.ElicitationRequestEvent{ElicitationID: "oauth", Meta: map[string]any{"docker-agent/type": "oauth_flow"}}
-	rt.emitBackgroundEvent(sub, request)
+	rt.emitBackgroundEvent(t.Context(), sub, request)
 	require.NoError(t, rt.ResumeElicitation(t.Context(), tools.ElicitationActionDecline, nil, "oauth"))
-	rt.emitBackgroundEvent(sub, request)
+	rt.emitBackgroundEvent(t.Context(), sub, request)
 	assert.Len(t, got, 1)
 	assert.Empty(t, rt.pendingOAuthElicitations, "suppressed duplicates must not mutate OAuth state")
 }
@@ -965,7 +996,7 @@ func TestRuntimeRootRecoveryPreservesDetachedOAuthRequests(t *testing.T) {
 	}
 	for _, request := range requests {
 		request.Meta = map[string]any{"docker-agent/type": "oauth_flow"}
-		require.True(t, rt.emitBackgroundEvent(sub, request))
+		require.True(t, rt.emitBackgroundEvent(t.Context(), sub, request))
 	}
 	snapshotClient := &recoveryBackend{snapshot: &api.SessionSnapshotResponse{ID: "root", LastEventSeq: 42}}
 	_, err = rt.reconcileIdleSnapshot(t.Context(), sub, snapshotClient)
@@ -1001,6 +1032,93 @@ func TestRemoteMessageHistoryBoundsUnmatchedStreamStarts(t *testing.T) {
 	}), "retention limit")
 }
 
+func TestRuntime_BudgetWarningAfterBackgroundFeedEnds(t *testing.T) {
+	t.Parallel()
+	var rt *Runtime
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case strings.HasSuffix(req.URL.Path, "/snapshot"):
+			fmt.Fprint(w, `{"id":"s","last_event_seq":0}`)
+		case strings.HasSuffix(req.URL.Path, "/events"):
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "id: 1\ndata: {\"type\":\"warning\",\"message\":\"budget\",\"budget_warning_id\":\"warning-id\"}\n\nid: 2\ndata: {\"type\":\"session_exited\"}\n\n")
+		case req.Method == http.MethodPost:
+			// Finish the background subscription before accepting its mirror
+			// on the POST stream. The warning identity belongs to the session,
+			// not to the lifetime of a particular GET connection.
+			assert.Eventually(t, func() bool {
+				rt.backgroundMu.Lock()
+				defer rt.backgroundMu.Unlock()
+				return rt.background == nil
+			}, 3*time.Second, time.Millisecond)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"type\":\"warning\",\"message\":\"budget\",\"budget_warning_id\":\"warning-id\"}\n\ndata: {\"type\":\"stream_stopped\"}\n\n")
+		}
+	}))
+	t.Cleanup(srv.Close)
+	var err error
+	rt, err = NewRuntime(newTestClient(t, srv.URL))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+	background := make(chan agentruntime.Event, 4)
+	rt.OnBackgroundEvent(func(event agentruntime.Event) { background <- event })
+	warnings := 0
+	for event := range rt.RunStream(t.Context(), &session.Session{ID: "s"}) {
+		if _, ok := event.(*agentruntime.WarningEvent); ok {
+			warnings++
+		}
+	}
+drain:
+	for {
+		select {
+		case event := <-background:
+			if _, ok := event.(*agentruntime.WarningEvent); ok {
+				warnings++
+			}
+		default:
+			break drain
+		}
+	}
+	assert.Equal(t, 1, warnings)
+}
+
+func TestRuntime_BudgetWarningIdentitySurvivesSessionSwitch(t *testing.T) {
+	t.Parallel()
+	rt, err := NewRuntime(&stubBackend{})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+	warning := func(sessionID, id string) *agentruntime.WarningEvent {
+		return &agentruntime.WarningEvent{BudgetWarningID: id, SessionID: sessionID, Message: "same text"}
+	}
+	var delivered int
+	sink := func(agentruntime.Event) bool { delivered++; return true }
+	require.True(t, rt.budgetWarningHistory().deliver(t.Context(), warning("A", "uuid-A"), sink))
+	require.True(t, rt.budgetWarningHistory().deliver(t.Context(), warning("B", "uuid-B"), sink))
+	// Reloading A cannot make a delayed mirror from an already-seen warning new.
+	require.True(t, rt.budgetWarningHistory().deliver(t.Context(), warning("A", "uuid-A"), sink))
+	assert.Equal(t, 2, delivered)
+}
+
+func TestRemoteBudgetWarningHistoryEvictsOldest(t *testing.T) {
+	t.Parallel()
+	history := newRemoteBudgetWarningHistory()
+	warning := func(i int) *agentruntime.WarningEvent {
+		return &agentruntime.WarningEvent{BudgetWarningID: strconv.Itoa(i), SessionID: "s"}
+	}
+	var delivered int
+	sink := func(agentruntime.Event) bool { delivered++; return true }
+	for i := range remoteHistoryMaxBudgetWarnings {
+		require.True(t, history.deliver(t.Context(), warning(i), sink))
+	}
+	// New warnings must still be accepted even after filling the history.
+	require.True(t, history.deliver(t.Context(), warning(remoteHistoryMaxBudgetWarnings), sink))
+	require.True(t, history.deliver(t.Context(), warning(remoteHistoryMaxBudgetWarnings), sink))
+	require.True(t, history.deliver(t.Context(), warning(1), sink))
+	assert.Equal(t, remoteHistoryMaxBudgetWarnings+1, delivered)
+	assert.Len(t, history.seen, remoteHistoryMaxBudgetWarnings)
+	assert.NotContains(t, history.seen, "0")
+}
+
 func TestRemoteRuntime_DoesNotImplementLocalCapabilities(t *testing.T) {
 	t.Parallel()
 	var rt agentruntime.Runtime = &Runtime{}
@@ -1017,4 +1135,230 @@ func TestRemoteRuntime_DoesNotImplementLocalCapabilities(t *testing.T) {
 	assert.False(t, hasToolsChanged, "remote.Runtime must not implement ToolsChangedSubscriber")
 	assert.False(t, hasElicitation, "remote.Runtime must not implement ElicitationRequestSubscriber")
 	assert.False(t, hasThinkingLevel, "remote.Runtime must not implement ThinkingLevelController")
+}
+
+func TestRemoteIndependentBudgetWarning(t *testing.T) {
+	for _, mirror := range []bool{true, false} {
+		t.Run(fmt.Sprintf("mirror_%v", mirror), func(t *testing.T) {
+			letGET, callbackIn, releaseCb, posted := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(releaseCb) })
+			defer release()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				sid := "A"
+				if strings.Contains(r.URL.Path, "/sessions/B/") {
+					sid = "B"
+				}
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/snapshot"):
+					_, _ = fmt.Fprintf(w, `{"id":"%s","last_event_seq":0}`, sid)
+				case strings.HasSuffix(r.URL.Path, "/events"):
+					w.Header().Set("Content-Type", "text/event-stream")
+					if sid == "A" {
+						select {
+						case <-letGET:
+						case <-r.Context().Done():
+							return
+						}
+						_, _ = fmt.Fprint(w, "id: 1\ndata: {\"type\":\"warning\",\"session_id\":\"A\",\"message\":\"A old\",\"budget_warning_id\":\"uuid-A\"}\n\n")
+					}
+					_, _ = fmt.Fprint(w, "id: 2\ndata: {\"type\":\"session_exited\"}\n\n")
+				case r.Method == http.MethodPost:
+					w.Header().Set("Content-Type", "text/event-stream")
+					if sid == "B" {
+						id := ""
+						if mirror {
+							id = ",\"budget_warning_id\":\"uuid-B\""
+						}
+						_, _ = fmt.Fprintf(w, "data: {\"type\":\"warning\",\"session_id\":\"B\",\"message\":\"B new\"%s}\n\n", id)
+						defer close(posted)
+					}
+					_, _ = fmt.Fprintf(w, "data: {\"type\":\"stream_stopped\",\"session_id\":\"%s\"}\n\n", sid)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			rt, err := NewRuntime(newTestClient(t, srv.URL))
+			require.NoError(t, err)
+			defer func() { release(); require.NoError(t, rt.Close()) }()
+			rt.OnBackgroundEvent(func(ev agentruntime.Event) {
+				if w, ok := ev.(*agentruntime.WarningEvent); ok && w.Message == "A old" {
+					close(callbackIn)
+					<-releaseCb
+				}
+			})
+			for range rt.RunStream(t.Context(), &session.Session{ID: "A"}) {
+			}
+			close(letGET)
+			select {
+			case <-callbackIn:
+			case <-time.After(2 * time.Second):
+				t.Fatal("A callback not active")
+			}
+			b := rt.RunStream(t.Context(), &session.Session{ID: "B"})
+			select {
+			case <-posted:
+			case <-time.After(2 * time.Second):
+				t.Fatal("B POST never responded")
+			}
+			delivered := make(chan bool, 1)
+			go func() {
+				seen := false
+				for ev := range b {
+					if w, ok := ev.(*agentruntime.WarningEvent); ok && w.Message == "B new" {
+						seen = true
+					}
+				}
+				delivered <- seen
+			}()
+			select {
+			case seen := <-delivered:
+				require.True(t, seen)
+				t.Log("B delivered its own warning and EOF while A's stale GET callback was held")
+			case <-time.After(2 * time.Second):
+				t.Error("B already returned its warning and EOF on the wire, but the SDK did not deliver either until A's old callback was released")
+				release()
+				require.True(t, <-delivered)
+			}
+		})
+	}
+}
+
+func TestRemoteBudgetWarningConcurrentSameIdentity(t *testing.T) {
+	for _, accepted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("first_accepted=%t", accepted), func(t *testing.T) {
+			history := newRemoteBudgetWarningHistory()
+			warning := &agentruntime.WarningEvent{BudgetWarningID: "same-id"}
+			entered, release := make(chan struct{}), make(chan struct{})
+			first, second := make(chan bool, 1), make(chan bool, 1)
+			var secondCalls atomic.Int32
+			go func() {
+				first <- history.deliver(t.Context(), warning, func(agentruntime.Event) bool {
+					close(entered)
+					<-release
+					return accepted
+				})
+			}()
+			<-entered
+			secondStarted := make(chan struct{})
+			go func() {
+				close(secondStarted)
+				second <- history.deliver(t.Context(), warning, func(agentruntime.Event) bool {
+					secondCalls.Add(1)
+					return true
+				})
+			}()
+			<-secondStarted
+			close(release)
+			require.Equal(t, accepted, <-first)
+			require.True(t, <-second)
+			if accepted {
+				require.Zero(t, secondCalls.Load(), "acknowledged delivery is not repeated")
+			} else {
+				require.EqualValues(t, 1, secondCalls.Load(), "failed delivery is retried")
+			}
+		})
+	}
+}
+
+type retiredBudgetWarningBackend struct {
+	stubBackend
+
+	gets    atomic.Int32
+	posts   atomic.Int32
+	getGate <-chan struct{}
+	warning *agentruntime.WarningEvent
+}
+
+func (c *retiredBudgetWarningBackend) GetSessionSnapshot(_ context.Context, id string) (*api.SessionSnapshotResponse, error) {
+	return &api.SessionSnapshotResponse{ID: id}, nil
+}
+
+func (c *retiredBudgetWarningBackend) StreamSessionEventsSince(ctx context.Context, _ string, _ uint64) (<-chan agentruntime.Event, error) {
+	out := make(chan agentruntime.Event, 1)
+	if c.gets.Add(1) > 1 {
+		close(out)
+		return out, nil
+	}
+	go func() {
+		defer close(out)
+		select {
+		case <-c.getGate:
+			out <- c.warning
+		case <-ctx.Done():
+		}
+	}()
+	return out, nil
+}
+
+func (c *retiredBudgetWarningBackend) RunAgent(_ context.Context, sessionID, _ string, _ []api.Message, _ string) (<-chan agentruntime.Event, error) {
+	out := make(chan agentruntime.Event, 2)
+	if c.posts.Add(1) > 1 {
+		out <- c.warning
+	}
+	out <- agentruntime.StreamStopped(sessionID, "root", "completed")
+	close(out)
+	return out, nil
+}
+
+func TestRemoteBudgetWarningCanceledAfterRetirement(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		getGate, callbackIn, releaseCallback := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		client := &retiredBudgetWarningBackend{
+			getGate: getGate,
+			warning: &agentruntime.WarningEvent{Type: "warning", SessionID: "A", Message: "threshold", BudgetWarningID: "same-id"},
+		}
+		rt, err := NewRuntime(client)
+		require.NoError(t, err)
+		release := sync.OnceFunc(func() { close(releaseCallback) })
+		defer func() {
+			release()
+			require.NoError(t, rt.Close())
+		}()
+		rt.OnBackgroundEvent(func(event agentruntime.Event) {
+			if event == client.warning {
+				close(callbackIn)
+				<-releaseCallback
+			}
+		})
+		sess := session.New(session.WithID("A"))
+		for range rt.RunStream(t.Context(), sess) {
+		}
+		close(getGate)
+		<-callbackIn
+
+		// The previous subscription has already entered its callback.
+		// Revisiting A creates a new subscription and a new POST attempt.
+		rt.RetireBackgroundEvents()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		stream := rt.RunStream(ctx, sess)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for range stream {
+			}
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("POST finished before the matching in-flight warning resolved")
+		default:
+		}
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("cancelled POST waited for the retired GET callback")
+		}
+		// Cancellation must not abandon the first claim; once that callback
+		// succeeds, later mirrors of the same notification stay deduplicated.
+		release()
+		synctest.Wait()
+		for event := range rt.RunStream(t.Context(), sess) {
+			require.NotSame(t, client.warning, event)
+		}
+	})
 }

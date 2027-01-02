@@ -73,6 +73,16 @@ func (a *App) SubscribeWith(ctx context.Context, send func(tea.Msg)) {
 	a.events.subscribeWith(ctx, send)
 }
 
+// SubscribeObserver receives best-effort events without settling the owning
+// view's budget-warning receipt. It is intended for passive event hooks.
+// If ready is non-nil it runs after the subscription is registered.
+func (a *App) SubscribeObserver(ctx context.Context, send func(tea.Msg), ready func()) {
+	a.events.subscribeWith(ctx, send, func(sub *eventSubscriber) {
+		sub.budgetWarningObserver = true
+		sub.registered = ready
+	})
+}
+
 // SubscribeReliable delivers every event in order, buffering without a size
 // limit while send is blocked. Use it for the TUI: dropped deltas cannot recover.
 // Cancellation discards pending events; send must unblock when ctx is canceled.
@@ -97,6 +107,12 @@ func (a *App) RetireEvents() {
 		ctx := a.events.eventContext(a.ctx())
 		a.runtime.OnBackgroundEvent(func(event runtime.Event) { a.sendEvent(ctx, event) })
 	}
+}
+
+// RetryPendingBudgetWarnings offers the owning App's unconsumed warnings
+// when a view becomes visible again.
+func (a *App) RetryPendingBudgetWarnings() {
+	a.events.retryVisibleBudgetWarnings()
 }
 
 // IsEventGeneration checks producer identity at the final consumer boundary.

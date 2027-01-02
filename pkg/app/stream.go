@@ -48,6 +48,7 @@ func (a *App) rejectDirectRun(ctx context.Context, sess *session.Session) {
 func (a *App) runGuardedStream(ctx context.Context, cancel context.CancelFunc, run func(ctx context.Context, sess *session.Session)) {
 	ctx = a.events.ensureEventContext(ctx)
 	ctx = a.streams.operationContext(ctx)
+	ctx = runtime.WithAppBudgetWarnings(ctx)
 	var sess *session.Session
 	a.streams.runGuarded(
 		ctx,

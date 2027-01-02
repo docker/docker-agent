@@ -96,10 +96,15 @@ type contextualEventsRuntime struct {
 
 	background  func(context.Context, runtime.Event)
 	elicitation func(context.Context, runtime.Event)
+	warning     func(context.Context, *runtime.WarningEvent) bool
 }
 
 func (r *contextualEventsRuntime) OnBackgroundEventWithContext(handler func(context.Context, runtime.Event)) {
 	r.background = handler
+}
+
+func (r *contextualEventsRuntime) OnBackgroundBudgetWarning(handler func(context.Context, *runtime.WarningEvent) bool) {
+	r.warning = handler
 }
 
 func (r *contextualEventsRuntime) OnElicitationRequestWithContext(handler func(context.Context, runtime.Event)) {
@@ -112,21 +117,24 @@ func TestDetachedCallbacksKeepOriginAcrossReplacement(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		rt := &contextualEventsRuntime{}
-		a := New(ctx, rt, session.New())
+		a := New(ctx, rt, session.New(session.WithID("old")))
 		a.Start(ctx)
 		var got []tea.Msg
 		ready := make(chan struct{})
 		go a.SubscribeReliable(ctx, func(msg tea.Msg) { got = append(got, msg) }, WithSubscriptionReady(func() { close(ready) }))
 		<-ready
 		old := a.events.eventContext(ctx)
-		a.ReplaceSession(ctx, session.New())
+		a.ReplaceSession(ctx, session.New(session.WithID("new")))
 		rt.background(old, runtime.StreamStopped("old-child", "root", "normal"))
+		require.False(t, rt.warning(old, runtime.WarningForSession("old", "old budget warning", "worker").(*runtime.WarningEvent)))
 		rt.elicitation(old, runtime.ElicitationRequest("OLD REQUEST", "form", nil, "", "old", "", "old-child", nil, "root"))
 		current := a.events.eventContext(ctx)
 		request := runtime.ElicitationRequest("CURRENT REQUEST", "form", nil, "", "new", "", "new-child", nil, "root")
 		rt.elicitation(current, request)
+		warning := runtime.WarningForSession("new", "current budget warning", "worker").(*runtime.WarningEvent)
+		require.True(t, rt.warning(current, warning))
 		synctest.Wait()
-		require.Equal(t, []tea.Msg{request}, got)
+		require.Equal(t, []tea.Msg{request, warning}, got)
 	})
 }
 
@@ -208,4 +216,28 @@ func TestApp_RetireEvents_RetiresRuntimeRecalls(t *testing.T) {
 	a.RetireEvents()
 
 	require.Equal(t, 1, rt.retired)
+}
+
+// The old event source remains registered while the session-change hook
+// wires the new attachment. Reject a notification during that handoff;
+// the runtime will retain it for its actual owner.
+func TestBudgetWarningWaitsForOwnerRebind(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		rt := &contextualEventsRuntime{}
+		warning := runtime.WarningForSession("new", "budget warning", "worker").(*runtime.WarningEvent)
+		a := New(ctx, rt, session.New(session.WithID("old")), WithOnSessionChange(func(ctx context.Context, _ *App, _ *session.Session) {
+			require.False(t, rt.warning(ctx, warning), "new warning cannot reach old event source during the rebind")
+		}))
+		a.Start(ctx)
+		var got []tea.Msg
+		ready := make(chan struct{})
+		go a.SubscribeReliable(ctx, func(msg tea.Msg) { got = append(got, msg) }, WithSubscriptionReady(func() { close(ready) }))
+		<-ready
+		a.ReplaceSession(ctx, session.New(session.WithID("new")))
+		require.True(t, rt.warning(ctx, warning))
+		synctest.Wait()
+		require.Equal(t, []tea.Msg{warning}, got)
+	})
 }

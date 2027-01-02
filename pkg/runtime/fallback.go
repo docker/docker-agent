@@ -72,6 +72,7 @@ func newFallbackExecutor() *fallbackExecutor {
 type attemptBudget struct {
 	charge func(ctx context.Context, failed streamResult, model provider.Provider)
 	admit  func() error
+	hint   func(context.Context) context.Context
 }
 
 func (b *attemptBudget) chargeFailed(ctx context.Context, failed streamResult, model provider.Provider) {
@@ -85,6 +86,13 @@ func (b *attemptBudget) admitNext() error {
 		return nil
 	}
 	return b.admit()
+}
+
+func (b *attemptBudget) modelContext(ctx context.Context) context.Context {
+	if b != nil && b.hint != nil {
+		return b.hint(ctx)
+	}
+	return ctx
 }
 
 type budgetAdmissionError struct{}
@@ -446,7 +454,7 @@ func (e *fallbackExecutor) execute(
 			// Create a per-attempt cancellable child context so that the idle
 			// timeout in handleStream can cancel the HTTP request and unblock
 			// the goroutine reading the response body.
-			streamCtx, streamCancel := context.WithCancelCause(ctx)
+			streamCtx, streamCancel := context.WithCancelCause(budget.modelContext(ctx))
 
 			// Count only requests that reach the provider dispatch boundary.
 			fbSpan.IncrementAttempt()
@@ -501,7 +509,7 @@ func (e *fallbackExecutor) execute(
 					a.Name(),
 				))
 
-				streamCtx, streamCancel = context.WithCancelCause(ctx)
+				streamCtx, streamCancel = context.WithCancelCause(budget.modelContext(ctx))
 				fbSpan.IncrementAttempt()
 				stream, err = modelEntry.provider.CreateChatCompletionStream(streamCtx, attemptMessages, attemptTools)
 				if err == nil {

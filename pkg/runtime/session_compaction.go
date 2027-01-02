@@ -42,9 +42,12 @@ const (
 // compactionBudget bridges compaction orchestration to the owning runtime's
 // budget tracking without coupling compactionCoordinator to budget internals.
 type compactionBudget struct {
-	prepareChild  func() (shareOpt Opt, finish func(parent *session.Session, a *agent.Agent, events EventSink))
-	checkExceeded func(a *agent.Agent, events EventSink) error
-	recordNative  func(sess *session.Session, a *agent.Agent, usage *chat.Usage, cost *float64, elapsed time.Duration, events EventSink)
+	warningContext     func(context.Context, *session.Session, warningContextMode) (context.Context, bool)
+	emitWarnings       func(context.Context, *session.Session, *agent.Agent, EventSink) bool
+	flushOwnerWarnings func(context.Context, string, EventSink)
+	prepareChild       func() (shareOpt Opt, finish func(parent *session.Session, a *agent.Agent, events EventSink))
+	checkExceeded      func(a *agent.Agent, events EventSink) error
+	recordNative       func(sess *session.Session, a *agent.Agent, usage *chat.Usage, cost *float64, elapsed time.Duration, events EventSink)
 }
 
 type compactionDeps struct {
@@ -210,6 +213,9 @@ func (c *compactionCoordinator) runLiveRequest(ctx context.Context, sess *sessio
 		}
 		req.events.Emit(event)
 	})
+	if c.deps.budget.warningContext != nil {
+		ctx, _ = c.deps.budget.warningContext(ctx, sess, warningAuxiliary)
+	}
 	if err := c.compactWithReason(ctx, sess, req.additionalPrompt, compactionReasonManual, sink); err != nil {
 		c.deps.emitError(ctx, sess, "", err.Error(), sink)
 	}
@@ -629,8 +635,21 @@ func (c *compactionCoordinator) runCompactionAgent(ctx context.Context, a *agent
 	}
 
 	var runErr error
-	for event := range rt.RunStream(ctx, sess) {
+	childCtx := ctx
+	var forwarding bool
+	if c.deps.budget.warningContext != nil {
+		childCtx, forwarding = c.deps.budget.warningContext(ctx, parent, warningCompaction)
+	}
+	for event := range rt.RunStream(childCtx, sess) {
 		switch e := event.(type) {
+		case *WarningEvent:
+			if e.budgetWarning {
+				if forwarding {
+					events.Emit(e)
+				} else if c.deps.budget.flushOwnerWarnings != nil {
+					c.deps.budget.flushOwnerWarnings(ctx, parent.Root().ID, events)
+				}
+			}
 		case *BudgetExceededEvent:
 			// Never let the child's synthetic stop message replace the conversation.
 			runErr = errCompactionBudgetExceeded
@@ -699,7 +718,7 @@ func joinPrompts(a, b string) string {
 }
 
 func (r *LocalRuntime) compactionDeps() compactionDeps {
-	return compactionDeps{
+	deps := compactionDeps{
 		hooks:         &r.hooks,
 		toolDeferrals: &r.toolDeferrals,
 		modelsStore:   func() ModelStore { return r.models.store },
@@ -715,32 +734,11 @@ func (r *LocalRuntime) compactionDeps() compactionDeps {
 		emitError:              r.emitError,
 		getTools:               r.toolsets.getTools,
 		prepareMessages:        r.prepareMessagesForCompaction,
-		budget: compactionBudget{
-			prepareChild: func() (Opt, func(parent *session.Session, a *agent.Agent, events EventSink)) {
-				r.ensureBudget()
-				budget := r.currentBudget()
-				warnUnpriced := !budget.unpricedSpend()
-				return withSharedBudget(budget), func(parent *session.Session, a *agent.Agent, events EventSink) {
-					if budget == nil {
-						return
-					}
-					if warnUnpriced && budget.unpricedSpend() {
-						events.Emit(Warning(unpricedSpendWarning, a.Name()))
-					}
-					events.Emit(BudgetUsage(parent.ID, a.Name(), budget.snapshot()))
-				}
-			},
-			checkExceeded: func(a *agent.Agent, events EventSink) error {
-				r.ensureBudget()
-				if breach := r.currentBudget().exceededFor(a.Name()); breach != nil {
-					events.Emit(Warning(fmt.Sprintf("Compaction skipped: %s limit reached (used %s of %s).", breach.configPath(), breach.Used, breach.Max), a.Name()))
-					return errCompactionBudgetExceeded
-				}
-				return nil
-			},
-			recordNative: r.recordBudget,
-		},
 	}
+	if r.budgetWarnings != nil {
+		r.budgetWarnings.compaction(r, &deps.budget)
+	}
+	return deps
 }
 
 // Summarize generates a summary for the session based on the conversation history.

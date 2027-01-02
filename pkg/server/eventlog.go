@@ -4,6 +4,8 @@ import (
 	"context"
 	"slices"
 	"sync"
+
+	"github.com/docker/docker-agent/pkg/runtime"
 )
 
 // defaultEventLogCapacity is how many recent events an [eventLog] keeps for
@@ -94,7 +96,16 @@ func (l *eventLog) append(event any) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed {
+		if warning, ok := event.(*runtime.WarningEvent); ok {
+			warning.RejectAppBudgetWarning()
+		}
 		return
+	}
+	if warning, ok := event.(*runtime.WarningEvent); ok {
+		if !warning.AcknowledgeAppBudgetWarning() {
+			return
+		}
+		event = warning.WithoutAppBudgetWarningReceipts()
 	}
 	l.appendLocked(event)
 }

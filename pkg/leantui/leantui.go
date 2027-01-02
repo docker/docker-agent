@@ -136,7 +136,7 @@ func Run(ctx context.Context, cfg Config) error {
 			case events <- msg:
 			case <-done:
 			}
-		}, app.WithSubscriptionReady(func() { close(subscriptionReady) }), app.WithGenerationEventMapper(func(msg tea.Msg, generation uint64) tea.Msg {
+		}, app.WithExplicitBudgetWarningAck(), app.WithSubscriptionReady(func() { close(subscriptionReady) }), app.WithGenerationEventMapper(func(msg tea.Msg, generation uint64) tea.Msg {
 			return leanEvent{generation: m.eventGeneration.Load(), inner: msg, valid: func() bool { return m.app.IsEventGeneration(generation) }}
 		}))
 	}()

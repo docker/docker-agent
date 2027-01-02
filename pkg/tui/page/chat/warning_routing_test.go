@@ -44,3 +44,19 @@ func TestWarningRoutingIsSessionScoped(t *testing.T) {
 		notice(t, runtime.Warning("untagged warning", "root")),
 		"untagged warnings keep the existing presentation")
 }
+
+func TestWarningPresentationHonorsAppDeliveryReceipt(t *testing.T) {
+	t.Parallel()
+	sess := session.New()
+	p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), queueTestRuntime{}, sess), service.NewSessionState(sess)).(*chatPage)
+	warning := runtime.WarningForSession(sess.ID, "threshold", "root").(*runtime.WarningEvent)
+	handled, cmd := p.handleRuntimeEvent(warning.WithAppBudgetWarningReceipt(func() bool { return false }, func() {}))
+	require.True(t, handled)
+	require.Nil(t, cmd)
+	acked := 0
+	handled, cmd = p.handleRuntimeEvent(warning.WithAppBudgetWarningReceipt(func() bool { acked++; return true }, func() {}))
+	require.True(t, handled)
+	require.NotNil(t, cmd)
+	require.Equal(t, 1, acked)
+	require.Equal(t, "threshold", cmd().(notification.ShowMsg).Text)
+}

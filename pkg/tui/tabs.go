@@ -443,6 +443,9 @@ func (m *appModel) handleSwitchTab(sessionID string) (tea.Model, tea.Cmd) {
 		tab.pendingStartup = nil
 	}
 	cmds = append(cmds, m.refreshPlanSidebarCmd())
+	if runner.App != nil {
+		runner.App.RetryPendingBudgetWarnings()
+	}
 
 	return m, tea.Batch(cmds...)
 }

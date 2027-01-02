@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"math"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/docker/docker-agent/pkg/chat"
@@ -440,12 +441,137 @@ func ShellCommandFinished(id, command, output string, err error) Event {
 	return event
 }
 
+type budgetWarningFeed uint8
+
+const (
+	budgetWarningAny budgetWarningFeed = iota
+	budgetWarningPOST
+	budgetWarningDirect
+	budgetWarningDetached
+	budgetWarningDetachedLocal
+	budgetWarningRecallLocal
+)
+
 type WarningEvent struct {
 	AgentContext
 
 	Type      string `json:"type"`
 	Message   string `json:"message"`
 	SessionID string `json:"session_id,omitempty"`
+
+	// BudgetWarningID identifies a budget warning mirrored onto independent managed and local/GET feeds.
+	BudgetWarningID string `json:"budget_warning_id,omitempty"`
+
+	feed               budgetWarningFeed          // Exclusive feed for a mirrored warning.
+	budgetOwnerID      string                     // Logical root; SessionID can describe a foreground child.
+	budgetWarning      bool                       // Internal marker for forwarding budget warnings through child streams.
+	appDelivery        bool                       // App-owned foreground warning, selected while holding budgetSet.warningMu.
+	localReservation   *localBudgetWarningReceipt // owning pending warning only, protected by budgetSet.warningMu
+	localBudgetReceipt *localBudgetWarningReceipt
+	appBudgetReceipt   *appBudgetWarningReceipt
+	appRoles           *atomic.Uint32 // required roles (low byte), acknowledged roles (next byte)
+}
+
+// AppBudgetWarningRoles records the required delivery roles on the logical
+// warning, retaining acknowledged roles across a released local receipt.
+func (e *WarningEvent) AppBudgetWarningRoles(required uint32) (uint32, uint32) {
+	if e.appRoles == nil {
+		return required, 0
+	}
+	state := e.appRoles.Or(required) | required
+	return state & 0xff, state >> 8
+}
+
+func (e *WarningEvent) AckAppBudgetWarningRole(role uint32) {
+	if e.appRoles != nil {
+		e.appRoles.Or(role << 8)
+	}
+}
+
+// ReserveLocalBudgetWarning keeps the runtime's detached local copy pending
+// until the App acknowledges delivery. A queue admission is not a delivery.
+func (e *WarningEvent) ReserveLocalBudgetWarning() bool {
+	return e.localBudgetReceipt == nil || e.localBudgetReceipt.reserve()
+}
+
+// FinishLocalBudgetWarning settles a reservation. A retired view releases it
+// so the owning session can receive the notification on its next run or view.
+func (e *WarningEvent) FinishLocalBudgetWarning(delivered bool) {
+	if e.localBudgetReceipt != nil {
+		e.localBudgetReceipt.finish(delivered)
+	}
+}
+
+type appBudgetWarningReceipt struct {
+	accept func() bool
+	reject func()
+}
+
+// WithAppBudgetWarningReceipt carries a leaf acknowledgement through an
+// asynchronous view's existing routing envelope. The runtime event is copied.
+func (e *WarningEvent) WithAppBudgetWarningReceipt(accept func() bool, reject func()) *WarningEvent {
+	clone := *e
+	clone.appBudgetReceipt = &appBudgetWarningReceipt{accept: accept, reject: reject}
+	return &clone
+}
+
+// AcknowledgeAppBudgetWarning returns false for a retired delivery. Ordinary
+// warnings and warnings delivered directly through a runtime are unchanged.
+func (e *WarningEvent) AcknowledgeAppBudgetWarning() bool {
+	return e.appBudgetReceipt == nil || e.appBudgetReceipt.accept()
+}
+
+// WithoutAppBudgetWarningReceipts detaches ephemeral delivery callbacks
+// before a warning is retained in an event log.
+func (e *WarningEvent) WithoutAppBudgetWarningReceipts() *WarningEvent {
+	if e.localBudgetReceipt == nil && e.appBudgetReceipt == nil && e.appRoles == nil {
+		return e
+	}
+	clone := *e
+	clone.localBudgetReceipt = nil
+	clone.appBudgetReceipt = nil
+	clone.appRoles = nil
+	return &clone
+}
+
+// RejectAppBudgetWarning releases a delivery a consumer cannot accept.
+func (e *WarningEvent) RejectAppBudgetWarning() {
+	if e.appBudgetReceipt != nil {
+		e.appBudgetReceipt.reject()
+	}
+}
+
+// IsBudgetWarningLocalCopy reports the independent local/GET half of a
+// mirrored notification. The managed copy has its own delivery.
+func (e *WarningEvent) IsBudgetWarningLocalCopy() bool {
+	return e.feed == budgetWarningDetachedLocal || e.feed == budgetWarningRecallLocal
+}
+
+// IsBudgetWarningDirectCopy reports a managed warning originating from an
+// in-process run. It can be delivered natively or offered to a later POST.
+func (e *WarningEvent) IsBudgetWarningDirectCopy() bool {
+	return e.feed == budgetWarningDirect
+}
+
+// The App can receive detached and App-owned foreground warnings through
+// its receipt callback. Read the App route marker under budgetSet.warningMu.
+func (e *WarningEvent) localCallbackEligible() bool {
+	return e.appDelivery || e.feed == budgetWarningDetached || e.feed == budgetWarningDetachedLocal
+}
+
+// BudgetWarningOwner identifies the logical root that owns the warning.
+// A foreground child can have a different event SessionID from its root.
+func (e *WarningEvent) BudgetWarningOwner() string {
+	if e.budgetOwnerID != "" {
+		return e.budgetOwnerID
+	}
+	return e.SessionID
+}
+
+// IsBudgetWarning reports whether the runtime produced this warning for a
+// budget threshold, rather than an unrelated warning.
+func (e *WarningEvent) IsBudgetWarning() bool {
+	return e.budgetWarning
 }
 
 func Warning(message, agentName string) Event {

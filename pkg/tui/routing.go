@@ -826,6 +826,10 @@ func (m *appModel) restorePendingDraft(tab *tabModel, msg messages.RestorePendin
 
 // handleRoutedMsg processes messages routed to specific sessions.
 func (m *appModel) handleRoutedMsg(msg messages.RoutedMsg) (tea.Model, tea.Cmd) {
+	// A warning rejected by any routing guard remains pending at its owner.
+	if warning, ok := msg.Inner.(*runtime.WarningEvent); ok {
+		defer warning.RejectAppBudgetWarning()
+	}
 	if msg.Valid != nil && !msg.Valid() {
 		return m, nil
 	}
@@ -837,6 +841,31 @@ func (m *appModel) handleRoutedMsg(msg messages.RoutedMsg) (tea.Model, tea.Cmd) 
 		return m, nil
 	}
 	activeID := m.supervisor.ActiveID()
+
+	if warning, ok := msg.Inner.(*runtime.WarningEvent); ok && warning.IsBudgetWarning() {
+		if msg.SessionID != activeID || runner == nil || runner.App == nil {
+			// Hidden pages suppress visible notification commands. Leave this
+			// warning pending for its owner instead of accepting a dropped toast.
+			return m, nil
+		}
+		sess := runner.App.Session()
+		if sess == nil || warning.BudgetWarningOwner() != sess.ID || !warning.AcknowledgeAppBudgetWarning() {
+			return m, nil
+		}
+		text := warning.Message
+		if warning.SessionID != "" && warning.SessionID != sess.ID {
+			label := warning.AgentName
+			if label == "" {
+				label = "sub-agent"
+			}
+			text = label + ": " + text
+		}
+		// Set the visible notification synchronously after owner validation.
+		// An asynchronous WarningCmd could run after another tab switch.
+		updated, cmd := m.notification.Update(notification.ShowMsg{Text: text, Type: notification.TypeWarning})
+		m.notification = updated
+		return m, cmd
+	}
 
 	if msg.SessionID == activeID {
 		// Active session: forward through Update for full processing (spinners, cmds, etc.)

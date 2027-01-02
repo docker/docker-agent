@@ -372,6 +372,22 @@ func TestDetachRuntime_KeepsBusyGuardUntilStreamStops(t *testing.T) {
 	require.NoError(t, sm.AddMessage(ctx, sess.ID, session.UserMessage("edit after close")))
 }
 
+// snapshotDetachRuntime parks the snapshot callback after withSnapshotRead
+// has acquired its guards, without probing the streaming mutex during
+// the snapshot's opportunistic acquisition.
+type snapshotDetachRuntime struct {
+	*recallRuntime
+
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (r *snapshotDetachRuntime) CurrentAgentName(ctx context.Context) string {
+	close(r.entered)
+	<-r.release
+	return r.recallRuntime.CurrentAgentName(ctx)
+}
+
 // TestDetachRuntime_IdleSnapshotOverlapFinishesTeardown is the regression test
 // for an idle tab close that overlaps a snapshot: GetSessionSnapshot takes the
 // same streaming guard for a moment on an idle attachment and releases it with
@@ -384,7 +400,11 @@ func TestDetachRuntime_IdleSnapshotOverlapFinishesTeardown(t *testing.T) {
 
 	ctx := t.Context()
 	sm, sess := newDetachTestManager(t)
-	rt := &recallRuntime{fakeRuntime: &fakeRuntime{}}
+	rt := &snapshotDetachRuntime{
+		recallRuntime: &recallRuntime{fakeRuntime: &fakeRuntime{}},
+		entered:       make(chan struct{}),
+		release:       make(chan struct{}),
+	}
 	attachment := sm.AttachRuntime(ctx, sess.ID, rt, sess)
 	sm.RegisterFollowUpInjector(sess.ID, func(context.Context, string) {})
 	sm.RegisterEventSource(sess.ID, blockUntilCancelled)
@@ -392,11 +412,10 @@ func TestDetachRuntime_IdleSnapshotOverlapFinishesTeardown(t *testing.T) {
 	attached, ok := sm.runtimeSessions.Load(sess.ID)
 	require.True(t, ok)
 
-	// Park the snapshot on its modelSwitch lock after it has taken the idle
-	// streaming guard, so the detach below deterministically overlaps it.
-	attached.state.modelSwitch.Lock()
+	// Park inside the snapshot callback after it has acquired the idle
+	// streaming and modelSwitch guards.
 	var releaseOnce sync.Once
-	releaseSnapshot := func() { releaseOnce.Do(attached.state.modelSwitch.Unlock) }
+	releaseSnapshot := func() { releaseOnce.Do(func() { close(rt.release) }) }
 	t.Cleanup(releaseSnapshot)
 
 	snapshotErr := make(chan error, 1)
@@ -405,11 +424,14 @@ func TestDetachRuntime_IdleSnapshotOverlapFinishesTeardown(t *testing.T) {
 		snapshotErr <- err
 	}()
 
-	// Wait until the snapshot owns the guard. A failed TryLock means someone
-	// holds it, and the parked snapshot is the only holder here.
-	require.Eventually(t, func() bool {
-		return !attached.state.probeStreamIdle()
-	}, 10*time.Second, time.Millisecond, "the idle snapshot must take the streaming guard")
+	// Wait for the callback rather than polling for guard ownership: a
+	// concurrent idle probe could take the guard before the snapshot does.
+	select {
+	case <-rt.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the snapshot did not reach its callback")
+	}
+	require.False(t, attached.state.probeStreamIdle(), "the idle snapshot must take the streaming guard")
 
 	// Closing the tab now cannot finish: the guard is held by the snapshot, not
 	// by a stream that would release it and retry the teardown.

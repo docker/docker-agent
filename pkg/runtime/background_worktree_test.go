@@ -400,7 +400,7 @@ func TestBackgroundWorktreeRuntimeState(t *testing.T) {
 	rt := loadWorktreeRuntime(t, dir, map[string]provider.Provider{
 		"root": &mockProvider{id: "test/mock-model"}, "first": &mockProvider{id: "test/mock-model"}, "second": &mockProvider{id: "test/mock-model"},
 	}, "")
-	rt.budgetCfg = &latest.BudgetConfig{MaxTokens: 100}
+	WithBudget(&latest.BudgetConfig{MaxTokens: 100})(rt)
 	originalAgent, _ := rt.team.Agent("first")
 	responseCache, err := cache.New(cache.Config{Enabled: true})
 	require.NoError(t, err)
@@ -414,6 +414,7 @@ func TestBackgroundWorktreeRuntimeState(t *testing.T) {
 		closeBackgroundRuntime(context.WithoutCancel(t.Context()), child, true)
 		require.NoError(t, wt.Remove(context.WithoutCancel(t.Context())))
 	})
+	require.NotNil(t, rt.currentBudget())
 	assert.Same(t, rt.currentBudget(), child.currentBudget())
 	assert.Nil(t, child.CurrentAgent().Cache())
 	assert.Same(t, responseCache, originalAgent.Cache())
@@ -490,7 +491,7 @@ func TestBackgroundWorktreeDoesNotReportBudgetStopAsSuccess(t *testing.T) {
 	rt := loadWorktreeRuntime(t, dir, map[string]provider.Provider{
 		"root": &mockProvider{id: "test/mock-model"}, "first": writingWorktreeModel("first"), "second": &mockProvider{id: "test/mock-model"},
 	}, "")
-	rt.budgetCfg = &latest.BudgetConfig{MaxTokens: 1}
+	WithBudget(&latest.BudgetConfig{MaxTokens: 1})(rt)
 	var wt *worktree.Worktree
 	result := rt.RunAgent(t.Context(), agenttool.RunParams{AgentName: "first", Task: "make a change", Worktree: true, ParentSession: session.New(session.WithWorkingDir(dir), session.WithToolsApproved(true)), OnWorktree: func(tree *worktree.Worktree) { wt = tree }})
 	require.NotNil(t, wt)

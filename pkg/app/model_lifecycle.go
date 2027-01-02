@@ -19,6 +19,12 @@ func (a *App) notifySessionChange(ctx context.Context, sess *session.Session) {
 	if a.onSessionChange != nil {
 		a.onSessionChange(ctx, a, sess)
 	}
+	// The control-plane hook has retired the previous event source and
+	// registered the new one. Do not publish the new owner before that.
+	a.events.setBudgetWarningOwner(sess.ID)
+	if pending, ok := a.runtime.(interface{ DeliverPendingBudgetWarnings() }); ok {
+		pending.DeliverPendingBudgetWarnings()
+	}
 }
 
 // applyAgentLimits gives a session the limits of the selected agent, not those

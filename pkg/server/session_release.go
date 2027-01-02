@@ -22,15 +22,51 @@ const (
 	releaseStopTimeout = 30 * time.Second
 )
 
+// deletedSession may need to wait for a managed run on a retired runtime as
+// well as the attachment that was current at deletion.
+type deletedSession struct {
+	runtime *activeRuntimes
+	runDone <-chan struct{}
+}
+
+func (s *deletedSession) idle() bool {
+	if s.runDone != nil {
+		select {
+		case <-s.runDone:
+		default:
+			return false
+		}
+	}
+	return s.runtime == nil || s.runtime.state.probeStreamIdle()
+}
+
+func (sm *SessionManager) trackDeletedSession(sessionID string, stopped *deletedSession) {
+	sm.runStateMu.Lock()
+	defer sm.runStateMu.Unlock()
+	sm.deletedSessions.Store(sessionID, stopped)
+}
+
+func (sm *SessionManager) clearDeletedSession(sessionID string, stopped *deletedSession) {
+	sm.runStateMu.Lock()
+	defer sm.runStateMu.Unlock()
+	if current, ok := sm.deletedSessions.Load(sessionID); ok && current == stopped {
+		sm.deletedSessions.Delete(sessionID)
+	}
+}
+
 // awaitStreamIdle blocks until rs's stream has released the streaming lock or
 // timeout elapses, and reports whether the stream ended.
 func awaitStreamIdle(rs *activeRuntimes, timeout time.Duration) bool {
+	return awaitDeletedSessionIdle(&deletedSession{runtime: rs}, timeout)
+}
+
+func awaitDeletedSessionIdle(stopped *deletedSession, timeout time.Duration) bool {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	for {
-		if rs.state.probeStreamIdle() {
+		if stopped.idle() {
 			return true
 		}
 		select {

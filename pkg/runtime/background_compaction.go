@@ -137,6 +137,9 @@ func (c *compactionCoordinator) startBackground(ctx context.Context, sess *sessi
 	snapshot := sess.Clone()
 	snapshot.AgentName = a.Name()
 	jobCtx, cancel := context.WithCancel(ctx)
+	if c.deps.budget.warningContext != nil {
+		jobCtx, _ = c.deps.budget.warningContext(jobCtx, sess, warningCompactionBackground)
+	}
 	b := &backgroundCompaction{snapshot: snapshot, agent: a, cancel: cancel, done: make(chan struct{}), release: func() { c.release(sess.ID) }}
 	done := b.done
 	go func() {

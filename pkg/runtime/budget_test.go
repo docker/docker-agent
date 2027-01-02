@@ -512,3 +512,42 @@ func TestBudgetUsageAttempts(t *testing.T) {
 		})
 	}
 }
+
+func TestBudgetInitializationUsesConfiguredOptions(t *testing.T) {
+	var unconfigured LocalRuntime
+	WithBudget(nil)(&unconfigured)
+	WithNamedBudgets(nil, nil)(&unconfigured)
+	require.Zero(t, testing.AllocsPerRun(20, func() {
+		unconfigured.budgetStarted = false
+		unconfigured.ensureBudget()
+	}), "unconfigured runtimes must not allocate budget trackers or queues")
+	require.Nil(t, unconfigured.currentBudget())
+	deps := unconfigured.compactionDeps().budget
+	require.Nil(t, deps.prepareChild)
+	require.Nil(t, deps.checkExceeded)
+	require.Nil(t, deps.recordNative)
+
+	for _, opt := range []Opt{
+		WithBudget(&latest.BudgetConfig{MaxTokens: 100}),
+		WithNamedBudgets(map[string]latest.BudgetConfig{"named": {MaxTokens: 100}}, map[string][]string{"root": {"named"}}),
+	} {
+		var parent, child LocalRuntime
+		opt(&parent)
+		parent.ensureBudget()
+		budget := parent.currentBudget()
+		require.NotNil(t, budget)
+		require.Len(t, budget.budgetsFor("root"), 1)
+		parent.ensureBudget()
+		require.Same(t, budget, parent.currentBudget(), "repeated initialization must preserve spend")
+		deps := parent.compactionDeps().budget
+		require.NotNil(t, deps.prepareChild)
+		require.NotNil(t, deps.checkExceeded)
+		require.NotNil(t, deps.recordNative)
+		share, finish := deps.prepareChild()
+		require.NotNil(t, share)
+		require.NotNil(t, finish)
+		share(&child)
+		child.ensureBudget()
+		require.Same(t, budget, child.currentBudget(), "a derived runtime must share the same budget")
+	}
+}

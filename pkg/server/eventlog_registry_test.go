@@ -184,7 +184,7 @@ func TestEventLogRegistry_DetachSequenceContinuity(t *testing.T) {
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			_, hasLastSeq := r.lastSeqs[id]
-			_, isDeleted := r.deleted[id]
+			_, isDeleted := r.deleted.Load(id)
 			assert.False(t, hasLastSeq, "drop must clear saved lastSeq")
 			assert.True(t, isDeleted, "drop must tombstone the session")
 		}()

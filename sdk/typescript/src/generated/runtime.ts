@@ -714,4 +714,5 @@ export interface WarningEvent {
   type: 'warning';
   message: string;
   session_id?: string;
+  budget_warning_id?: string;
 }

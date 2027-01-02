@@ -33,13 +33,14 @@ type eventLogRegistry struct {
 	logs *concurrent.Map[string, *pumpedEventLog]
 
 	// mu serialises event-log lifecycle transitions (ensure, register, detach,
-	// drop) together with deleted and lastSeqs.
+	// drop) together with lastSeqs. The deletion fact has its own leaf lock
+	// so POST ownership can read it without ever taking a log lock.
 	mu sync.Mutex
 
 	// deleted tombstones the IDs of deleted sessions so a stale callback or
 	// racing register cannot resurrect a log after deletion. Entries are
-	// permanent: session IDs are never reused. Guarded by mu.
-	deleted map[string]struct{}
+	// permanent: session IDs are never reused.
+	deleted *concurrent.Map[string, struct{}]
 
 	// lastSeqs remembers the last sequence number each session's detached
 	// event log reached so a same-ID reattachment continues numbering instead
@@ -50,7 +51,7 @@ type eventLogRegistry struct {
 func newEventLogRegistry() *eventLogRegistry {
 	return &eventLogRegistry{
 		logs:     concurrent.NewMap[string, *pumpedEventLog](),
-		deleted:  make(map[string]struct{}),
+		deleted:  concurrent.NewMap[string, struct{}](),
 		lastSeqs: make(map[string]uint64),
 	}
 }
@@ -59,22 +60,23 @@ func newEventLogRegistry() *eventLogRegistry {
 // per-session [eventLog]. A lazily-created log is adopted rather than replaced
 // so buffered events, sequence numbers, and live subscribers survive.
 // Registering for a tombstoned session is a no-op and never invokes src.
-func (r *eventLogRegistry) register(sessionID string, src EventSource) {
+func (r *eventLogRegistry) register(sessionID string, src EventSource) bool {
 	log, pumpCtx := r.attachLog(sessionID)
 	if log == nil {
-		return
+		return false
 	}
 
 	go func() {
 		defer log.close("session ended")
 		src(pumpCtx, log.append)
 	}()
+	return true
 }
 
 func (r *eventLogRegistry) attachLog(sessionID string) (*eventLog, context.Context) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, deleted := r.deleted[sessionID]; deleted {
+	if _, deleted := r.deleted.Load(sessionID); deleted {
 		return nil, nil
 	}
 	var log *eventLog
@@ -110,7 +112,7 @@ func (r *eventLogRegistry) ensure(sessionID string) *pumpedEventLog {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, deleted := r.deleted[sessionID]; deleted {
+	if _, deleted := r.deleted.Load(sessionID); deleted {
 		return nil
 	}
 	if pe, ok := r.logs.Load(sessionID); ok {
@@ -127,7 +129,7 @@ func (r *eventLogRegistry) ensure(sessionID string) *pumpedEventLog {
 func (r *eventLogRegistry) drop(sessionID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.deleted[sessionID] = struct{}{}
+	r.deleted.Store(sessionID, struct{}{})
 	delete(r.lastSeqs, sessionID)
 	if pe, ok := r.logs.Load(sessionID); ok {
 		pe.cancel()
