@@ -2,6 +2,7 @@ package gemini
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -384,6 +385,225 @@ func TestWrapGeminiError_InteractionErrors(t *testing.T) {
 			retryable, _, _ := modelerrors.ClassifyModelError(wrapGeminiError(err))
 			assert.True(t, retryable)
 		}
+	})
+}
+
+func TestWrapGeminiError_RetryInfoDelay(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		code    int
+		details []map[string]any
+		want    time.Duration
+	}{
+		{
+			name: "seconds",
+			code: http.StatusTooManyRequests,
+			details: []map[string]any{
+				{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "42s"},
+			},
+			want: 42 * time.Second,
+		},
+		{
+			name: "fractional seconds",
+			code: http.StatusTooManyRequests,
+			details: []map[string]any{
+				{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "1.5s"},
+			},
+			want: 1500 * time.Millisecond,
+		},
+		{
+			name: "milliseconds",
+			code: http.StatusTooManyRequests,
+			details: []map[string]any{
+				{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "500ms"},
+			},
+			want: 500 * time.Millisecond,
+		},
+		{
+			name: "alongside other details",
+			code: http.StatusTooManyRequests,
+			details: []map[string]any{
+				{"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": []any{}},
+				{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": " 12.5s "},
+			},
+			want: 12500 * time.Millisecond,
+		},
+		{
+			name: "without retry info",
+			code: http.StatusTooManyRequests,
+			details: []map[string]any{
+				{"@type": "type.googleapis.com/google.rpc.QuotaFailure"},
+			},
+			want: 0,
+		},
+		{
+			name: "malformed duration",
+			code: http.StatusTooManyRequests,
+			details: []map[string]any{
+				{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "not-a-duration"},
+			},
+			want: 0,
+		},
+		{
+			name: "empty duration",
+			code: http.StatusTooManyRequests,
+			details: []map[string]any{
+				{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": ""},
+			},
+			want: 0,
+		},
+		{
+			name: "zero duration",
+			code: http.StatusTooManyRequests,
+			details: []map[string]any{
+				{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "0s"},
+			},
+			want: 0,
+		},
+		{
+			name: "negative duration",
+			code: http.StatusTooManyRequests,
+			details: []map[string]any{
+				{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "-5s"},
+			},
+			want: 0,
+		},
+		{
+			name: "non-string duration",
+			code: http.StatusTooManyRequests,
+			details: []map[string]any{
+				{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": 42},
+			},
+			want: 0,
+		},
+		{
+			name: "non-429 status ignored",
+			code: http.StatusServiceUnavailable,
+			details: []map[string]any{
+				{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "42s"},
+			},
+			want: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			wrapped := wrapGeminiError(genai.APIError{
+				Code:    tt.code,
+				Status:  http.StatusText(tt.code),
+				Message: "quota exceeded",
+				Details: tt.details,
+			})
+
+			var statusErr *modelerrors.StatusError
+			require.ErrorAs(t, wrapped, &statusErr)
+			assert.Equal(t, tt.code, statusErr.StatusCode)
+			assert.Equal(t, tt.want, statusErr.RetryAfter)
+
+			_, rateLimited, retryAfter := modelerrors.ClassifyModelError(wrapped)
+			assert.Equal(t, tt.code == http.StatusTooManyRequests, rateLimited)
+			assert.Equal(t, tt.want, retryAfter)
+		})
+	}
+}
+
+func TestWrapGeminiError_InteractionRetryInfoDelay(t *testing.T) {
+	t.Parallel()
+
+	retryBody := `{"error":{"code":429,"message":"quota exceeded","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"30s"}]}}`
+	topLevelBody := `{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"12s"}]}`
+
+	t.Run("CreateInteractionClientError reads RetryInfo from body and preserves body", func(t *testing.T) {
+		t.Parallel()
+		message := "quota exceeded"
+		resp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Body:       io.NopCloser(strings.NewReader(retryBody)),
+		}
+		err := &apierrors.CreateInteractionClientError{
+			Error_:   interactions.Error{Message: &message},
+			HTTPMeta: components.HTTPMetadata{Response: resp},
+		}
+
+		wrapped := wrapGeminiError(err)
+
+		var statusErr *modelerrors.StatusError
+		require.ErrorAs(t, wrapped, &statusErr)
+		assert.Equal(t, 30*time.Second, statusErr.RetryAfter)
+
+		remaining, readErr := io.ReadAll(resp.Body)
+		require.NoError(t, readErr)
+		assert.Equal(t, retryBody, string(remaining))
+	})
+
+	t.Run("CreateInteractionClientError supports top-level details", func(t *testing.T) {
+		t.Parallel()
+		message := "quota exceeded"
+		resp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Body:       io.NopCloser(strings.NewReader(topLevelBody)),
+		}
+		err := &apierrors.CreateInteractionClientError{
+			Error_:   interactions.Error{Message: &message},
+			HTTPMeta: components.HTTPMetadata{Response: resp},
+		}
+
+		wrapped := wrapGeminiError(err)
+
+		var statusErr *modelerrors.StatusError
+		require.ErrorAs(t, wrapped, &statusErr)
+		assert.Equal(t, 12*time.Second, statusErr.RetryAfter)
+	})
+
+	t.Run("HTTP Retry-After takes precedence over RetryInfo in body", func(t *testing.T) {
+		t.Parallel()
+		message := "quota exceeded"
+		resp := &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{"Retry-After": []string{"5"}},
+			Body:       io.NopCloser(strings.NewReader(retryBody)),
+		}
+		err := &apierrors.CreateInteractionClientError{
+			Error_:   interactions.Error{Message: &message},
+			HTTPMeta: components.HTTPMetadata{Response: resp},
+		}
+
+		wrapped := wrapGeminiError(err)
+
+		var statusErr *modelerrors.StatusError
+		require.ErrorAs(t, wrapped, &statusErr)
+		assert.Equal(t, 5*time.Second, statusErr.RetryAfter)
+	})
+
+	t.Run("apierrors.APIError reads RetryInfo from Body", func(t *testing.T) {
+		t.Parallel()
+		err := apierrors.NewAPIError("rate limited", http.StatusTooManyRequests, retryBody, &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+		})
+
+		wrapped := wrapGeminiError(err)
+
+		var statusErr *modelerrors.StatusError
+		require.ErrorAs(t, wrapped, &statusErr)
+		assert.Equal(t, 30*time.Second, statusErr.RetryAfter)
+	})
+
+	t.Run("apierrors.APIError prefers HTTP Retry-After over Body RetryInfo", func(t *testing.T) {
+		t.Parallel()
+		err := apierrors.NewAPIError("rate limited", http.StatusTooManyRequests, retryBody, &http.Response{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{"Retry-After": []string{"4"}},
+		})
+
+		wrapped := wrapGeminiError(err)
+
+		var statusErr *modelerrors.StatusError
+		require.ErrorAs(t, wrapped, &statusErr)
+		assert.Equal(t, 4*time.Second, statusErr.RetryAfter)
 	})
 }
 

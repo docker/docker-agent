@@ -1,10 +1,14 @@
 package gemini
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/docker/portcullis"
 	"google.golang.org/genai"
@@ -26,6 +30,8 @@ type apiError struct {
 	status   int
 	message  string
 	response *http.Response
+	details  []map[string]any
+	body     string
 }
 
 // asAPIError extracts an HTTP error from the Interactions SDK, or from the
@@ -38,14 +44,14 @@ func asAPIError(err error) (apiError, bool) {
 		return interactionAPIError(e.Error_, e.HTTPMeta.Response), true
 	}
 	if e, ok := errors.AsType[*apierrors.APIError](err); ok {
-		return apiError{status: e.StatusCode, message: e.Message, response: e.RawResponse}, true
+		return apiError{status: e.StatusCode, message: e.Message, response: e.RawResponse, body: e.Body}, true
 	}
 	if e, ok := errors.AsType[*apierrors.ResponseValidationError](err); ok {
-		return apiError{status: e.StatusCode, message: e.Message, response: e.RawResponse}, true
+		return apiError{status: e.StatusCode, message: e.Message, response: e.RawResponse, body: e.Body}, true
 	}
 	// The GenAI SDK returns APIError by value.
 	if e, ok := errors.AsType[genai.APIError](err); ok {
-		return apiError{status: e.Code, message: e.Message}, true
+		return apiError{status: e.Code, message: e.Message, details: e.Details}, true
 	}
 	return apiError{}, false
 }
@@ -79,7 +85,81 @@ func wrapGeminiError(err error) error {
 		category, _ := classifyByMessage(apiErr.message)
 		wrapped = &APIRejectionError{Category: category, Message: apiErr.message, err: err}
 	}
-	return modelerrors.WrapHTTPError(apiErr.status, apiErr.response, wrapped)
+	wrapped = modelerrors.WrapHTTPError(apiErr.status, apiErr.response, wrapped)
+	if statusErr, ok := errors.AsType[*modelerrors.StatusError](wrapped); ok &&
+		statusErr.StatusCode == http.StatusTooManyRequests && statusErr.RetryAfter <= 0 {
+		statusErr.RetryAfter = retryDelayFromAPIError(apiErr)
+	}
+	return wrapped
+}
+
+const maxRetryInfoBodyBytes = 1 << 20
+
+type restoredReadCloser struct {
+	io.Reader
+
+	closeFn func() error
+}
+
+func (r restoredReadCloser) Close() error { return r.closeFn() }
+
+func retryDelayFromAPIError(apiErr apiError) time.Duration {
+	if d := parseGeminiRetryDelay(apiErr.details); d > 0 {
+		return d
+	}
+	if apiErr.body != "" {
+		if d := parseGeminiRetryDelayFromBody([]byte(apiErr.body)); d > 0 {
+			return d
+		}
+	}
+	if apiErr.response != nil && apiErr.response.Body != nil {
+		origBody := apiErr.response.Body
+		raw, err := io.ReadAll(io.LimitReader(origBody, maxRetryInfoBodyBytes))
+		apiErr.response.Body = restoredReadCloser{
+			Reader:  io.MultiReader(bytes.NewReader(raw), origBody),
+			closeFn: origBody.Close,
+		}
+		if err == nil {
+			return parseGeminiRetryDelayFromBody(raw)
+		}
+	}
+	return 0
+}
+
+func parseGeminiRetryDelay(details []map[string]any) time.Duration {
+	for _, detail := range details {
+		typ, _ := detail["@type"].(string)
+		if !strings.HasSuffix(typ, "google.rpc.RetryInfo") {
+			continue
+		}
+		raw, _ := detail["retryDelay"].(string)
+		d, err := time.ParseDuration(strings.TrimSpace(raw))
+		if err == nil && d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+func parseGeminiRetryDelayFromBody(body []byte) time.Duration {
+	if len(body) == 0 {
+		return 0
+	}
+	var envelope struct {
+		Error *struct {
+			Details []map[string]any `json:"details"`
+		} `json:"error"`
+		Details []map[string]any `json:"details"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return 0
+	}
+	if envelope.Error != nil {
+		if d := parseGeminiRetryDelay(envelope.Error.Details); d > 0 {
+			return d
+		}
+	}
+	return parseGeminiRetryDelay(envelope.Details)
 }
 
 // APIRejectionError adds a fixed category hint and a bounded, sanitized

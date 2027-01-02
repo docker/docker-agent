@@ -401,7 +401,7 @@ func (e *fallbackExecutor) execute(
 						"model", modelEntry.provider.ID().String(),
 						"attempt", attempt+1,
 						"wait", backoffDelay,
-						"retry_after_from_header", pendingRetryAfter > 0,
+						"retry_hint_present", pendingRetryAfter > 0,
 						"error", lastErr)
 				}
 				logRetryBackoff(a.Name(), modelEntry.provider.ID(), attempt, backoffDelay)
@@ -605,7 +605,7 @@ func (e *fallbackExecutor) handleModelError(
 			"model", modelEntry.provider.ID().String(),
 			"attempt", attempt+1,
 			"retry_after", retryAfter,
-			"retry_after_from_header", retryAfter > 0,
+			"retry_hint_present", retryAfter > 0,
 			"error", err)
 		return retryDecisionContinue, retryAfter
 	}
