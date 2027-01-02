@@ -248,6 +248,31 @@ We collect anonymous usage data to help improve docker agent. To disable:
 		newAskpassCmd(),
 	)
 
+	// Cobra skips PersistentPostRunE when a command fails, so restore the
+	// read-only state from every command's run function: a failing exempt
+	// command must not leave the process-global flag set. Telemetry still
+	// flushes in PersistentPostRunE or a finalizer, after the plugin's own
+	// instrumentation has recorded its metric. A cobra OnFinalize would not
+	// do here: its finalizer list is package-global, so every cleanup
+	// registered by an earlier command would run again.
+	visitAll(cmd, func(c *cobra.Command) {
+		switch {
+		case c.RunE != nil:
+			runE := c.RunE
+			c.RunE = func(cmd *cobra.Command, args []string) error {
+				defer flags.restoreReadOnly()
+				return runE(cmd, args)
+			}
+		case c.Run != nil:
+			run := c.Run
+			c.RunE = func(cmd *cobra.Command, args []string) error {
+				defer flags.restoreReadOnly()
+				run(cmd, args)
+				return nil
+			}
+		}
+	})
+
 	return cmd, &flags
 }
 
@@ -260,6 +285,10 @@ func (f *rootFlags) flushOTel() {
 
 func (f *rootFlags) cleanup() {
 	f.flushOTel()
+	f.restoreReadOnly()
+}
+
+func (f *rootFlags) restoreReadOnly() {
 	if f.readOnlyCleanup != nil {
 		f.readOnlyCleanup()
 		f.readOnlyCleanup = nil

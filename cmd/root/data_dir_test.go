@@ -3,6 +3,7 @@ package root
 import (
 	"bytes"
 	"io"
+	"io/fs"
 	"log"
 	"log/slog"
 	"net/http/httptest"
@@ -429,6 +430,77 @@ agents:
 	if wantCache != wantData {
 		assert.NoDirExists(t, wantCache)
 	}
+}
+
+func TestRootCommand_FailingExemptCommandRestoresReadOnlyState(t *testing.T) {
+	isolateRootState(t, t.TempDir())
+
+	_, err := runRootCommandWithOutput(t, "doctor", filepath.Join(t.TempDir(), "missing.yaml"), "--json")
+	require.Error(t, err)
+	assert.False(t, paths.ReadOnly(), "a failing exempt command must not leave the process read-only")
+}
+
+func TestRootCommand_ExemptDoctorPrefersFreshlyPulledTag(t *testing.T) {
+	home := t.TempDir()
+	isolateRootState(t, home)
+	t.Setenv("TELEMETRY_ENABLED", "true")
+
+	wantConfig, dataDir, wantCache := testutil.DefaultDirs(runtime.GOOS, home)
+	require.NoError(t, os.MkdirAll(dataDir, 0o700))
+
+	server := httptest.NewServer(testregistry.New(testregistry.Logger(log.New(io.Discard, "", 0))))
+	t.Cleanup(server.Close)
+	ref := strings.TrimPrefix(server.URL, "http://") + "/team/stale:v1"
+
+	storeCachedAgent(t, dataDir, ref, `
+agents:
+  root:
+    model: openai/gpt-5
+    instruction: stale cached agent
+`)
+	before := snapshotTree(t, dataDir)
+
+	layer := static.NewLayer([]byte(`
+agents:
+  root:
+    model: anthropic/claude-sonnet-5-6
+    instruction: refreshed registry agent
+`), types.OCIUncompressedLayer)
+	img, err := mutate.AppendLayers(empty.Image, layer)
+	require.NoError(t, err)
+	img = mutate.Annotations(img, map[string]string{"io.docker.agent.version": "test"}).(v1.Image)
+	require.NoError(t, crane.Push(img, ref, crane.Insecure))
+
+	stdout, err := runRootCommandWithOutput(t, "doctor", ref, "--json")
+	if err != nil {
+		assert.NotContains(t, err.Error(), "initializing state directories")
+	}
+	assert.Contains(t, stdout, `"env_var": "ANTHROPIC_API_KEY"`, "doctor must diagnose the freshly pulled agent")
+	assert.NotContains(t, stdout, `"env_var": "OPENAI_API_KEY"`, "an older cached copy of the tag must not win")
+
+	assert.NoDirExists(t, wantConfig)
+	assert.Equal(t, before, snapshotTree(t, dataDir), "a read-only pull must not change the selected data root")
+	if wantCache != dataDir {
+		assert.NoDirExists(t, wantCache)
+	}
+}
+
+func snapshotTree(t *testing.T, root string) []string {
+	t.Helper()
+	var entries []string
+	err := filepath.WalkDir(root, func(path string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		entries = append(entries, filepath.ToSlash(rel))
+		return nil
+	})
+	require.NoError(t, err)
+	return entries
 }
 
 func TestRootCommand_ExemptDoctorLeavesRootsUntouchedWithoutTempDir(t *testing.T) {
