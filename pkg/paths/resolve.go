@@ -184,7 +184,12 @@ func nativeCacheDir() string {
 	case "darwin":
 		return nativeDir(".cagent-cache", "Library", "Caches", "cagent")
 	case "windows":
-		return windowsNative("LOCALAPPDATA", ".cagent-cache", "AppData", "Local", "cagent")
+		// Mirror os.UserCacheDir: without LOCALAPPDATA the cache falls back
+		// to the temp directory, never to a profile-derived AppData path.
+		if dir := absEnv("LOCALAPPDATA"); dir != "" {
+			return filepath.Join(dir, "cagent")
+		}
+		return filepath.Join(os.TempDir(), ".cagent-cache")
 	default:
 		return nativeDir(".cagent-cache", ".cache", "cagent")
 	}
