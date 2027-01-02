@@ -421,17 +421,20 @@ func splitClientCalls(calls []tools.ToolCall, toolByName map[string]tools.Tool) 
 // so error events still carry a meaningful label.
 func (d *Dispatcher) newCall(sess *session.Session, em Emitter, a *agent.Agent, tc tools.ToolCall, toolByName map[string]tools.Tool) *call {
 	tool, available := toolByName[tc.Function.Name]
+	var addToolCatalog tools.Catalog
 	if !available {
 		tool = tools.Tool{Name: tc.Function.Name}
+		addToolCatalog = tools.CatalogActivator(toolByName[toolNameAddTool])
 	}
 	return &call{
-		d:         d,
-		sess:      sess,
-		em:        em,
-		a:         a,
-		tc:        tc,
-		tool:      tool,
-		available: available,
+		d:              d,
+		sess:           sess,
+		em:             em,
+		a:              a,
+		tc:             tc,
+		tool:           tool,
+		available:      available,
+		addToolCatalog: addToolCatalog,
 	}
 }
 
@@ -449,14 +452,15 @@ type call struct {
 	em   Emitter
 	a    *agent.Agent
 
-	tc        tools.ToolCall // mutable: pre_tool_use hooks may rewrite arguments
-	tool      tools.Tool     // tool.Name is always set; other fields zero when !available
-	available bool           // false when the tool wasn't in the agent's toolset
-	outOfBand bool           // true for nested actions not recorded in the model conversation
-	started   bool           // whether an out-of-band ToolCall event was emitted
-	prompted  bool           // whether an out-of-band confirmation was emitted
-	hideInput bool           // whether events, approval hooks and response transforms see the call without its arguments
-	lastError string         // latest synthesized error response
+	tc             tools.ToolCall // mutable: pre_tool_use hooks may rewrite arguments
+	tool           tools.Tool     // tool.Name is always set; other fields zero when !available
+	available      bool           // false when the tool wasn't in the agent's toolset
+	addToolCatalog tools.Catalog  // catalog activated by the offered add_tool when !available
+	outOfBand      bool           // true for nested actions not recorded in the model conversation
+	started        bool           // whether an out-of-band ToolCall event was emitted
+	prompted       bool           // whether an out-of-band confirmation was emitted
+	hideInput      bool           // whether events, approval hooks and response transforms see the call without its arguments
+	lastError      string         // latest synthesized error response
 
 	// pre_tool_use preempt-yolo lane result cache. The first
 	// consultPreToolUsePreYolo call dispatches EventPreToolUsePreYolo
@@ -595,7 +599,11 @@ func (c *call) process(ctx context.Context) CallOutcome {
 	// can self-correct.
 	if !c.available {
 		slog.WarnContext(ctx, "Tool call for unavailable tool", "agent", c.a.Name(), "tool", c.tc.Function.Name, "session_id", c.sess.ID)
-		c.errorResponse(ctx, fmt.Sprintf("Tool '%s' is not available. You can only use the tools provided to you.", c.tc.Function.Name))
+		msg := "Tool '" + c.tc.Function.Name + "' is not available. You can only use the tools provided to you."
+		if c.isActivatableDeferredTool(ctx, c.tc.Function.Name) {
+			msg = "Tool '" + c.tc.Function.Name + "' is deferred and not yet active. Call " + toolNameAddTool + " with name '" + c.tc.Function.Name + "' to activate it before calling it directly."
+		}
+		c.errorResponse(ctx, msg)
 		span.SetStatus(codes.Error, "tool not available")
 		return CallOutcome{}
 	}

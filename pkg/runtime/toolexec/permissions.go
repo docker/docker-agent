@@ -91,18 +91,33 @@ func Decide(
 	toolName string,
 	toolArgs map[string]any,
 ) PermissionDecision {
+	if decision, matched := decideCheckers(mode, checkers, toolName, toolArgs); matched {
+		return decision
+	}
+	return applyMode(mode, label)
+}
+
+func decideCheckers(
+	mode session.SafetyPolicy,
+	checkers []NamedChecker,
+	toolName string,
+	toolArgs map[string]any,
+) (PermissionDecision, bool) {
 	autoDeciding := mode == session.SafetyPolicyBalanced ||
 		mode == session.SafetyPolicyRestricted ||
 		mode == session.SafetyPolicyAutonomous
 	for _, pc := range checkers {
+		if pc.Checker == nil {
+			continue
+		}
 		switch pc.Checker.CheckWithArgs(toolName, toolArgs) {
 		case permissions.Deny:
-			return PermissionDecision{Outcome: OutcomeDeny, Reason: ReasonChecker, Source: pc.Source}
+			return PermissionDecision{Outcome: OutcomeDeny, Reason: ReasonChecker, Source: pc.Source}, true
 		case permissions.Allow:
-			return PermissionDecision{Outcome: OutcomeAllow, Reason: ReasonChecker, Source: pc.Source}
+			return PermissionDecision{Outcome: OutcomeAllow, Reason: ReasonChecker, Source: pc.Source}, true
 		case permissions.ForceAsk:
 			if pc.Tier == TierSession || !autoDeciding {
-				return PermissionDecision{Outcome: OutcomeAsk, Reason: ReasonChecker, Source: pc.Source}
+				return PermissionDecision{Outcome: OutcomeAsk, Reason: ReasonChecker, Source: pc.Source}, true
 			}
 			// Team-tier ask is advisory under Balanced/Restricted/
 			// Autonomous; fall through to the mode.
@@ -110,7 +125,7 @@ func Decide(
 			// No explicit match at this level; fall through to next checker.
 		}
 	}
-	return applyMode(mode, label)
+	return PermissionDecision{}, false
 }
 
 // applyMode implements the (mode × label) → verdict table:

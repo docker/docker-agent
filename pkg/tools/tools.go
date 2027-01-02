@@ -211,6 +211,9 @@ type Tool struct { //nolint:recvcheck // JSON marshaling needs a value receiver 
 	// top-level metadata field, so exposing it here would duplicate it (with
 	// a stale, pre-merge value) across every Tool-embedding event.
 	Metadata map[string]string `json:"-"`
+	// catalogActivator records which [Catalog] this tool activates (e.g.
+	// deferred's add_tool) so callers can verify ownership across name collisions.
+	catalogActivator Catalog
 }
 
 type ToolAnnotations mcp.ToolAnnotations
