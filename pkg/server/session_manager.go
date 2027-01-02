@@ -87,21 +87,7 @@ type SessionManager struct {
 	sessionReady     chan struct{}
 	sessionReadyOnce sync.Once
 
-	// followUpInjectors routes follow-ups and idle recalls for an attached
-	// session to its owner instead of queues that are only drained mid-stream.
-	// The injector starts a real turn whose events reach the owner and every
-	// SSE subscriber. Keyed by session ID; set via RegisterFollowUpInjector.
-	followUpInjectors *concurrent.Map[string, FollowUpInjector]
-
-	// recallInjectors routes background recalls for an attached session to its
-	// owner with error propagation so a full recall backlog can be retried.
-	// Keyed by session ID; set via RegisterRecallInjector.
-	recallInjectors *concurrent.Map[string, RecallInjector]
-
-	// followUpKeys deduplicates follow-up requests per session by their
-	// caller-supplied Idempotency-Key, so a retried request that already
-	// landed is not delivered twice. Created lazily per session.
-	followUpKeys *concurrent.Map[string, *idempotencyCache]
+	inputRouter *turnInputRouter
 
 	titleJobs sessiontitle.Coordinator
 }
@@ -110,18 +96,6 @@ type SessionManager struct {
 // callback is invoked from request goroutines (e.g. an SSE handler), so it
 // must be safe to call concurrently across requests.
 type EventSource func(ctx context.Context, send func(any))
-
-// FollowUpInjector delivers a follow-up or idle recall message to the
-// session's owner as if a user had submitted it, starting a real turn.
-// Registered by the attached control plane via
-// [SessionManager.RegisterFollowUpInjector].
-type FollowUpInjector func(ctx context.Context, content string)
-
-// RecallInjector delivers a background recall message to the session's owner
-// and returns an error if the owner cannot accept it (e.g. its recall backlog
-// is full) so the caller can retry later. Registered via
-// [SessionManager.RegisterRecallInjector].
-type RecallInjector func(ctx context.Context, content string) error
 
 // SessionManagerOpt configures a SessionManager created by NewSessionManager.
 type SessionManagerOpt func(*SessionManager)
@@ -158,9 +132,7 @@ func NewSessionManager(ctx context.Context, sources config.Sources, sessionStore
 		runtimeSessions:      concurrent.NewMap[string, *activeRuntimes](),
 		deletedSessions:      concurrent.NewMap[string, *activeRuntimes](),
 		eventLogReg:          newEventLogRegistry(),
-		followUpInjectors:    concurrent.NewMap[string, FollowUpInjector](),
-		recallInjectors:      concurrent.NewMap[string, RecallInjector](),
-		followUpKeys:         concurrent.NewMap[string, *idempotencyCache](),
+		inputRouter:          newTurnInputRouter(),
 		sessionStore:         sessionStore,
 		factory:              factory,
 		Sources:              factory.sources,
@@ -188,28 +160,12 @@ func (sm *SessionManager) attachmentCoord() *attachmentCoordinator {
 				sm.titleJobs.CancelOwner(sessionID, rs)
 			},
 			detachResources: func(sessionID string) {
-				if sm.followUpInjectors != nil {
-					sm.followUpInjectors.Delete(sessionID)
-				}
-				if sm.recallInjectors != nil {
-					sm.recallInjectors.Delete(sessionID)
-				}
-				if sm.followUpKeys != nil {
-					sm.followUpKeys.Delete(sessionID)
-				}
+				sm.inputRouter.Drop(sessionID)
 				sm.detachEventLog(sessionID)
 			},
 			dropResources: func(sessionID string) {
 				sm.dropEventLog(sessionID)
-				if sm.followUpInjectors != nil {
-					sm.followUpInjectors.Delete(sessionID)
-				}
-				if sm.recallInjectors != nil {
-					sm.recallInjectors.Delete(sessionID)
-				}
-				if sm.followUpKeys != nil {
-					sm.followUpKeys.Delete(sessionID)
-				}
+				sm.inputRouter.Drop(sessionID)
 			},
 			markReady: sm.markReady,
 			onDetachDrain: func() {
@@ -327,7 +283,7 @@ func (sm *SessionManager) LastEventSeq(sessionID string) (uint64, bool) {
 // messages through fn (which feeds them to the TUI App so a real turn starts)
 // instead of the runtime follow-up queue. Used by the --listen control plane.
 func (sm *SessionManager) RegisterFollowUpInjector(sessionID string, fn FollowUpInjector) {
-	sm.followUpInjectors.Store(sessionID, fn)
+	sm.inputRouter.RegisterInjector(sessionID, fn)
 }
 
 // RegisterRecallInjector registers fn as the error-returning recall delivery
@@ -335,14 +291,7 @@ func (sm *SessionManager) RegisterFollowUpInjector(sessionID string, fn FollowUp
 // [SessionManager.RegisterFollowUpInjector] so backpressure propagates to the
 // caller.
 func (sm *SessionManager) RegisterRecallInjector(sessionID string, fn RecallInjector) {
-	if sm.recallInjectors == nil {
-		return
-	}
-	if fn == nil {
-		sm.recallInjectors.Delete(sessionID)
-		return
-	}
-	sm.recallInjectors.Store(sessionID, fn)
+	sm.inputRouter.RegisterRecallInjector(sessionID, fn)
 }
 
 type recallHandlerSetter interface {
@@ -964,11 +913,7 @@ func (sm *SessionManager) finishSessionDeletion(ctx context.Context, sessionID s
 		}
 	}
 	sm.dropEventLog(sessionID)
-	sm.followUpInjectors.Delete(sessionID)
-	if sm.recallInjectors != nil {
-		sm.recallInjectors.Delete(sessionID)
-	}
-	sm.followUpKeys.Delete(sessionID)
+	sm.inputRouter.Drop(sessionID)
 	sm.factory.ClearPendingSafetyDefault(sessionID)
 }
 
@@ -1329,21 +1274,8 @@ func (sm *SessionManager) ResumeSession(ctx context.Context, sessionID, confirma
 // calls finish but before the next LLM call. Returns an error if the session
 // is not actively running or if the steer buffer is full.
 func (sm *SessionManager) SteerSession(ctx context.Context, sessionID string, messages []api.Message) error {
-	rt, exists := sm.runtimeSessions.Load(sessionID)
-	if !exists || rt.state.isClosing() {
-		return ErrSessionNotRunning
-	}
-
-	for _, msg := range messages {
-		if err := rt.runtime.Steer(ctx, runtime.QueuedMessage{
-			Content:      msg.Content,
-			MultiContent: msg.MultiContent,
-		}); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	rt, _ := sm.runtimeSessions.Load(sessionID)
+	return sm.inputRouter.Steer(ctx, rt, messages)
 }
 
 // FollowUpSession enqueues user messages for end-of-turn processing in a
@@ -1367,137 +1299,98 @@ func (sm *SessionManager) SteerSession(ctx context.Context, sessionID string, me
 // still enqueued but are not consumed until the next RunSession starts a
 // stream; the returned boolean indicates whether a stream is active.
 func (sm *SessionManager) FollowUpSession(ctx context.Context, sessionID string, messages []api.Message, idempotencyKey string) (streaming, duplicate bool, err error) {
-	rt, exists := sm.runtimeSessions.Load(sessionID)
-	if !exists || rt.state.isClosing() {
-		return false, false, ErrSessionNotRunning
-	}
-
-	if idempotencyKey != "" {
-		cache, _ := sm.followUpKeys.LoadOrStore(sessionID, newIdempotencyCache(defaultIdempotencyCapacity))
-		if cache.reserve(idempotencyKey) {
-			return false, true, nil
-		}
-		// Roll the reservation back if we end up returning an error, so the
-		// caller can safely retry a failed request with the same key.
-		defer func() {
-			if err != nil {
-				cache.release(idempotencyKey)
-			}
-		}()
-	}
-
-	// Attached session: hand the follow-up to its owner (the TUI App) so a
-	// real turn starts and events reach all subscribers.
-	if inject, ok := sm.followUpInjectors.Load(sessionID); ok {
-		for _, msg := range messages {
-			inject(ctx, msg.Content)
-		}
-		return true, false, nil
-	}
-
-	for _, msg := range messages {
-		if err := rt.runtime.FollowUp(ctx, runtime.QueuedMessage{
-			Content:      msg.Content,
-			MultiContent: msg.MultiContent,
-		}); err != nil {
-			return false, false, err
-		}
-	}
-
-	streaming = sm.attachmentCoord().isStreaming(sessionID, rt)
-
-	return streaming, false, nil
+	rt, _ := sm.runtimeSessions.Load(sessionID)
+	return sm.inputRouter.FollowUp(
+		ctx,
+		sessionID,
+		rt,
+		func() bool { return sm.attachmentCoord().isStreaming(sessionID, rt) },
+		messages,
+		idempotencyKey,
+	)
 }
 
 func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, msg runtime.QueuedMessage) error {
-	if sm.recallInjectors != nil {
-		if inject, ok := sm.recallInjectors.Load(sessionID); ok {
-			return inject(runtime.WithRecall(ctx, msg.Recall), msg.Content)
+	return sm.inputRouter.Recall(ctx, sessionID, msg, func(ctx context.Context, msg runtime.QueuedMessage) error {
+		rt, exists := sm.runtimeSessions.Load(sessionID)
+		if !exists || rt.state.isClosing() {
+			return ErrSessionNotRunning
 		}
-	}
-	if inject, ok := sm.followUpInjectors.Load(sessionID); ok {
-		inject(runtime.WithRecall(ctx, msg.Recall), msg.Content)
-		return nil
-	}
-
-	rt, exists := sm.runtimeSessions.Load(sessionID)
-	if !exists || rt.state.isClosing() {
-		return ErrSessionNotRunning
-	}
-	if !rt.state.tryAcquireStreamAtSnapshotBoundary() {
-		return rt.runtime.Steer(ctx, msg)
-	}
-
-	runCtx, runCancel := context.WithCancel(context.WithoutCancel(ctx))
-	var (
-		sess      *session.Session
-		recallErr error
-	)
-	rt.state.withMetadataLock(func() func(*session.Session) {
-		if !sm.attachmentCoord().isActive(sessionID, rt) {
-			recallErr = ErrSessionNotRunning
-			return nil
+		if !rt.state.tryAcquireStreamAtSnapshotBoundary() {
+			return rt.runtime.Steer(ctx, msg)
 		}
-		sess = rt.session
-		if sess == nil {
-			var err error
-			sess, err = sm.sessionStore.GetSession(ctx, sessionID)
-			if err != nil {
+
+		runCtx, runCancel := context.WithCancel(context.WithoutCancel(ctx))
+		var (
+			sess      *session.Session
+			recallErr error
+		)
+		rt.state.withMetadataLock(func() func(*session.Session) {
+			if !sm.attachmentCoord().isActive(sessionID, rt) {
+				recallErr = ErrSessionNotRunning
+				return nil
+			}
+			sess = rt.session
+			if sess == nil {
+				var err error
+				sess, err = sm.sessionStore.GetSession(ctx, sessionID)
+				if err != nil {
+					recallErr = err
+					return nil
+				}
+			}
+			if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
 				recallErr = err
 				return nil
 			}
-		}
-		if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
-			recallErr = err
+			// The write above covers metadata only. Append once it can no longer
+			// fail: the caller retries a failed recall.
+			recalled := session.UserMessage(msg.Content, msg.MultiContent...)
+			recalled.Message.Recall = msg.Recall
+			sess.AddMessage(recalled)
+			rt.session = sess
+			// Same rule as RunSession: never clobber an attached runtime's
+			// attach-lifetime cancel with a per-stream cancel.
+			if rt.done == nil {
+				rt.cancel = runCancel
+			}
 			return nil
+		})
+		if recallErr != nil {
+			sm.attachmentCoord().releaseStream(sessionID, rt)
+			runCancel()
+			return recallErr
 		}
-		// The write above covers metadata only. Append once it can no longer
-		// fail: the caller retries a failed recall.
-		recalled := session.UserMessage(msg.Content, msg.MultiContent...)
-		recalled.Message.Recall = msg.Recall
-		sess.AddMessage(recalled)
-		rt.session = sess
-		// Same rule as RunSession: never clobber an attached runtime's
-		// attach-lifetime cancel with a per-stream cancel.
-		if rt.done == nil {
-			rt.cancel = runCancel
-		}
+
+		sm.ensureEventLog(sessionID)
+		_, skipMirroredElicitation := rt.runtime.(elicitationSinkMirror)
+		go func() {
+			defer sm.attachmentCoord().releaseStream(sessionID, rt)
+			defer runCancel()
+			// Merge before appending so replay sequence numbers name merged events.
+			// The log must still get the events emitted while the run is torn
+			// down, hence the uncancelled context.
+			stream := eventmerge.Coalesce(context.WithoutCancel(runCtx), rt.runtime.RunStream(runCtx, sess), sm.streamCoalesceWindow)
+			for event := range stream {
+				// Already appended exactly once via the OnElicitationRequest
+				// sink (see runtimeFactory.Build); skip the best-effort RunStream
+				// mirror copy so the event log doesn't carry the same request
+				// twice (#3584).
+				if _, isElicitation := event.(*runtime.ElicitationRequestEvent); isElicitation && skipMirroredElicitation {
+					continue
+				}
+				if _, app := event.(*runtime.MCPAppEvent); app {
+					continue // Host-only payloads never enter the replay log.
+				}
+				sm.appendSessionEvent(sessionID, event)
+			}
+			if err := sm.persistActiveSession(context.WithoutCancel(ctx), sessionID, rt, sess); err != nil && !errors.Is(err, ErrSessionNotRunning) {
+				slog.WarnContext(ctx, "Failed to persist recalled session", "session_id", sessionID, "error", err)
+			}
+		}()
+
 		return nil
 	})
-	if recallErr != nil {
-		sm.attachmentCoord().releaseStream(sessionID, rt)
-		runCancel()
-		return recallErr
-	}
-
-	sm.ensureEventLog(sessionID)
-	_, skipMirroredElicitation := rt.runtime.(elicitationSinkMirror)
-	go func() {
-		defer sm.attachmentCoord().releaseStream(sessionID, rt)
-		defer runCancel()
-		// Merge before appending so replay sequence numbers name merged events.
-		// The log must still get the events emitted while the run is torn
-		// down, hence the uncancelled context.
-		stream := eventmerge.Coalesce(context.WithoutCancel(runCtx), rt.runtime.RunStream(runCtx, sess), sm.streamCoalesceWindow)
-		for event := range stream {
-			// Already appended exactly once via the OnElicitationRequest
-			// sink (see runtimeFactory.Build); skip the best-effort RunStream
-			// mirror copy so the event log doesn't carry the same request
-			// twice (#3584).
-			if _, isElicitation := event.(*runtime.ElicitationRequestEvent); isElicitation && skipMirroredElicitation {
-				continue
-			}
-			if _, app := event.(*runtime.MCPAppEvent); app {
-				continue // Host-only payloads never enter the replay log.
-			}
-			sm.appendSessionEvent(sessionID, event)
-		}
-		if err := sm.persistActiveSession(context.WithoutCancel(ctx), sessionID, rt, sess); err != nil && !errors.Is(err, ErrSessionNotRunning) {
-			slog.WarnContext(ctx, "Failed to persist recalled session", "session_id", sessionID, "error", err)
-		}
-	}()
-
-	return nil
 }
 
 // ResumeElicitation resumes an elicitation request. elicitationID is
