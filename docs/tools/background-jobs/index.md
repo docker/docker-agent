@@ -50,6 +50,8 @@ toolsets:
 
 When the agent starts a background job with `recall: true`, Docker Agent sends a steering message back into the running agent loop after the job finishes. The message contains a short completion sentence and the job output, so the agent can react without polling `view_background_job`.
 
+The message is delivered only to the conversation that started the job. If you replace that conversation before the job finishes (for example, with `/clear` in the full TUI, or `/new` or `/sessions` in the lean TUI), the message is discarded.
+
 Use recall for finite background work where completion matters (for example, a long build or test suite). Avoid it for servers and watchers that are expected to run until stopped. See [`examples/shell_recall.yaml`](https://github.com/docker/docker-agent/blob/main/examples/shell_recall.yaml) for a complete configuration.
 
 ## Available Tools

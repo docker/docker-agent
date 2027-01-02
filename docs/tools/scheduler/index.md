@@ -16,6 +16,8 @@ command runner.
 
 > [!NOTE]
 > Schedules only fire while the session is running (interactive TUI or a server mode) and are not persisted across restarts. Scheduling requires a host that supports recall; if it does not, `create_schedule` returns an error.
+>
+> A schedule delivers only to the conversation that created it. If you replace that conversation (for example, with `/clear` in the full TUI, or `/new` or `/sessions` in the lean TUI), later firings are discarded, so create the schedule again in the new conversation.
 
 ## Configuration
 
