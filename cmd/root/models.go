@@ -48,6 +48,7 @@ const listTimeout = 5 * time.Second
 var liveFetchProviders = map[string]bool{
 	"inference":   true,
 	"lunaroute":   true,
+	"martllm":     true,
 	"opencode":    true,
 	"opencode-go": true,
 }
