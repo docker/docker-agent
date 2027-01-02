@@ -94,6 +94,7 @@ Use this table to find a built-in provider's config key and authentication metho
 | [OrcaRouter](../orcarouter/index.md) | `orcarouter` | `ORCAROUTER_API_KEY` |
 | [OVHcloud](../ovhcloud/index.md) | `ovhcloud` | `OVH_AI_ENDPOINTS_ACCESS_TOKEN` |
 | [PopNow](../popnow/index.md) | `popnow` | `POPNOW_API_KEY` |
+| [QuickSilver Pro](../quicksilverpro/index.md) | `quicksilverpro` | `QUICKSILVERPRO_API_KEY` |
 | Requesty | `requesty` | `REQUESTY_API_KEY` |
 | [Runcrate](../runcrate/index.md) | `runcrate` | `RUNCRATE_API_KEY` |
 | [Scrokroad](../scrokroad/index.md) | `scrokroad` | `SCROKROAD_API_KEY` |
