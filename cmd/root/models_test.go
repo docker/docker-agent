@@ -1192,7 +1192,7 @@ func TestModelsListCommand_MartLLMLiveDiscovery(t *testing.T) {
 		assert.Equal(t, "/v1/models", r.URL.Path)
 		assert.Equal(t, "Bearer mart_test", r.Header.Get("Authorization"))
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":[{"id":"moonshotai/kimi-k2.6"},{"id":"deepseek/deepseek-v4-flash"},{"id":"qwen/qwen3-embedding-8b"}]}`))
+		_, _ = w.Write([]byte(`{"data":[{"id":"moonshotai/kimi-k2.6"},{"id":"deepseek/deepseek-v4-flash"},{"id":"qwen/qwen3-embedding-8b"},{"id":"arcee-ai/trinity-large-thinking","available":false},{"id":"z-ai/glm-5.3","available":true}]}`))
 	}))
 	defer server.Close()
 
@@ -1208,4 +1208,6 @@ func TestModelsListCommand_MartLLMLiveDiscovery(t *testing.T) {
 	assert.Contains(t, buf.String(), "moonshotai/kimi-k2.6")
 	assert.Equal(t, 1, strings.Count(buf.String(), "deepseek/deepseek-v4-flash"))
 	assert.NotContains(t, buf.String(), "qwen/qwen3-embedding-8b")
+	assert.NotContains(t, buf.String(), "arcee-ai/trinity-large-thinking", "rows marked available:false must not be listed")
+	assert.Contains(t, buf.String(), "z-ai/glm-5.3")
 }
