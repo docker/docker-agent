@@ -1,0 +1,13 @@
+{
+  "name": "hips",
+  "display_name": "HIPS",
+  "api_type": "openai",
+  "api_flavor": "gateway",
+  "base_url": "https://ai.hips.com/v1",
+  "default_model": "deepseek-v4.1-flash",
+  "merge_consecutive_messages": true,
+  "token_env_vars": [
+    "HIPS_API_KEY"
+  ],
+  "models_dev_absent": true
+}

@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=../agent-schema.json
+
+models:
+  hips_model:
+    provider: hips
+    model: deepseek-v4.1-flash
+    context_window: 1048576
+
+agents:
+  root:
+    model: hips_model
+    description: Assistant using HIPS
+    instruction: |
+      You are a helpful assistant.
+    toolsets:
+      # File access is limited to the directory the agent runs in.
+      # The contents of files the agent reads are sent to HIPS.
+      - type: filesystem
+        allow_list:
+          - "."
+      - type: think
