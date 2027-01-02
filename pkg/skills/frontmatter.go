@@ -25,8 +25,15 @@ func parseFrontmatter(content string) (Skill, bool) {
 
 	var skill Skill
 	var currentKey string // tracks multi-line keys like "metadata" or "allowed-tools"
+	var descriptionBlock bool
 
 	for line := range strings.SplitSeq(block, "\n") {
+		if currentKey == "description" && strings.TrimSpace(line) == "" {
+			continue
+		}
+		if currentKey == "description" && !descriptionBlock && strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
 		// Indented lines belong to the current multi-line key.
 		if line != "" && (line[0] == ' ' || line[0] == '\t') {
 			parseIndentedLine(&skill, currentKey, strings.TrimSpace(line))
@@ -41,6 +48,7 @@ func parseFrontmatter(content string) (Skill, bool) {
 
 		if multi := parseTopLevelLine(&skill, key, value); multi {
 			currentKey = key
+			descriptionBlock = key == "description" && (strings.HasPrefix(value, ">") || strings.HasPrefix(value, "|"))
 		}
 	}
 
@@ -55,7 +63,11 @@ func parseTopLevelLine(skill *Skill, key, value string) bool {
 	case "name":
 		skill.Name = unquote(value)
 	case "description":
+		if value == ">" || value == ">-" || value == ">+" || value == "|" || value == "|-" || value == "|+" {
+			value = ""
+		}
 		skill.Description = unquote(value)
+		return true
 	case "license":
 		skill.License = unquote(value)
 	case "compatibility":
@@ -97,6 +109,8 @@ func parseTopLevelLine(skill *Skill, key, value string) bool {
 // block identified by parentKey.
 func parseIndentedLine(skill *Skill, parentKey, line string) {
 	switch parentKey {
+	case "description":
+		skill.Description = strings.TrimSpace(skill.Description + " " + line)
 	case "metadata":
 		if k, v, ok := splitKeyValue(line); ok {
 			if skill.Metadata == nil {
