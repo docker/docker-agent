@@ -59,6 +59,7 @@ func TestCreateSessionRequest_RoundTrip(t *testing.T) {
 		ResumeSessionID:  "01HF8...",
 		SnapshotsEnabled: true,
 		WorkingDir:       "/tmp/work",
+		Title:            "Refactor auth",
 	}
 
 	data, err := json.Marshal(in)

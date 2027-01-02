@@ -617,3 +617,38 @@ func TestNonOAuthElicitationDeclinedAndStreamDrained(t *testing.T) {
 			"the assistant response must still be printed: %q", buf.String())
 	})
 }
+
+func TestRunPreservesExplicitSessionTitle(t *testing.T) {
+	t.Parallel()
+
+	rt := &mockRuntime{
+		events: []runtime.Event{
+			runtime.AgentChoice("test", "sess", "Done."),
+		},
+	}
+
+	var buf bytes.Buffer
+	sess := session.New(session.WithTitle("Nightly audit"))
+
+	err := Run(t.Context(), NewPrinter(&buf), Config{}, rt, sess, []string{"hello"})
+	assert.NilError(t, err)
+	assert.Equal(t, sess.TitleSnapshot(), "Nightly audit")
+	assert.Equal(t, sess.TitleState().Source, session.TitleSourceManual)
+}
+
+func TestRunSetsDefaultTitleWhenEmpty(t *testing.T) {
+	t.Parallel()
+
+	rt := &mockRuntime{
+		events: []runtime.Event{
+			runtime.AgentChoice("test", "sess", "Done."),
+		},
+	}
+
+	var buf bytes.Buffer
+	sess := session.New()
+
+	err := Run(t.Context(), NewPrinter(&buf), Config{}, rt, sess, []string{"hello"})
+	assert.NilError(t, err)
+	assert.Equal(t, sess.TitleSnapshot(), "Running agent")
+}

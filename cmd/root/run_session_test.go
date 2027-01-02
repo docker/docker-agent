@@ -1,17 +1,24 @@
 package root
 
 import (
+	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/app"
+	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/paths"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/teamloader"
+	"github.com/docker/docker-agent/pkg/tui"
+	"github.com/docker/docker-agent/pkg/tui/service/tuistate"
 	"github.com/docker/docker-agent/pkg/userconfig"
 )
 
@@ -380,4 +387,227 @@ func TestExecCLIConfig_AutonomousSessionAutoApproves(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.True(t, f.execCLIConfig(sess).AutoApprove)
+}
+
+func TestRunCmd_TitleFlagWiring(t *testing.T) {
+	t.Parallel()
+
+	var captured *runExecFlags
+	cmd := newRunCmd(func(f *runExecFlags) {
+		captured = f
+	})
+
+	require.NoError(t, cmd.ParseFlags([]string{"--title", "Refactor auth"}))
+	require.NotNil(t, captured)
+	assert.Equal(t, "Refactor auth", captured.title)
+	assert.Equal(t, "Refactor auth", captured.createSessionRequest("").Title)
+}
+
+func TestCreateLocalRuntimeAndSession_TitleOnNewSession(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		req           runtime.CreateSessionRequest
+		wantTitle     string
+		wantSource    session.TitleSource
+		wantAutoTurn  int
+		wantPersisted bool
+	}{
+		{
+			name:          "explicit title on fresh session",
+			req:           runtime.CreateSessionRequest{AgentName: "root", Title: "  Refactor auth  "},
+			wantTitle:     "Refactor auth",
+			wantSource:    session.TitleSourceManual,
+			wantAutoTurn:  0,
+			wantPersisted: true,
+		},
+		{
+			name:          "explicit title on caller-supplied unknown session ID",
+			req:           runtime.CreateSessionRequest{AgentName: "root", ResumeSessionID: "board-card-99", Title: "Nightly audit"},
+			wantTitle:     "Nightly audit",
+			wantSource:    session.TitleSourceManual,
+			wantAutoTurn:  0,
+			wantPersisted: true,
+		},
+		{
+			name:          "empty title preserves auto-title behavior",
+			req:           runtime.CreateSessionRequest{AgentName: "root"},
+			wantTitle:     "",
+			wantSource:    session.TitleSourceUnset,
+			wantAutoTurn:  1,
+			wantPersisted: false,
+		},
+		{
+			name:          "whitespace-only title preserves auto-title behavior",
+			req:           runtime.CreateSessionRequest{AgentName: "root", Title: "   \t  "},
+			wantTitle:     "",
+			wantSource:    session.TitleSourceUnset,
+			wantAutoTurn:  1,
+			wantPersisted: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			store := session.NewInMemorySessionStore()
+			f := &runExecFlags{}
+
+			_, sess, err := f.createLocalRuntimeAndSession(t.Context(), newSessionTestLoadResult(), tc.req, store)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantTitle, sess.TitleSnapshot())
+			assert.Equal(t, tc.wantSource, sess.TitleState().Source)
+			assert.Equal(t, tc.wantAutoTurn, sess.TitleState().AutoTitleTurn(true))
+
+			persisted, err := store.GetSession(t.Context(), sess.ID)
+			if tc.wantPersisted {
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantTitle, persisted.TitleSnapshot())
+				assert.Equal(t, tc.wantSource, persisted.TitleState().Source)
+				assert.Equal(t, tc.wantAutoTurn, persisted.TitleState().AutoTitleTurn(true))
+			} else {
+				require.ErrorIs(t, err, session.ErrNotFound)
+			}
+		})
+	}
+}
+
+func TestCreateLocalRuntimeAndSession_TitleOnResumedSession(t *testing.T) {
+	t.Parallel()
+
+	t.Run("explicit title updates and persists on resumed session", func(t *testing.T) {
+		t.Parallel()
+
+		store := session.NewInMemorySessionStore()
+		require.NoError(t, store.AddSession(t.Context(), session.New(session.WithID("existing"))))
+
+		f := &runExecFlags{}
+		req := runtime.CreateSessionRequest{
+			AgentName:       "root",
+			ResumeSessionID: "existing",
+			Title:           "  Renamed via CLI  ",
+		}
+
+		_, sess, err := f.createLocalRuntimeAndSession(t.Context(), newSessionTestLoadResult(), req, store)
+		require.NoError(t, err)
+		assert.Equal(t, "Renamed via CLI", sess.TitleSnapshot())
+		assert.Equal(t, session.TitleSourceManual, sess.TitleState().Source)
+		assert.Equal(t, 0, sess.TitleState().AutoTitleTurn(true))
+
+		persisted, err := store.GetSession(t.Context(), "existing")
+		require.NoError(t, err)
+		assert.Equal(t, "Renamed via CLI", persisted.TitleSnapshot())
+		assert.Equal(t, session.TitleSourceManual, persisted.TitleState().Source)
+		assert.Equal(t, 0, persisted.TitleState().AutoTitleTurn(true))
+	})
+
+	t.Run("empty title leaves resumed session title untouched", func(t *testing.T) {
+		t.Parallel()
+
+		store := session.NewInMemorySessionStore()
+		initial := session.New(session.WithID("existing"), session.WithTitle("Original title"))
+		require.NoError(t, store.AddSession(t.Context(), initial))
+		wantState := initial.TitleState()
+
+		f := &runExecFlags{}
+		req := runtime.CreateSessionRequest{
+			AgentName:       "root",
+			ResumeSessionID: "existing",
+			Title:           "   ",
+		}
+
+		_, sess, err := f.createLocalRuntimeAndSession(t.Context(), newSessionTestLoadResult(), req, store)
+		require.NoError(t, err)
+		assert.Equal(t, wantState, sess.TitleState())
+
+		persisted, err := store.GetSession(t.Context(), "existing")
+		require.NoError(t, err)
+		assert.Equal(t, wantState, persisted.TitleState())
+	})
+}
+
+func TestSessionSpawner_DoesNotInheritCLITitle(t *testing.T) {
+	f, _ := newCLIRuntimeConfig(t)
+	f.title = "Initial CLI title"
+
+	store := session.NewInMemorySessionStore()
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+	source := config.NewBytesSource("agent.yaml", []byte(fmt.Sprintf(cliRuntimeConfigYAML, f.runConfig.ModelsGateway)))
+	_, sess, cleanup, err := f.createSessionSpawner(source, store)(t.Context(), t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+
+	assert.Empty(t, sess.TitleSnapshot())
+	assert.Equal(t, session.TitleSourceUnset, sess.TitleState().Source)
+	assert.Equal(t, 1, sess.TitleState().AutoTitleTurn(true))
+}
+
+func TestTitleDoesNotRestoreSavedTab(t *testing.T) {
+	oldDataDir := paths.GetDataDir()
+	paths.SetDataDir(t.TempDir())
+	t.Cleanup(func() { paths.SetDataDir(oldDataDir) })
+
+	paths.SetConfigDir(t.TempDir())
+	t.Cleanup(func() { paths.SetConfigDir("") })
+	require.NoError(t, userconfig.Update(func(cfg *userconfig.Config) error {
+		cfg.Settings = &userconfig.Settings{RestoreTabs: new(true)}
+		return nil
+	}))
+
+	store := session.NewInMemorySessionStore()
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+	saved := session.New(session.WithID("saved-tab"), session.WithTitle("Saved tab"))
+	require.NoError(t, store.AddSession(t.Context(), saved))
+
+	ts, err := tuistate.New(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, ts.ClearTabs(t.Context()))
+	require.NoError(t, ts.AddTab(t.Context(), saved.ID, ""))
+	require.NoError(t, ts.SetActiveTab(t.Context(), saved.ID))
+	require.NoError(t, ts.Close())
+
+	for _, tc := range []struct {
+		name              string
+		title             string
+		expectRestoredOld bool
+	}{
+		{name: "blank title restores saved tab", title: "   ", expectRestoredOld: true},
+		{name: "explicit --title keeps fresh titled session", title: "Refactor auth", expectRestoredOld: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := newCLIRuntimeConfig(t)
+			f.title = tc.title
+			workingDir := f.runConfig.WorkingDir
+
+			yaml := fmt.Sprintf(cliRuntimeConfigYAML, f.runConfig.ModelsGateway)
+			loaded := loadCLIRuntimeConfig(t, f, yaml)
+			rt, fresh, err := f.createLocalRuntimeAndSession(t.Context(), loaded, runtime.CreateSessionRequest{
+				WorkingDir: workingDir,
+				Title:      tc.title,
+			}, store)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+			ctx, cancel := context.WithCancel(t.Context())
+			t.Cleanup(cancel)
+
+			initialApp := app.New(ctx, rt, fresh)
+			model := tui.New(ctx, nil, initialApp, workingDir, nil, f.tuiOpts(nil)...)
+			shutdowner, ok := model.(interface{ Shutdown() })
+			require.True(t, ok, "tui.New model should implement Shutdown")
+			t.Cleanup(shutdowner.Shutdown)
+			model.Init()
+
+			if tc.expectRestoredOld {
+				assert.Equal(t, saved.ID, initialApp.Session().ID)
+			} else {
+				assert.Equal(t, fresh.ID, initialApp.Session().ID)
+				assert.Equal(t, "Refactor auth", initialApp.Session().TitleSnapshot())
+			}
+		})
+	}
 }

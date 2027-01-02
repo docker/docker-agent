@@ -33,5 +33,6 @@ func (f *runExecFlags) createSessionRequest(workingDir string) runtime.CreateSes
 		SnapshotsEnabled:  f.snapshotsEnabled,
 		GlobalPermissions: f.globalPermissions,
 		WorkingDir:        workingDir,
+		Title:             f.title,
 	}
 }

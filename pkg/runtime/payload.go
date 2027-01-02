@@ -65,4 +65,5 @@ type CreateSessionRequest struct {
 	SnapshotsEnabled  bool                 `json:"snapshots_enabled"`
 	GlobalPermissions *permissions.Checker `json:"-"`
 	WorkingDir        string               `json:"working_dir,omitempty"`
+	Title             string               `json:"title,omitempty"`
 }
