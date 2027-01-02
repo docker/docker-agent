@@ -86,6 +86,69 @@ func TestAPITool_GET(t *testing.T) {
 	assert.Equal(t, "/api?key=mykey&value=myvalue", ts.receivedURL)
 }
 
+func TestAPITool_GET_ArgumentTypes(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, value, want string
+	}{
+		{name: "string", value: `"5"`, want: "5"},
+		{name: "integer", value: `5`, want: "5"},
+		{name: "integer above 2^53", value: `9007199254740993`, want: "9007199254740993"},
+		{name: "whole decimal above 2^53", value: `9007199254740993.0`, want: "9007199254740993.0"},
+		{name: "decimal", value: `1.5`, want: "1.5"},
+		{name: "exponent", value: `1e6`, want: "1e6"},
+		{name: "boolean", value: `true`, want: "true"},
+		{name: "empty string", value: `""`, want: ""},
+		{name: "null", value: `null`, want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ts := getTestServer(t)
+
+			tool := newAPIToolForTest(latest.APIToolConfig{
+				Method:   http.MethodGet,
+				Endpoint: ts.serverURL + "/items?id=${id}",
+			}, testExpander())
+
+			_, err := tool.callTool(t.Context(), tools.ToolCall{
+				Function: tools.FunctionCall{
+					Arguments: `{"id": ` + tt.value + `}`,
+				},
+			}, tools.NopRuntime{})
+
+			require.NoError(t, err)
+			assert.Equal(t, "/items?id="+tt.want, ts.receivedURL)
+		})
+	}
+}
+
+func TestAPITool_GET_RejectsArraysAndObjects(t *testing.T) {
+	t.Parallel()
+
+	for _, value := range []string{`[1, 2]`, `{"a": 1}`} {
+		t.Run(value, func(t *testing.T) {
+			t.Parallel()
+			ts := getTestServer(t)
+
+			tool := newAPIToolForTest(latest.APIToolConfig{
+				Method:   http.MethodGet,
+				Endpoint: ts.serverURL + "/items?id=${id}",
+			}, testExpander())
+
+			_, err := tool.callTool(t.Context(), tools.ToolCall{
+				Function: tools.FunctionCall{
+					Arguments: `{"id": ` + value + `}`,
+				},
+			}, tools.NopRuntime{})
+
+			require.ErrorContains(t, err, "invalid arguments")
+			assert.Empty(t, ts.receivedURL)
+		})
+	}
+}
+
 func TestAPITool_POST(t *testing.T) {
 	t.Parallel()
 	ts := getTestServer(t)
@@ -111,6 +174,25 @@ func TestAPITool_POST(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "John Doe", receivedData["name"])
 	assert.InEpsilon(t, 30.0, receivedData["age"], 0.01)
+}
+
+func TestAPITool_POST_PreservesLargeIntegers(t *testing.T) {
+	t.Parallel()
+	ts := getTestServer(t)
+
+	tool := newAPIToolForTest(latest.APIToolConfig{
+		Method:   http.MethodPost,
+		Endpoint: ts.serverURL,
+	}, testExpander())
+
+	_, err := tool.callTool(t.Context(), tools.ToolCall{
+		Function: tools.FunctionCall{
+			Arguments: `{"id": 9007199254740993, "nested": {"ids": [9007199254740993]}, "note": null}`,
+		},
+	}, tools.NopRuntime{})
+
+	require.NoError(t, err)
+	assert.Equal(t, `{"id":9007199254740993,"nested":{"ids":[9007199254740993]},"note":null}`, string(ts.receivedBody)) //nolint:testifylint // JSONEq converts numbers to float64.
 }
 
 func TestAPITool_Headers(t *testing.T) {

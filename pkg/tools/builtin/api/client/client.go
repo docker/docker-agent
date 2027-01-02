@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/docker/docker-agent/pkg/config/latest"
@@ -42,6 +43,36 @@ var (
 	_ tools.Instructable = (*ToolSet)(nil)
 )
 
+type callArgs map[string]any
+
+// UnmarshalJSON keeps numbers as written: float64 rounds integers above 2^53.
+func (a *callArgs) UnmarshalJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return dec.Decode((*map[string]any)(a))
+}
+
+// endpointValues returns the arguments as text for the endpoint template. Null
+// is empty rather than missing, which would leave its placeholder in the URL.
+func (a callArgs) endpointValues() (map[string]string, error) {
+	values := make(map[string]string, len(a))
+	for name, value := range a {
+		switch value := value.(type) {
+		case nil:
+			values[name] = ""
+		case string:
+			values[name] = value
+		case json.Number:
+			values[name] = value.String()
+		case bool:
+			values[name] = strconv.FormatBool(value)
+		default:
+			return nil, fmt.Errorf("%q must be a string, number or boolean in a GET request", name)
+		}
+	}
+	return values, nil
+}
+
 func (t *ToolSet) callTool(ctx context.Context, toolCall tools.ToolCall, _ tools.Runtime) (*tools.ToolCallResult, error) {
 	endpoint := t.expander.Expand(ctx, t.config.Endpoint, nil)
 	headers := t.expander.ExpandMap(ctx, t.config.Headers)
@@ -50,15 +81,20 @@ func (t *ToolSet) callTool(ctx context.Context, toolCall tools.ToolCall, _ tools
 	switch t.config.Method {
 	case http.MethodGet:
 		if toolCall.Function.Arguments != "" {
-			var params map[string]string
+			var params callArgs
 			if err := tools.UnmarshalToolArguments(ctx, toolCall, &params); err != nil {
 				return nil, fmt.Errorf("invalid arguments: %w", err)
 			}
 
-			endpoint = t.expander.Expand(ctx, endpoint, params)
+			values, err := params.endpointValues()
+			if err != nil {
+				return nil, fmt.Errorf("invalid arguments: %w", err)
+			}
+
+			endpoint = t.expander.Expand(ctx, endpoint, values)
 		}
 	case http.MethodPost:
-		var params map[string]any
+		var params callArgs
 		if err := tools.UnmarshalToolArguments(ctx, toolCall, &params); err != nil {
 			return nil, fmt.Errorf("invalid arguments: %w", err)
 		}

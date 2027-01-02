@@ -73,7 +73,7 @@ Read-only classification is not a confidentiality guarantee: GET parameters are 
 
 ### GET Requests
 
-For GET requests, parameters are interpolated into the URL. Declare GET arguments as strings, including numeric query parameters; the GET handler decodes arguments into a string map:
+For GET requests, parameters are interpolated into the URL. They can be strings, numbers or booleans; a call that passes an array or object fails:
 
 ```yaml
 toolsets:
@@ -88,7 +88,7 @@ toolsets:
           type: string
           description: Search query
         limit:
-          type: string
+          type: integer
           description: Maximum number of results
       required: ["query", "limit"]
 ```
