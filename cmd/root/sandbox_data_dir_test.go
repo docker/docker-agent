@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -249,7 +248,9 @@ func TestSandboxConfigMountExcludesDataRoot(t *testing.T) {
 
 	configDir, dataDir := paths.GetConfigDir(), paths.GetDataDir()
 	require.NotEqual(t, configDir, dataDir)
-	rel, err := filepath.Rel(configDir, dataDir)
+	canonicalConfigDir, err := sandbox.CanonicalPath(configDir)
 	require.NoError(t, err)
-	assert.False(t, rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))), "data root %q must not be inside config mount %q", dataDir, configDir)
+	got, err := sandboxConfigMountDir()
+	require.NoError(t, err)
+	assert.Equal(t, canonicalConfigDir, got)
 }
