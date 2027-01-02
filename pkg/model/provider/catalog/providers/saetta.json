@@ -1,0 +1,12 @@
+{
+  "name": "saetta",
+  "display_name": "Saetta AI",
+  "api_type": "openai",
+  "api_flavor": "openai-compatible",
+  "base_url": "https://saettaai.com/api/v1",
+  "default_model": "saetta-ai",
+  "token_env_vars": [
+    "SAETTA_API_KEY"
+  ],
+  "models_dev_absent": true
+}
