@@ -1,13 +1,17 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -90,8 +94,8 @@ func (s *Server) resumeSession(c echo.Context) error {
 
 func (s *Server) elicitation(c echo.Context) error {
 	sessionID := c.Param("id")
-	var req api.ResumeElicitationRequest
-	if err := c.Bind(&req); err != nil {
+	req, err := decodeResumeElicitationRequest(c.Request().Body)
+	if err != nil {
 		return echo.NewHTTPError(http.StatusBadRequest, fmt.Sprintf("invalid request body: %v", err))
 	}
 
@@ -100,6 +104,95 @@ func (s *Server) elicitation(c echo.Context) error {
 	}
 
 	return c.JSON(http.StatusOK, nil)
+}
+
+// decodeResumeElicitationRequest decodes ResumeElicitationRequest while
+// rejecting duplicate "content" or "content.iss" JSON members before
+// json.Unmarshal collapses repeated object keys to the last value.
+func decodeResumeElicitationRequest(r io.Reader) (api.ResumeElicitationRequest, error) {
+	body, err := io.ReadAll(r)
+	if err != nil {
+		return api.ResumeElicitationRequest{}, err
+	}
+	if err := validateElicitationJSON(body); err != nil {
+		return api.ResumeElicitationRequest{}, err
+	}
+	var req api.ResumeElicitationRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		return api.ResumeElicitationRequest{}, err
+	}
+	return req, nil
+}
+
+func validateElicitationJSON(body []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil
+	}
+	seenContent := false
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return errors.New("expected JSON object key")
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return err
+		}
+		if strings.EqualFold(key, "content") {
+			if seenContent {
+				return errors.New("duplicate content field in elicitation request")
+			}
+			seenContent = true
+			if err := rejectDuplicateJSONObjectKey(raw, "iss"); err != nil {
+				return err
+			}
+		}
+	}
+	_, err = dec.Token()
+	return err
+}
+
+func rejectDuplicateJSONObjectKey(raw []byte, targetKey string) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil
+	}
+	seen := false
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return errors.New("expected JSON object key")
+		}
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return err
+		}
+		if key == targetKey {
+			if seen {
+				return fmt.Errorf("duplicate %s field in elicitation content", targetKey)
+			}
+			seen = true
+		}
+	}
+	_, err = dec.Token()
+	return err
 }
 
 // mcpOAuthCallback is the out-of-band entry point used by embedders
@@ -141,7 +234,10 @@ func (s *Server) elicitation(c echo.Context) error {
 // exchange and storage happen inside that flow's goroutine, which then
 // emits the existing authorization_event on the session SSE stream.
 func (s *Server) mcpOAuthCallback(c echo.Context) error {
-	q := c.QueryParams()
+	q, err := url.ParseQuery(c.Request().URL.RawQuery)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusBadRequest, "invalid query string")
+	}
 	state := q.Get("state")
 	if state == "" {
 		return echo.NewHTTPError(http.StatusBadRequest, "missing state query parameter")
@@ -152,11 +248,25 @@ func (s *Server) mcpOAuthCallback(c echo.Context) error {
 	if code == "" && errStr == "" {
 		return echo.NewHTTPError(http.StatusBadRequest, "missing both code and error query parameters")
 	}
+	issValues, hasIss := q["iss"]
+	if hasIss && len(issValues) != 1 {
+		return echo.NewHTTPError(http.StatusBadRequest, "multiple iss query parameters")
+	}
+	var iss string
+	if hasIss {
+		iss = issValues[0]
+	}
 
-	err := mcp.DeliverPendingOAuthCallback(state, mcp.PendingOAuthCallback{
-		Code:    code,
-		Error:   errStr,
-		ErrDesc: errDesc,
+	deliver := s.deliverOAuthCallback
+	if deliver == nil {
+		deliver = mcp.DeliverPendingOAuthCallback
+	}
+	err = deliver(state, mcp.PendingOAuthCallback{
+		Code:      code,
+		Error:     errStr,
+		ErrDesc:   errDesc,
+		Issuer:    iss,
+		HasIssuer: hasIss,
 	})
 	if errors.Is(err, mcp.ErrPendingOAuthNoWaiter) {
 		return echo.NewHTTPError(http.StatusNotFound, "no pending OAuth flow for the given state")
