@@ -71,11 +71,11 @@ func TestAppendContentCompletesInitialImageAcrossPartitions(t *testing.T) {
 		t.Run(strconv.Itoa(split), func(t *testing.T) {
 			m := New(animation.NewRuntime(), types.Agent(types.MessageTypeAssistant, "root", initial))
 			_ = m.Init()
-			require.GreaterOrEqual(t, m.imageScanOffset, 0)
+			require.GreaterOrEqual(t, m.images.scanOffset, 0)
 			cmd := m.AppendContent(appended)
 			require.NotNil(t, cmd, "partition %d must schedule the completed initial image", split)
 			_, _ = m.Update(cmd())
-			require.Contains(t, m.markdownImages, uri)
+			require.Contains(t, m.images.images, uri)
 			require.Equal(t, full, m.message.Content)
 		})
 	}
@@ -92,11 +92,11 @@ func TestAppendContentInitialUnresolvedImageForms(t *testing.T) {
 	} {
 		m := New(animation.NewRuntime(), types.Agent(types.MessageTypeAssistant, "root", tc.initial))
 		_ = m.Init()
-		require.GreaterOrEqual(t, m.imageScanOffset, 0)
+		require.GreaterOrEqual(t, m.images.scanOffset, 0)
 		cmd := m.AppendContent(tc.appended)
 		require.NotNil(t, cmd)
 		_, _ = m.Update(cmd())
-		require.Contains(t, m.markdownImages, uri)
+		require.Contains(t, m.images.images, uri)
 	}
 }
 
@@ -108,14 +108,14 @@ func TestAppendContentSchedulesSecondImageSplitAfterFirstCompletion(t *testing.T
 	cmd := m.AppendContent("![one](" + first + ") ![two")
 	require.NotNil(t, cmd)
 	_, _ = m.Update(cmd())
-	require.GreaterOrEqual(t, m.imageScanOffset, 0, "incomplete second opener remains tracked")
+	require.GreaterOrEqual(t, m.images.scanOffset, 0, "incomplete second opener remains tracked")
 
 	cmd = m.AppendContent("](" + second + ")")
 	require.NotNil(t, cmd, "completing the second image must schedule loading")
 	_, _ = m.Update(cmd())
-	require.Contains(t, m.markdownImages, first)
-	require.Contains(t, m.markdownImages, second)
-	require.Equal(t, -1, m.imageScanOffset)
+	require.Contains(t, m.images.images, first)
+	require.Contains(t, m.images.images, second)
+	require.Equal(t, -1, m.images.scanOffset)
 }
 
 func TestAppendContentSplitImageSyntaxInCodeDoesNotFetch(t *testing.T) {
@@ -127,7 +127,7 @@ func TestAppendContentSplitImageSyntaxInCodeDoesNotFetch(t *testing.T) {
 		for _, chunk := range chunks {
 			require.Nil(t, m.AppendContent(chunk))
 		}
-		require.Empty(t, m.loadingImages)
+		require.Empty(t, m.images.loading)
 	}
 }
 
@@ -135,22 +135,22 @@ func TestAppendContentImageScanStateIsBoundedAndCleared(t *testing.T) {
 	m := New(animation.NewRuntime(), types.Agent(types.MessageTypeAssistant, "root", ""))
 	long := "![abandoned" + strings.Repeat("界", 100_000)
 	require.Nil(t, m.AppendContent(long))
-	require.Equal(t, 0, m.imageScanOffset)
+	require.Equal(t, 0, m.images.scanOffset)
 	require.Equal(t, len(long), m.contentBuf.Len(), "scan state must not duplicate the canonical suffix")
 
 	m.Finalize()
-	require.Equal(t, -1, m.imageScanOffset)
+	require.Equal(t, -1, m.images.scanOffset)
 	_ = m.SetMessage(types.Agent(types.MessageTypeAssistant, "root", "reset"))
-	require.Equal(t, -1, m.imageScanOffset)
+	require.Equal(t, -1, m.images.scanOffset)
 }
 
 func TestAppendContentImageScanOffsetIsUTF8Safe(t *testing.T) {
 	m := New(animation.NewRuntime(), types.Agent(types.MessageTypeAssistant, "root", ""))
 	require.Nil(t, m.AppendContent("界!"))
-	require.Equal(t, -1, m.imageScanOffset)
+	require.Equal(t, -1, m.images.scanOffset)
 	require.Nil(t, m.AppendContent("[界"))
-	require.Equal(t, len("界"), m.imageScanOffset)
-	require.Equal(t, "![界", m.message.Content[m.imageScanOffset:])
+	require.Equal(t, len("界"), m.images.scanOffset)
+	require.Equal(t, "![界", m.message.Content[m.images.scanOffset:])
 }
 
 func TestImageLabelsAreSanitized(t *testing.T) {

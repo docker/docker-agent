@@ -1,9 +1,7 @@
 package message
 
 import (
-	"context"
 	"fmt"
-	"maps"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -100,17 +98,13 @@ type messageModel struct {
 	// from the first line of View()).
 	codeBlocks []markdown.CodeBlock
 
-	// mdRenderer is reused across renders of an assistant message so that
-	// streamed-in chunks only re-render the trailing block instead of the whole
-	// accumulated markdown each time.
-	mdRenderer  *markdown.IncrementalRenderer
-	streamLines assistantStreamLines
+	stream assistantStreamCache
+	images markdownImageStore
+
 	// themeGeneration is the styles palette identity the cached renders were built with.
 	themeGeneration      uint64
 	agentColorGeneration uint64
-	segmentCodeBlocks    []markdown.CodeBlock
 	contentBuf           strings.Builder
-	imageScanOffset      int
 
 	// finalized is set by Finalize() once the message is no longer the active
 	// streaming view. After it is set, Render() still produces correct output,
@@ -119,44 +113,6 @@ type messageModel struct {
 	// dominates a long session, and they are not worth keeping for messages
 	// that are unlikely to be re-rendered hot.
 	finalized bool
-
-	markdownImages  map[string]tuiimage.Inline
-	loadingImages   map[string]bool
-	markdownImageID int
-
-	workingDir   string
-	showLinkURLs bool
-}
-
-type assistantStreamLines struct {
-	width       int
-	stable      string
-	stableLines []string
-	headerKey   string
-	headerLines []string
-}
-
-type markdownImagesLoadedMsg struct {
-	target    *messageModel
-	requested []tuiimage.MarkdownReference
-	images    map[string]tuiimage.Inline
-}
-
-type markdownImageRenderedMsg struct{}
-
-// ImageLoadTarget returns the view a completed image load belongs to, so the
-// owner can update only that view and drop its cached rendering.
-func ImageLoadTarget(msg tea.Msg) (Model, bool) {
-	loaded, ok := msg.(markdownImagesLoadedMsg)
-	if !ok {
-		return nil, false
-	}
-	return loaded.target, true
-}
-
-type markdownImagePlaceholder struct {
-	token string
-	lines []string
 }
 
 // renderCache stores the most recent Render result keyed by the inputs that
@@ -180,48 +136,44 @@ type Option func(*messageModel)
 
 // WithMarkdownDisplay rewrites assistant Markdown before rendering.
 func WithMarkdownDisplay(display *markdowntransform.Display) Option {
-	return func(m *messageModel) { m.markdown = display }
+	return func(m *messageModel) {
+		m.markdown = display
+		m.stream.SetTransformed(display != nil)
+	}
 }
 
 // WithWorkingDir sets the base directory used to resolve relative Markdown file links.
 func WithWorkingDir(dir string) Option {
-	return func(m *messageModel) { m.workingDir = dir }
+	return func(m *messageModel) { m.stream.SetWorkingDir(dir) }
 }
 
 // WithShowLinkURLs controls whether Markdown link targets are printed next to
 // clickable links.
 func WithShowLinkURLs(show bool) Option {
-	return func(m *messageModel) { m.showLinkURLs = show }
+	return func(m *messageModel) { m.stream.SetShowLinkURLs(show) }
 }
 
 // SetShowLinkURLs updates whether link targets are printed next to clickable
 // Markdown links, invalidating cached renders when the value changes.
 func (mv *messageModel) SetShowLinkURLs(show bool) {
-	if mv.showLinkURLs == show {
+	if !mv.stream.SetShowLinkURLs(show) {
 		return
 	}
-	mv.showLinkURLs = show
 	mv.renderCache = renderCache{}
-	mv.streamLines = assistantStreamLines{}
-	if mv.mdRenderer != nil {
-		mv.mdRenderer.WithShowLinkURLs(show)
-	}
 }
 
 // New creates a new message view.
 func New(ar *animation.Runtime, msg *types.Message, opts ...Option) *messageModel {
-	imageScanOffset := -1
-	if msg != nil && msg.Type == types.MessageTypeAssistant {
-		refs := tuiimage.MarkdownReferences(msg.Content)
-		imageScanOffset = nextUnresolvedImageOpener(msg.Content, 0, refs)
-	}
 	mv := &messageModel{
-		message:         msg,
-		width:           80, // Default width
-		height:          1,  // Will be calculated
-		focused:         false,
-		imageScanOffset: imageScanOffset,
-		spinner:         spinner.NewThemed(ar, spinner.ModeBoth, func() lipgloss.Style { return styles.SpinnerDotsAccentStyle }),
+		message: msg,
+		width:   80, // Default width
+		height:  1,  // Will be calculated
+		focused: false,
+		images:  newMarkdownImageStore(),
+		spinner: spinner.NewThemed(ar, spinner.ModeBoth, func() lipgloss.Style { return styles.SpinnerDotsAccentStyle }),
+	}
+	if msg != nil && msg.Type == types.MessageTypeAssistant {
+		mv.images.InitScan(msg.Content)
 	}
 	for _, opt := range opts {
 		opt(mv)
@@ -254,22 +206,20 @@ func (mv *messageModel) SetMessage(msg *types.Message) tea.Cmd {
 	// cached prefix so its memory is released immediately rather than on the
 	// next render. The renderer detects mismatches on its own and falls back
 	// to a full render either way, so this is purely an optimization.
-	if mv.mdRenderer != nil && mv.message != nil && msg != nil && !strings.HasPrefix(msg.Content, mv.message.Content) {
-		mv.mdRenderer.Reset()
+	if mv.message != nil && msg != nil && !strings.HasPrefix(msg.Content, mv.message.Content) {
+		mv.stream.Reset()
 	}
 	mv.message = msg
 	mv.contentBuf.Reset()
 	if msg != nil {
 		mv.contentBuf.WriteString(msg.Content)
 	}
-	mv.imageScanOffset = -1
+	mv.images.ClearScan()
 	mv.renderCache.valid = false
 	if msg == nil || msg.Type != types.MessageTypeAssistant {
 		return nil
 	}
-	refs := tuiimage.MarkdownReferences(msg.Content)
-	mv.imageScanOffset = nextUnresolvedImageOpener(msg.Content, 0, refs)
-	return mv.loadMarkdownImageReferences(refs)
+	return mv.images.SetContent(mv, msg.Content)
 }
 
 func (mv *messageModel) AppendContent(content string) tea.Cmd {
@@ -279,83 +229,20 @@ func (mv *messageModel) AppendContent(content string) tea.Cmd {
 	if mv.contentBuf.Len() == 0 && mv.message.Content != "" {
 		mv.contentBuf.WriteString(mv.message.Content)
 	}
+	mv.finalized = false
 	mv.streaming = true
 	oldLen := mv.contentBuf.Len()
 	mv.contentBuf.WriteString(content)
 	mv.message.Content = mv.contentBuf.String()
 	mv.renderCache.valid = false
-	// Keep only an offset into canonical content. The one-byte lookback finds an
-	// opener split as "!" then "[" without retaining or duplicating streamed text.
-	if mv.imageScanOffset < 0 {
-		scanStart := max(oldLen-1, 0)
-		if relative := strings.Index(mv.message.Content[scanStart:], "!["); relative >= 0 {
-			mv.imageScanOffset = scanStart + relative
-		}
-	}
-	if mv.imageScanOffset < 0 {
-		return nil
-	}
-	// Parse the complete document so Markdown context (notably inline and
-	// fenced code) decides whether a raw opener is actually an image.
-	refs := tuiimage.MarkdownReferences(mv.message.Content)
-	mv.imageScanOffset = nextUnresolvedImageOpener(mv.message.Content, mv.imageScanOffset, refs)
-	return mv.loadMarkdownImageReferences(refs)
-}
-
-func nextUnresolvedImageOpener(content string, start int, refs []tuiimage.MarkdownReference) int {
-	for start < len(content) {
-		relative := strings.Index(content[start:], "![")
-		if relative < 0 {
-			return -1
-		}
-		opener := start + relative
-		resolved := false
-		for _, ref := range refs {
-			if ref.Start <= opener && opener < ref.End {
-				resolved = true
-				break
-			}
-		}
-		if !resolved {
-			return opener
-		}
-		start = opener + 2
-	}
-	return -1
+	return mv.images.ScanAppended(mv, mv.message.Content, oldLen)
 }
 
 func (mv *messageModel) loadMarkdownImages(msg *types.Message) tea.Cmd {
 	if msg == nil || msg.Type != types.MessageTypeAssistant {
 		return nil
 	}
-	return mv.loadMarkdownImageReferences(tuiimage.MarkdownReferences(msg.Content))
-}
-
-func (mv *messageModel) loadMarkdownImageReferences(refs []tuiimage.MarkdownReference) tea.Cmd {
-	pending := make([]tuiimage.MarkdownReference, 0, len(refs))
-	if mv.loadingImages == nil {
-		mv.loadingImages = make(map[string]bool)
-	}
-	for _, ref := range refs {
-		if _, loaded := mv.markdownImages[ref.Source]; loaded || mv.loadingImages[ref.Source] {
-			continue
-		}
-		mv.loadingImages[ref.Source] = true
-		pending = append(pending, ref)
-	}
-	if len(pending) == 0 {
-		return nil
-	}
-
-	return func() tea.Msg {
-		loaded := make(map[string]tuiimage.Inline)
-		for _, ref := range pending {
-			if image, ok := tuiimage.LoadMarkdownReference(context.Background(), ref); ok {
-				loaded[ref.Source] = image
-			}
-		}
-		return markdownImagesLoadedMsg{target: mv, requested: pending, images: loaded}
-	}
+	return mv.images.LoadContent(mv, msg.Content)
 }
 
 func (mv *messageModel) SetSelected(selected bool) {
@@ -380,25 +267,11 @@ func (mv *messageModel) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		return mv, nil
 	case messages.ThemeChangedMsg:
 		mv.renderCache.valid = false
-		if mv.mdRenderer != nil {
-			mv.mdRenderer.Reset()
-		}
-		mv.streamLines = assistantStreamLines{}
+		mv.stream.Reset()
 		return mv, nil
 	}
 	if loaded, ok := msg.(markdownImagesLoadedMsg); ok && loaded.target == mv {
-		// Unmark failed URLs so a later SetMessage can retry them.
-		for _, ref := range loaded.requested {
-			if _, success := loaded.images[ref.Source]; !success {
-				delete(mv.loadingImages, ref.Source)
-			}
-		}
-		if len(loaded.images) > 0 {
-			if mv.markdownImages == nil {
-				mv.markdownImages = make(map[string]tuiimage.Inline)
-			}
-			maps.Copy(mv.markdownImages, loaded.images)
-			mv.markdownImageID++
+		if mv.images.ApplyLoaded(loaded) {
 			mv.renderCache.valid = false
 		}
 		return mv, func() tea.Msg { return markdownImageRenderedMsg{} }
@@ -450,71 +323,28 @@ func (mv *messageModel) ensureTheme() {
 	}
 	mv.themeGeneration = theme
 	mv.renderCache = renderCache{}
-	mv.streamLines = assistantStreamLines{}
-	if mv.mdRenderer != nil {
-		mv.mdRenderer.Reset()
-	}
+	mv.stream.Reset()
 }
 
 func (mv *messageModel) RenderedSegments(width int) (AssistantSegments, bool) {
 	mv.ensureTheme()
 	msg := mv.message
-	if msg == nil || msg.Type != types.MessageTypeAssistant || msg.Content == "" || mv.selected || len(mv.markdownImages) != 0 || len(msg.AssistantMedia) != 0 {
+	if mv.finalized || msg == nil || msg.Type != types.MessageTypeAssistant || msg.Content == "" || mv.selected || mv.images.HasImages() || len(msg.AssistantMedia) != 0 {
 		return AssistantSegments{}, false
 	}
 	messageStyle := styles.AssistantMessageStyle
 	innerWidth := width - messageStyle.GetHorizontalFrameSize()
-	if mv.mdRenderer == nil {
-		mv.mdRenderer = mv.newMarkdownRenderer(innerWidth)
-	} else {
-		mv.mdRenderer.SetWidth(innerWidth)
-	}
-	parts, err := mv.mdRenderer.RenderParts(mv.displayMarkdown(innerWidth))
-	if err != nil {
+	header := actionRow(innerWidth, mv.hovered, types.MessageCopyLabel)
+	segments, blocks, ok := mv.stream.RenderedSegments(mv.displayMarkdown(innerWidth), messageStyle, width, header)
+	if !ok {
 		return AssistantSegments{}, false
 	}
-	if mv.markdown != nil {
-		parts.CodeBlocks = nil
-	}
-	cache := &mv.streamLines
-	widthChanged := cache.width != width
-	if widthChanged || !strings.HasPrefix(parts.StablePrefix, cache.stable) {
-		cache.width, cache.stable = width, ""
-		cache.stableLines = nil
-	}
-	if cache.stable != parts.StablePrefix {
-		delta := parts.StablePrefix[len(cache.stable):]
-		if cache.stable != "" {
-			delta = strings.TrimPrefix(delta, "\n")
-		}
-		cache.stableLines = append(cache.stableLines, styledAssistantLines(messageStyle, width, delta)...)
-		cache.stable = parts.StablePrefix
-	}
-	header := actionRow(innerWidth, mv.hovered, types.MessageCopyLabel)
-	if cache.headerKey != header || widthChanged {
-		cache.headerKey = header
-		cache.headerLines = styledAssistantLines(messageStyle, width, header)
-	}
-	tailLines := styledAssistantLines(messageStyle, width, parts.MutableTail)
-	if parts.MutableTail != "" && parts.StablePrefix != "" {
-		separator := styledAssistantLines(messageStyle, width, strings.Repeat(" ", max(innerWidth, 0)))
-		tailLines = append(separator, tailLines...)
-	}
-
-	prefixLines := len(cache.headerLines)
-	mv.segmentCodeBlocks = nil
-	if len(parts.CodeBlocks) > 0 {
-		mv.segmentCodeBlocks = make([]markdown.CodeBlock, len(parts.CodeBlocks))
-	}
-	for i, cb := range parts.CodeBlocks {
-		mv.segmentCodeBlocks[i] = markdown.CodeBlock{Content: cb.Content, Line: cb.Line + prefixLines}
-	}
-	if len(mv.segmentCodeBlocks) == 0 {
+	if len(blocks) == 0 {
 		mv.codeBlocks = nil
 	} else {
-		mv.codeBlocks = append(mv.codeBlocks[:0], mv.segmentCodeBlocks...)
+		mv.codeBlocks = append(mv.codeBlocks[:0], blocks...)
 	}
-	return AssistantSegments{Header: cache.headerLines, Stable: cache.stableLines, Tail: tailLines}, true
+	return segments, true
 }
 
 // View renders the message view
@@ -547,7 +377,7 @@ func (mv *messageModel) Render(width int) string {
 			c.expanded == mv.expanded &&
 			c.editable == (msg.SessionPosition != nil) &&
 			c.content == msg.Content &&
-			c.imageID == mv.markdownImageID {
+			c.imageID == mv.images.Version() {
 			return c.result
 		}
 	}
@@ -565,7 +395,7 @@ func (mv *messageModel) Render(width int) string {
 			expanded: mv.expanded,
 			editable: msg.SessionPosition != nil,
 			result:   result,
-			imageID:  mv.markdownImageID,
+			imageID:  mv.images.Version(),
 		}
 	}
 	return result
@@ -648,8 +478,8 @@ func (mv *messageModel) render(width int) string {
 		}
 
 		innerRenderWidth := width - messageStyle.GetHorizontalFrameSize()
-		content, imagePlaceholders := mv.markdownImagePlaceholders(mv.displayMarkdown(innerRenderWidth), innerRenderWidth)
-		rendered, codeBlocks, err := mv.renderAssistantMarkdown(content, innerRenderWidth)
+		content, imagePlaceholders := mv.images.Placeholders(mv.displayMarkdown(innerRenderWidth), innerRenderWidth)
+		rendered, codeBlocks, err := mv.stream.RenderMarkdown(content, innerRenderWidth, mv.finalized)
 		if err != nil {
 			rendered = content
 			codeBlocks = nil
@@ -705,8 +535,8 @@ func (mv *messageModel) render(width int) string {
 		// allowing markdown formatting like **bold** and *italic*
 		content := preserveLineBreaks(msg.Content)
 		rendered, blocks, err := markdown.NewFastRenderer(width - messageStyle.GetHorizontalFrameSize()).
-			WithWorkingDir(mv.workingDir).
-			WithShowLinkURLs(mv.showLinkURLs).
+			WithWorkingDir(mv.stream.WorkingDir()).
+			WithShowLinkURLs(mv.stream.ShowLinkURLs()).
 			RenderWithCodeBlocks(content)
 		if err != nil {
 			rendered = msg.Content
@@ -740,85 +570,6 @@ func (mv *messageModel) render(width int) string {
 	default:
 		return msg.Content
 	}
-}
-
-func (mv *messageModel) markdownImagePlaceholders(content string, width int) (string, []markdownImagePlaceholder) {
-	refs := tuiimage.MarkdownReferences(content)
-	var output strings.Builder
-	placeholders := make([]markdownImagePlaceholder, 0, len(refs))
-	cursor := 0
-	for i, ref := range refs {
-		image, loaded := mv.markdownImages[ref.Source]
-		if !loaded || ref.Start < cursor || ref.End <= ref.Start {
-			continue
-		}
-		markerLines := tuiimage.RenderMarkers(image, width)
-		if len(markerLines) == 0 {
-			continue
-		}
-
-		name := ref.Alt
-		if name == "" {
-			name = image.Name
-		}
-		// Labels are inserted after rendering, so sanitize them here.
-		name = markdown.StripTerminalControls(name)
-		lines := make([]string, 0, len(markerLines)+1)
-		if name != "" {
-			lines = append(lines, "  "+styles.MutedStyle.Render(name))
-		}
-		lines = append(lines, markerLines...)
-		token := fmt.Sprintf("CAGENTIMAGEPLACEHOLDER%dTOKEN", i)
-
-		output.WriteString(content[cursor:ref.Start])
-		output.WriteString("\n\n" + token + "\n\n")
-		cursor = ref.End
-		placeholders = append(placeholders, markdownImagePlaceholder{token: token, lines: lines})
-	}
-	if len(placeholders) == 0 {
-		return content, nil
-	}
-	output.WriteString(content[cursor:])
-	return output.String(), placeholders
-}
-
-func replaceMarkdownImagePlaceholders(rendered string, codeBlocks []markdown.CodeBlock, placeholders []markdownImagePlaceholder) (string, []markdown.CodeBlock) {
-	if len(placeholders) == 0 {
-		return rendered, codeBlocks
-	}
-	byToken := make(map[string][]string, len(placeholders))
-	for _, placeholder := range placeholders {
-		byToken[placeholder.token] = placeholder.lines
-	}
-
-	lines := strings.Split(rendered, "\n")
-	result := make([]string, 0, len(lines))
-	type lineShift struct {
-		line  int
-		delta int
-	}
-	var shifts []lineShift
-	for lineIndex, line := range lines {
-		token := strings.TrimSpace(ansi.Strip(line))
-		replacement, ok := byToken[token]
-		if !ok {
-			result = append(result, line)
-			continue
-		}
-		result = append(result, replacement...)
-		shifts = append(shifts, lineShift{line: lineIndex, delta: len(replacement) - 1})
-	}
-	for i := range codeBlocks {
-		// Compare against the pre-replacement line so later shifts don't
-		// re-match against already-adjusted positions.
-		orig := codeBlocks[i].Line
-		for _, shift := range shifts {
-			if shift.line < orig {
-				codeBlocks[i].Line += shift.delta
-			}
-		}
-	}
-	return strings.Join(result, "\n"), codeBlocks
 }
 
 // appendAssistantMediaLines appends generated-media blocks after the
@@ -861,53 +612,6 @@ func assistantMediaLines(media types.AssistantMedia, width int) []string {
 		return nil
 	}
 	return []string{styles.MutedStyle.Width(width).Render(fallback)}
-}
-
-// renderAssistantMarkdown renders streamed assistant content using a per-message
-// IncrementalRenderer. The renderer remembers the last rendered stable prefix
-// so each new chunk only re-parses the trailing region. The first render at a
-// given width is equivalent to a fresh full render.
-//
-// For finalized messages we use a transient renderer that is discarded after
-// each call. Finalized messages are no longer streamed, so the prefix-cache
-// inside an IncrementalRenderer is not earning its keep — keeping it resident
-// across the lifetime of every historical message in a session is the
-// dominant source of retained memory in long sessions. The parent message
-// list's bounded rendered-item LRU can still memoize finalized message output
-// without storing an additional per-view copy.
-//
-// It also returns the list of fenced code blocks emitted by the renderer so
-// that callers can map clicks on the per-block copy affordance back to the
-// underlying raw code.
-func (mv *messageModel) renderAssistantMarkdown(content string, width int) (string, []markdown.CodeBlock, error) {
-	r := mv.mdRenderer
-	switch {
-	case mv.finalized:
-		r = mv.newMarkdownRenderer(width)
-	case r == nil:
-		r = mv.newMarkdownRenderer(width)
-		mv.mdRenderer = r
-	default:
-		r.SetWidth(width)
-	}
-	rendered, blocks, err := r.RenderWithCodeBlocks(content)
-	if mv.markdown != nil {
-		blocks = nil
-	}
-	return rendered, blocks, err
-}
-
-// newMarkdownRenderer renders transformed replies with the transformer's
-// styling and without code-block copy targets, because rewritten fences
-// cannot be mapped back to the source code.
-func (mv *messageModel) newMarkdownRenderer(width int) *markdown.IncrementalRenderer {
-	r := markdown.NewIncrementalRenderer(width).
-		WithWorkingDir(mv.workingDir).
-		WithShowLinkURLs(mv.showLinkURLs)
-	if mv.markdown != nil {
-		r.HideCopyIcon().AllowSGR()
-	}
-	return r
 }
 
 // actionRow builds the right-aligned row of click affordances (edit, copy)
@@ -1020,11 +724,8 @@ func (mv *messageModel) Finalize() {
 		return
 	}
 	mv.renderCache = renderCache{}
-	mv.imageScanOffset = -1
-	if mv.mdRenderer != nil {
-		mv.mdRenderer.Reset()
-		mv.mdRenderer = nil
-	}
+	mv.images.ClearScan()
+	mv.stream.Finalize()
 	mv.finalized = true
 }
 
@@ -1057,7 +758,7 @@ func (mv *messageModel) loadTransformedImages() tea.Cmd {
 	if !ok {
 		return nil
 	}
-	return mv.loadMarkdownImageReferences(tuiimage.MarkdownReferences(transformed))
+	return mv.images.LoadContent(mv, transformed)
 }
 
 // displayMarkdown returns the Markdown to render. Transformers receive the
@@ -1082,7 +783,7 @@ func (mv *messageModel) displayMarkdown(width int) string {
 // instance. Used as a structural assertion in regression tests that verify
 // Finalize() actually released what it was supposed to release.
 func (mv *messageModel) HasLiveRenderState() bool {
-	return mv.renderCache.result != "" || mv.mdRenderer != nil
+	return mv.renderCache.result != "" || mv.stream.HasLiveState()
 }
 
 // SetSize sets the dimensions of the message view

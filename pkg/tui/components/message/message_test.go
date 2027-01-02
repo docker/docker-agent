@@ -164,7 +164,7 @@ func TestFailedMarkdownImageLoadCanRetry(t *testing.T) {
 	source := "https://example.com/missing.png"
 	msg := types.Agent(types.MessageTypeAssistant, "assistant", "![img]("+source+")")
 	mv := New(animation.NewRuntime(), msg)
-	mv.loadingImages = map[string]bool{source: true}
+	mv.images.loading = map[string]bool{source: true}
 
 	_, _ = mv.Update(markdownImagesLoadedMsg{
 		target:    mv,
@@ -172,7 +172,7 @@ func TestFailedMarkdownImageLoadCanRetry(t *testing.T) {
 		images:    map[string]tuiimage.Inline{},
 	})
 
-	assert.Empty(t, mv.loadingImages, "failed sources must be cleared so SetMessage can retry")
+	assert.Empty(t, mv.images.loading, "failed sources must be cleared so SetMessage can retry")
 	assert.NotNil(t, mv.loadMarkdownImages(msg), "a retry fetch must be scheduled")
 }
 
