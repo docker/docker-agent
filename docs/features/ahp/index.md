@@ -149,7 +149,7 @@ The host checks each action a client dispatches and rejects the ones it can't
 honor. The reason names the action, for example
 `chat/truncated is not supported by this host`. Run the server with `--debug`
 to also log rejections and unsupported methods to
-`~/.cagent/cagent.debug.log`.
+`<data-dir>/cagent.debug.log`.
 
 ## Reconnecting
 

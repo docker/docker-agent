@@ -1,4 +1,4 @@
-# Merge into ~/.config/cagent/config.yaml and replace the script path.
+# Merge into <config-dir>/config.yaml and replace the script path.
 settings:
   markdown_transformers:
     - command: python3 /absolute/path/to/emphasis.py
