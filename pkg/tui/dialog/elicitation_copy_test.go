@@ -51,7 +51,7 @@ func TestElicitationCopyCodeBlocks(t *testing.T) {
 	msgs := testutil.CollectMsgs(cmd)
 	require.Equal(t, []string{longCode}, copied, "copy preserves source indentation and does not insert display wraps")
 	assert.Contains(t, msgs, tea.SetClipboard(longCode)(), "OSC 52 copy accompanies the native clipboard")
-	assert.False(t, d.boolValues[0])
+	assert.False(t, d.form.BoolValue(0))
 
 	click = codeCopyClick(t, d, 1)
 	_, cmd = d.Update(click)
@@ -69,9 +69,9 @@ func TestElicitationCopyCodeBlocks(t *testing.T) {
 
 	// The regular form remains clickable and responds to keyboard input.
 	clickBodyLine(t, d, d.fieldStarts[0]+d.fieldGeoms[0].optionStarts[0])
-	assert.True(t, d.boolValues[0])
+	assert.True(t, d.form.BoolValue(0))
 	_, _ = d.Update(tea.KeyPressMsg{Code: tea.KeyDown})
-	assert.False(t, d.boolValues[0])
+	assert.False(t, d.form.BoolValue(0))
 }
 
 func TestElicitationCopyScrolledResizedAndMoved(t *testing.T) {
@@ -133,7 +133,7 @@ func TestElicitationCopyWholeMessageAndKeepAnswer(t *testing.T) {
 	assert.Equal(t, message, copied)
 	assert.NotContains(t, copied, "private answer")
 	assert.Contains(t, msgs, tea.SetClipboard(message)())
-	assert.Equal(t, "private answer", d.responseInput.Value())
+	assert.Equal(t, "private answer", d.form.responseInput.Value())
 	assert.Contains(t, d.helpPairs(false), "ctrl+o")
 	_, cmd = d.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	assert.NotNil(t, cmd, "submission remains available")
