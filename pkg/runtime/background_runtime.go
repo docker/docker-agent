@@ -16,7 +16,6 @@ import (
 // opts then say how the task differs, such as its working directory.
 func (d *delegationRunner) deriveBackground(ctx context.Context, agents *team.Team, agentName string, opts ...Opt) (*LocalRuntime, error) {
 	r := d.rt
-	r.ensureBudget()
 	derived := append(slices.Clone(d.opts),
 		WithCurrentAgent(agentName),
 		WithSteerQueue(NewInMemoryMessageQueue(defaultSteerQueueCapacity)),
@@ -25,13 +24,16 @@ func (d *delegationRunner) deriveBackground(ctx context.Context, agents *team.Te
 		WithHooksRegistry(r.hooks.registry.Clone()),
 		WithSessionStore(r.sessionStore),
 		WithModelStore(r.models.store),
-		withSharedBudget(r.currentBudget()),
+		withSharedBudget(r.ensureBudgetFor(ctx)),
 		// Setup may have outlasted the conversation that dispatched the task.
 		withParent(r, r.recallGenerationFrom(ctx)),
 	)
 	child, err := NewLocalRuntime(ctx, agents, append(derived, opts...)...)
 	if err != nil {
 		return nil, err
+	}
+	if durableModelRecoveryEnabled {
+		child.bgBudget = r.liveRunBudgetFor(ctx)
 	}
 	child.OnBackgroundEventWithContext(d.emitEvent)
 	return child, nil

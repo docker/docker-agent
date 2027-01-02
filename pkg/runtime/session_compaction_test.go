@@ -638,7 +638,7 @@ func TestCompactionCoordinatorStandalone(t *testing.T) {
 			return msgs
 		},
 		budget: compactionBudget{
-			checkExceeded: func(*agent.Agent, EventSink) error {
+			checkExceeded: func(context.Context, *agent.Agent, EventSink) error {
 				checked = true
 				return errCompactionBudgetExceeded
 			},

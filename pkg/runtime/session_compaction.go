@@ -43,9 +43,9 @@ const (
 // compactionBudget bridges compaction orchestration to the owning runtime's
 // budget tracking without coupling compactionCoordinator to budget internals.
 type compactionBudget struct {
-	prepareChild  func() (shareOpt Opt, finish func(parent *session.Session, a *agent.Agent, events EventSink))
-	checkExceeded func(a *agent.Agent, events EventSink) error
-	recordNative  func(sess *session.Session, a *agent.Agent, usage *chat.Usage, cost *float64, elapsed time.Duration, events EventSink)
+	prepareChild  func(ctx context.Context) (shareOpt Opt, finish func(parent *session.Session, a *agent.Agent, events EventSink))
+	checkExceeded func(ctx context.Context, a *agent.Agent, events EventSink) error
+	recordNative  func(ctx context.Context, sess *session.Session, a *agent.Agent, usage *chat.Usage, cost *float64, elapsed time.Duration, events EventSink)
 }
 
 type compactionDeps struct {
@@ -665,7 +665,7 @@ func (c *compactionCoordinator) runCompactionAgent(ctx context.Context, a *agent
 	var finishBudget func(parent *session.Session, a *agent.Agent, events EventSink)
 	if c.deps.budget.prepareChild != nil {
 		var shareOpt Opt
-		shareOpt, finishBudget = c.deps.budget.prepareChild()
+		shareOpt, finishBudget = c.deps.budget.prepareChild(ctx)
 		if shareOpt != nil {
 			opts = append(opts, shareOpt)
 		}
@@ -765,9 +765,8 @@ func (r *LocalRuntime) compactionDeps() compactionDeps {
 		getTools:               r.toolsets.getTools,
 		prepareMessages:        r.prepareMessagesForCompaction,
 		budget: compactionBudget{
-			prepareChild: func() (Opt, func(parent *session.Session, a *agent.Agent, events EventSink)) {
-				r.ensureBudget()
-				budget := r.currentBudget()
+			prepareChild: func(ctx context.Context) (Opt, func(parent *session.Session, a *agent.Agent, events EventSink)) {
+				budget := r.ensureBudgetFor(ctx)
 				warnUnpriced := !budget.unpricedSpend()
 				return withSharedBudget(budget), func(parent *session.Session, a *agent.Agent, events EventSink) {
 					if budget == nil {
@@ -779,9 +778,8 @@ func (r *LocalRuntime) compactionDeps() compactionDeps {
 					events.Emit(BudgetUsage(parent.ID, a.Name(), budget.snapshot()))
 				}
 			},
-			checkExceeded: func(a *agent.Agent, events EventSink) error {
-				r.ensureBudget()
-				if breach := r.currentBudget().exceededFor(a.Name()); breach != nil {
+			checkExceeded: func(ctx context.Context, a *agent.Agent, events EventSink) error {
+				if breach := r.ensureBudgetFor(ctx).exceededFor(a.Name()); breach != nil {
 					events.Emit(Warning(fmt.Sprintf("Compaction skipped: %s limit reached (used %s of %s).", breach.configPath(), breach.Used, breach.Max), a.Name()))
 					return errCompactionBudgetExceeded
 				}

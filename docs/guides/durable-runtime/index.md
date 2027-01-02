@@ -66,9 +66,9 @@ after the checkpoint, so the conversation and recorded progress agree. Paid
 usage from side requests such as `/btw` is preserved rather than replayed.
 
 Checkpoints restore the conversation's agent selection and routing, model-picker
-selections, iteration count and limit, instruction context, approval state, and
-working state needed by the next step. Your application recreates the
-surrounding team and tools.
+selections, iteration count and limit, instruction context, approval state,
+budget spend, and working state needed by the next step. Your application
+recreates the surrounding team and tools.
 See [What Survives a Restart](../durable-runtime-recovery/index.md#what-survives-a-restart).
 
 ## Tool Calls and Side Effects

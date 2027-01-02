@@ -801,7 +801,7 @@ func TestRunTurn_BudgetAdmissionErrorStopsLoop(t *testing.T) {
 	rt.ensureBudget()
 
 	sess := session.New(session.WithUserMessage("Test"))
-	rt.recordBudget(sess, root, &chat.Usage{InputTokens: 1}, nil, 0, &collectSink{})
+	rt.recordBudget(t.Context(), sess, root, &chat.Usage{InputTokens: 1}, nil, 0, &collectSink{})
 	ls := &loopState{idleRetry: &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"}}
 	sink := &collectSink{}
 

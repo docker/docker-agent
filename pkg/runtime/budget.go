@@ -128,6 +128,85 @@ type agentBudgetSpend struct {
 	Active    time.Duration
 }
 
+type budgetSpendState struct {
+	Cost     float64                    `json:"cost,omitempty"`
+	Tokens   int64                      `json:"tokens,omitempty"`
+	Active   time.Duration              `json:"active,omitempty"`
+	Unpriced bool                       `json:"unpriced,omitempty"`
+	PerAgent map[string]agentSpendState `json:"per_agent,omitempty"`
+}
+
+type agentSpendState struct {
+	Cost   float64       `json:"cost,omitempty"`
+	Tokens int64         `json:"tokens,omitempty"`
+	Active time.Duration `json:"active,omitempty"`
+}
+
+func (b *budgetTracker) spendState() (budgetSpendState, bool) {
+	if !durableModelRecoveryEnabled || b == nil {
+		return budgetSpendState{}, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cost == 0 && b.tokens == 0 && b.active == 0 && !b.unpriced && len(b.perAgent) == 0 {
+		return budgetSpendState{}, false
+	}
+	state := budgetSpendState{
+		Cost:     b.cost,
+		Tokens:   b.tokens,
+		Active:   b.active,
+		Unpriced: b.unpriced,
+	}
+	if len(b.perAgent) > 0 {
+		state.PerAgent = make(map[string]agentSpendState, len(b.perAgent))
+		for name, s := range b.perAgent {
+			state.PerAgent[name] = agentSpendState{
+				Cost:   s.cost,
+				Tokens: s.tokens,
+				Active: s.active,
+			}
+		}
+	}
+	return state, true
+}
+
+func (b *budgetTracker) restoreSpend(state budgetSpendState) {
+	if !durableModelRecoveryEnabled || b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if state.Cost > 0 && !math.IsNaN(state.Cost) && !math.IsInf(state.Cost, 0) {
+		b.cost = min(math.MaxFloat64, state.Cost)
+	}
+	if state.Tokens > 0 {
+		b.tokens = state.Tokens
+	}
+	if state.Active > 0 {
+		b.active = state.Active
+	}
+	b.unpriced = state.Unpriced
+	for name, s := range state.PerAgent {
+		var cost float64
+		if s.Cost > 0 && !math.IsNaN(s.Cost) && !math.IsInf(s.Cost, 0) {
+			cost = min(math.MaxFloat64, s.Cost)
+		}
+		var tokens int64
+		if s.Tokens > 0 {
+			tokens = s.Tokens
+		}
+		var active time.Duration
+		if s.Active > 0 {
+			active = s.Active
+		}
+		b.perAgent[name] = &agentSpend{
+			cost:   cost,
+			tokens: tokens,
+			active: active,
+		}
+	}
+}
+
 func (b *budgetTracker) snapshot() budgetSnapshot {
 	if b == nil {
 		return budgetSnapshot{}
@@ -340,6 +419,200 @@ func newBudgetSet(runBudget *latest.BudgetConfig, named map[string]latest.Budget
 	return s
 }
 
+func (s *budgetSet) spendState() map[string]budgetSpendState {
+	if !durableModelRecoveryEnabled || s == nil {
+		return nil
+	}
+	var out map[string]budgetSpendState
+	for _, nt := range s.all() {
+		st, ok := nt.Tracker.spendState()
+		if !ok {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]budgetSpendState)
+		}
+		out[nt.Name] = st
+	}
+	return out
+}
+
+func (s *budgetSet) restoreSpend(spend map[string]budgetSpendState) {
+	if !durableModelRecoveryEnabled || s == nil || len(spend) == 0 {
+		return
+	}
+	for name, st := range spend {
+		if t := s.trackers[name]; t != nil {
+			t.restoreSpend(st)
+		}
+	}
+}
+
+type liveRunBudget struct {
+	sessionID  string
+	budget     *budgetSet
+	rootActive bool
+	suspended  bool
+	bgCount    int
+	bgUsed     bool
+}
+
+type runBudgetContext struct {
+	owner  *LocalRuntime
+	budget *budgetSet
+	live   *liveRunBudget
+}
+
+type runBudgetContextKey struct{}
+
+func withRunBudget(ctx context.Context, owner *LocalRuntime, budget *budgetSet, live *liveRunBudget) context.Context {
+	if !durableModelRecoveryEnabled {
+		return ctx
+	}
+	return context.WithValue(ctx, runBudgetContextKey{}, runBudgetContext{
+		owner:  owner,
+		budget: budget,
+		live:   live,
+	})
+}
+
+func (r *LocalRuntime) runBudgetFrom(ctx context.Context) (*budgetSet, bool) {
+	if !durableModelRecoveryEnabled {
+		return nil, false
+	}
+	rc, ok := ctx.Value(runBudgetContextKey{}).(runBudgetContext)
+	if !ok || rc.owner != r.root() {
+		return nil, false
+	}
+	return rc.budget, true
+}
+
+func (r *LocalRuntime) liveRunBudgetFor(ctx context.Context) *liveRunBudget {
+	if !durableModelRecoveryEnabled {
+		return nil
+	}
+	if rc, ok := ctx.Value(runBudgetContextKey{}).(runBudgetContext); ok && rc.owner == r.root() && rc.live != nil {
+		return rc.live
+	}
+	return r.bgBudget
+}
+
+// acquireRunBudget returns the live budget entry for a durable run of sessionID.
+// When continuing on the same runtime while a background child survived (or
+// finished during) suspension, it reuses the existing tracker so the resumed
+// root and its background children keep charging one wallet.
+func (r *LocalRuntime) acquireRunBudget(sessionID string, resume *checkpoint) *liveRunBudget {
+	if !durableModelRecoveryEnabled {
+		return nil
+	}
+	r.budgetMu.Lock()
+	defer r.budgetMu.Unlock()
+
+	if resume != nil {
+		if entry := r.runBudgets[sessionID]; entry != nil {
+			entry.rootActive = true
+			entry.suspended = false
+			return entry
+		}
+	}
+
+	budget := newBudgetSet(r.budgetCfg, r.budgetsCfg, r.agentBudgets)
+	if resume != nil {
+		budget.restoreSpend(resume.Budget)
+	}
+	if prev := r.runBudgets[sessionID]; prev != nil {
+		prev.suspended = false
+		delete(r.runBudgets, sessionID)
+	}
+	if budget == nil {
+		return nil
+	}
+	entry := &liveRunBudget{
+		sessionID:  sessionID,
+		budget:     budget,
+		rootActive: true,
+	}
+	if r.runBudgets == nil {
+		r.runBudgets = make(map[string]*liveRunBudget)
+	}
+	r.runBudgets[sessionID] = entry
+	return entry
+}
+
+// releaseRunBudget detaches the root run from entry. When keepForContinue is
+// true (suspension, crash, or unrecorded failure) and background work used this
+// wallet, entry stays indexed so same-runtime continuation reclaims it;
+// otherwise it is removed once no background child holds a reference.
+func (r *LocalRuntime) releaseRunBudget(entry *liveRunBudget, keepForContinue bool) {
+	if !durableModelRecoveryEnabled || entry == nil {
+		return
+	}
+	r.budgetMu.Lock()
+	defer r.budgetMu.Unlock()
+
+	entry.rootActive = false
+	entry.suspended = keepForContinue && (entry.bgCount > 0 || entry.bgUsed)
+	if !entry.suspended && entry.bgCount == 0 && r.runBudgets[entry.sessionID] == entry {
+		delete(r.runBudgets, entry.sessionID)
+	}
+}
+
+func (r *LocalRuntime) clearRunBudget(sessionID string) {
+	if !durableModelRecoveryEnabled {
+		return
+	}
+	r.budgetMu.Lock()
+	defer r.budgetMu.Unlock()
+
+	if entry := r.runBudgets[sessionID]; entry != nil {
+		entry.suspended = false
+		delete(r.runBudgets, sessionID)
+	}
+}
+
+func (r *LocalRuntime) attachBackgroundBudget(entry *liveRunBudget) {
+	if !durableModelRecoveryEnabled || entry == nil {
+		return
+	}
+	r.budgetMu.Lock()
+	defer r.budgetMu.Unlock()
+
+	entry.bgCount++
+	entry.bgUsed = true
+}
+
+func (r *LocalRuntime) detachBackgroundBudget(entry *liveRunBudget) {
+	if !durableModelRecoveryEnabled || entry == nil {
+		return
+	}
+	r.budgetMu.Lock()
+	defer r.budgetMu.Unlock()
+
+	entry.bgCount--
+	if !entry.rootActive && !entry.suspended && entry.bgCount == 0 && r.runBudgets[entry.sessionID] == entry {
+		delete(r.runBudgets, entry.sessionID)
+	}
+}
+
+func (r *LocalRuntime) budgetFor(ctx context.Context) *budgetSet {
+	if durableModelRecoveryEnabled {
+		if budget, ok := r.runBudgetFrom(ctx); ok {
+			return budget
+		}
+	}
+	return r.currentBudget()
+}
+
+func (r *LocalRuntime) ensureBudgetFor(ctx context.Context) *budgetSet {
+	if durableModelRecoveryEnabled {
+		if budget, ok := r.runBudgetFrom(ctx); ok {
+			return budget
+		}
+	}
+	r.ensureBudget()
+	return r.currentBudget()
+}
+
 func withSharedBudget(budget *budgetSet) Opt {
 	return func(r *LocalRuntime) {
 		r.budget = budget
@@ -369,7 +642,7 @@ func (r *LocalRuntime) enforceBudget(
 	a *agent.Agent,
 	events EventSink,
 ) iterationDecision {
-	breach := r.currentBudget().exceededFor(a.Name())
+	breach := r.budgetFor(ctx).exceededFor(a.Name())
 	if breach == nil {
 		return iterationContinue
 	}
@@ -413,8 +686,8 @@ func (s *budgetSet) exceededFor(agentName string) *budgetBreach {
 const unpricedSpendWarning = "This run has a max_cost limit, but some model or evaluator spend is unknown and the runtime cannot price it, " +
 	"so that spend does not count against the limit. Set a model- or evaluator-level `cost:` block when rates are missing; requests without usage cannot be priced."
 
-func (r *LocalRuntime) recordBudget(sess *session.Session, a *agent.Agent, usage *chat.Usage, cost *float64, active time.Duration, events EventSink) {
-	r.recordBudgetSpend(sess, a, usage, cost, active, events, false)
+func (r *LocalRuntime) recordBudget(ctx context.Context, sess *session.Session, a *agent.Agent, usage *chat.Usage, cost *float64, active time.Duration, events EventSink) {
+	r.recordBudgetSpend(ctx, sess, a, usage, cost, active, events, false)
 }
 
 func budgetUsage(usage *chat.Usage, attempts []chat.UsageAttempt) *chat.Usage {
@@ -431,8 +704,8 @@ func budgetUsage(usage *chat.Usage, attempts []chat.UsageAttempt) *chat.Usage {
 	return total
 }
 
-func (r *LocalRuntime) recordBudgetSpend(sess *session.Session, a *agent.Agent, usage *chat.Usage, cost *float64, active time.Duration, events EventSink, unknown bool) {
-	s := r.currentBudget()
+func (r *LocalRuntime) recordBudgetSpend(ctx context.Context, sess *session.Session, a *agent.Agent, usage *chat.Usage, cost *float64, active time.Duration, events EventSink, unknown bool) {
+	s := r.budgetFor(ctx)
 	if s == nil {
 		return
 	}

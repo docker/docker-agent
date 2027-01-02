@@ -107,6 +107,9 @@ func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, 
 
 	rec := r.newRunRecord(sess, resume)
 	ctx = withRunRecord(ctx, rec)
+	if durableModelRecoveryEnabled && rec != nil {
+		ctx = withRunBudget(ctx, r.root(), rec.budget, rec.liveBudget)
+	}
 	if resume != nil {
 		ctx = withConfiguredModelAgents(ctx, resume.configuredModelAgents)
 	} else if !sess.IsSubSession() || r.delegation.isolatedWorktree || r.team != r.root().team {
@@ -138,6 +141,8 @@ func (sr *streamRun) teardown(ctx context.Context, crash any) {
 		if err := sr.rec.settle(ctx); err != nil {
 			sr.streamReason = sr.r.stopUnrecorded(ctx, sr.sess, sr.r.resolveSessionAgent(sr.sess), err, sr.sink)
 		}
+	} else {
+		sr.rec.releaseBudget(true)
 	}
 	spanReason := sr.streamReason
 	if crash != nil {
@@ -280,9 +285,9 @@ func (sr *streamRun) emitTeamInfo(ctx context.Context) func() {
 	return func() { <-done }
 }
 
-func (sr *streamRun) emitInitialBudget() {
+func (sr *streamRun) emitInitialBudget(ctx context.Context) {
 	// Surface the run budget from the first frame, before any model call.
-	if b := sr.r.currentBudget(); b != nil {
+	if b := sr.r.budgetFor(ctx); b != nil {
 		sr.sink.Emit(BudgetUsage(sr.sess.ID, sr.agent.Name(), b.snapshot()))
 	}
 }

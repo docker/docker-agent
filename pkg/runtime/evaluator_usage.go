@@ -43,7 +43,7 @@ func (e *accountedEvaluator) Evaluate(ctx context.Context, state any) (*evaluato
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if breach := accounting.r.currentBudget().exceededFor(accounting.a.Name()); breach != nil {
+	if breach := accounting.r.budgetFor(ctx).exceededFor(accounting.a.Name()); breach != nil {
 		return nil, &evaluator.TerminalError{Err: errors.New(breach.Message())}
 	}
 
@@ -73,7 +73,7 @@ func (e *accountedEvaluator) Evaluate(ctx context.Context, state any) (*evaluato
 	if invalid {
 		return nil, &evaluator.TerminalError{Err: errors.New("evaluator reported invalid accounting")}
 	}
-	if breach := accounting.r.currentBudget().exceededFor(accounting.a.Name()); breach != nil {
+	if breach := accounting.r.budgetFor(ctx).exceededFor(accounting.a.Name()); breach != nil {
 		return nil, &evaluator.TerminalError{Err: errors.New(breach.Message())}
 	}
 	return result, err
@@ -126,7 +126,7 @@ func (ac *evaluatorAccounting) record(ctx context.Context, name string, record e
 		}
 		ac.r.telemetry.RecordTokenUsage(ctx, record.Model, evaluation.Usage.InputTokens, evaluation.Usage.OutputTokens, cost)
 	}
-	ac.r.recordBudgetSpend(ac.sess, ac.a, evaluation.Usage, evaluation.Cost, elapsed, ac.events, evaluation.Cost == nil)
+	ac.r.recordBudgetSpend(ctx, ac.sess, ac.a, evaluation.Usage, evaluation.Cost, elapsed, ac.events, evaluation.Cost == nil)
 	if evaluation.Cost == nil {
 		ac.events.Emit(Warning(fmt.Sprintf("Evaluator %q spend is unknown; session cost is incomplete. Configure evaluator cost rates when pricing is missing; requests without reported usage cannot be priced.", name), ac.a.Name()))
 	}
