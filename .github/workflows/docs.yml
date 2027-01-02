@@ -185,6 +185,6 @@ jobs:
   # this commit and runs htmltest on the output. A no-op until docker/docs
   # imports github.com/docker/docker-agent (issue #3371, Phase 2.1).
   upstream:
-    uses: docker/docs/.github/workflows/validate-upstream.yml@093ee5b6fdaa0b986c53d67fcd24ba254d6459cb # main
+    uses: docker/docs/.github/workflows/validate-upstream.yml@5103ce13ce3cd0bf242f0bc278d2fe2f50e21e60 # main
     with:
       module-name: docker/docker-agent

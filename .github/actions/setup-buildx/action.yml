@@ -58,7 +58,7 @@ runs:
         fi
 
     - id: oidc
-      uses: docker/oidc-action@96ba694c64860c7209bcd1ede7d698c71564ef78 # v1.2.0
+      uses: docker/oidc-action@b558a6ee632f6df6324bd0dc3bbbfc0769acc639 # v1.4.0
       with:
         connection-id: ${{ inputs.connection-id }}
         expires-in: 3600
