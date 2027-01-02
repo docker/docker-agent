@@ -23,7 +23,7 @@ const (
 	settingsWidthPercent  = 95
 	settingsMinWidth      = 60
 	settingsMaxWidth      = 128
-	settingsMaxHeight     = 34
+	settingsMaxHeight     = 35
 	settingsControlsWidth = 72
 	settingsPreviewGap    = 3
 	previewMaxWidth       = 44
@@ -71,6 +71,7 @@ const (
 	rowHideSingleTab
 	rowTopMargin
 	rowStickyUserMessage
+	rowShowLinkURLs
 	appearanceRowCount
 )
 
@@ -398,6 +399,8 @@ func (d *settingsDialog) changeValue(delta int) tea.Cmd {
 			d.current.HideToolResults = !d.current.HideToolResults
 		case rowStickyUserMessage:
 			d.current.StickyUserMessage = !d.current.StickyUserMessage
+		case rowShowLinkURLs:
+			d.current.ShowLinkURLs = !d.current.ShowLinkURLs
 		case rowRenderImages:
 			d.current.RenderImages = !d.current.RenderImages
 		case rowShowBanner:
@@ -698,6 +701,7 @@ func (d *settingsDialog) renderAppearanceTab(content *settingsContent, width int
 	toggle(rowHideSingleTab, "Hide tabs when only one session is open", d.current.HideSingleTab)
 	toggle(rowTopMargin, "Show top margin", d.current.TopMargin)
 	toggle(rowStickyUserMessage, "Pin user message", d.current.StickyUserMessage)
+	toggle(rowShowLinkURLs, "Show link URLs", d.current.ShowLinkURLs)
 }
 
 func (d *settingsDialog) renderPreview() string {

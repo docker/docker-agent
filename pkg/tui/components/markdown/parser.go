@@ -21,6 +21,8 @@ type parser struct {
 	lineIdx      int
 	codeBlocks   []CodeBlock
 	hideCopyIcon bool
+	workingDir   string
+	showLinkURLs bool
 
 	// inlineSGR is the input's own styling while rendering inline text.
 	inlineSGR sgrState
@@ -38,6 +40,8 @@ func (p *parser) reset(input string, width int) {
 	p.lineIdx = 0
 	p.codeBlocks = p.codeBlocks[:0]
 	p.hideCopyIcon = false
+	p.workingDir = ""
+	p.showLinkURLs = false
 	p.out.Reset()
 	p.out.Grow(len(input) * 2) // Pre-allocate for styled output
 }
@@ -1171,21 +1175,37 @@ func (p *parser) renderInlineWithStyleTo(out *strings.Builder, text string, rest
 			if closeBracket != -1 && i+closeBracket+1 < n && text[i+closeBracket+1] == '(' {
 				linkText := text[i+1 : i+closeBracket]
 				rest := text[i+closeBracket+2:]
-				closeParen := strings.Index(rest, ")")
+				closeParen := findClosingParen(rest)
 				if closeParen != -1 {
 					url := rest[:closeParen]
-					if linkText != url {
-						// Emit OSC 8 hyperlink wrapping styled link text
-						writeHyperlinkStart(out, url)
-						p.inlineSGR.renderStyled(out, p.styles.ansiLinkText, linkText)
+					cleanTarget := stripEscapes(url, false)
+					cleanText := stripEscapes(linkText, false)
+					resolved := resolveLinkTarget(cleanTarget, p.workingDir)
+					if resolved.clickable {
+						writeHyperlinkStart(out, resolved.uri)
+						if cleanText != cleanTarget {
+							p.inlineSGR.renderStyled(out, p.styles.ansiLinkText, linkText)
+						} else {
+							p.inlineSGR.renderStyled(out, p.styles.ansiLink, linkText)
+						}
 						writeHyperlinkEnd(out)
 						width += textWidth(linkText)
+						if p.showLinkURLs && cleanText != cleanTarget {
+							p.inlineSGR.renderStyled(out, restoreStyle, " (")
+							writeHyperlinkStart(out, resolved.uri)
+							p.inlineSGR.renderStyled(out, p.styles.ansiLink, cleanTarget)
+							writeHyperlinkEnd(out)
+							p.inlineSGR.renderStyled(out, restoreStyle, ")")
+							width += textWidth(" (" + cleanTarget + ")")
+						}
 					} else {
-						// URL is the same as the text — emit clickable link with URL as text
-						writeHyperlinkStart(out, url)
-						p.inlineSGR.renderStyled(out, p.styles.ansiLink, linkText)
-						writeHyperlinkEnd(out)
+						p.inlineSGR.renderStyled(out, restoreStyle, linkText)
 						width += textWidth(linkText)
+						if cleanTarget != "" && cleanText != cleanTarget {
+							suffix := " (" + cleanTarget + ")"
+							p.inlineSGR.renderStyled(out, restoreStyle, suffix)
+							width += textWidth(suffix)
+						}
 					}
 					i = i + closeBracket + 2 + closeParen + 1
 					continue

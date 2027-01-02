@@ -429,3 +429,15 @@ func TestBannerOptionsSetPreferences(t *testing.T) {
 	assert.True(t, m.prefs.startupBannerAnimation)
 	assert.True(t, m.prefs.bannerSnow)
 }
+
+func TestSavePreferences_ShowLinkURLsRoundTrip(t *testing.T) {
+	setupSettingsConfigTest(t)
+
+	require.NoError(t, savePreferences(messages.Preferences{ShowLinkURLs: true}))
+	assert.True(t, userconfig.Get().GetShowLinkURLs())
+	assert.True(t, uiPreferencesFromConfig(userconfig.Get()).showLinkURLs)
+
+	require.NoError(t, savePreferences(messages.Preferences{ShowLinkURLs: false}))
+	assert.False(t, userconfig.Get().GetShowLinkURLs())
+	assert.False(t, uiPreferencesFromConfig(userconfig.Get()).showLinkURLs)
+}

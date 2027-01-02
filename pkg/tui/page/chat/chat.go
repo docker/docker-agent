@@ -71,6 +71,9 @@ type Page interface {
 	// SetShowBanner controls whether the ASCII-art startup banner is drawn
 	// on an empty conversation.
 	SetShowBanner(show bool)
+	// SetShowLinkURLs controls whether Markdown link targets are printed next
+	// to clickable links in the transcript.
+	SetShowLinkURLs(enabled bool)
 	// SetCompactWorkLog groups agent activity into compact Work blocks.
 	SetCompactWorkLog(enabled bool) tea.Cmd
 	// SetVisibleReplies sets how many prose answers per exchange stay visible.
@@ -184,6 +187,10 @@ func defaultKeyMap() KeyMap {
 func New(ar *animation.Runtime, ctx context.Context, a *app.App, sessionState *service.SessionState, opts ...PageOption) Page {
 	pageCtx, cancel := context.WithCancel(ctx)
 	registry := tooldefaults.NewRegistry()
+	var workingDir string
+	if a != nil && a.Session() != nil {
+		workingDir = a.Session().WorkingDir
+	}
 	p := &chatPage{
 		toolRenderers: registry,
 		ar:            ar,
@@ -191,7 +198,7 @@ func New(ar *animation.Runtime, ctx context.Context, a *app.App, sessionState *s
 		ctx:           func() context.Context { return context.WithoutCancel(ctx) },
 		inputScope:    newInputScope(context.WithoutCancel(ctx), a),
 		sidebar:       sidebar.New(ar, pageCtx, sessionState),
-		messages:      messages.New(ar, sessionState, messages.WithToolRenderers(registry)),
+		messages:      messages.New(ar, sessionState, messages.WithToolRenderers(registry), messages.WithWorkingDir(workingDir)),
 		app:           a,
 		keyMap:        defaultKeyMap(),
 		commandParser: commands.NewParser(),
@@ -261,6 +268,14 @@ func WithBannerSnow(enabled bool) PageOption {
 func WithShowBanner(show bool) PageOption {
 	return func(p *chatPage) {
 		p.banner.hidden = !show
+	}
+}
+
+// WithShowLinkURLs controls whether Markdown link targets are printed next to
+// clickable links in the transcript.
+func WithShowLinkURLs(enabled bool) PageOption {
+	return func(p *chatPage) {
+		p.messages.SetShowLinkURLs(enabled)
 	}
 }
 
@@ -616,6 +631,10 @@ func (p *chatPage) SetInterruptMode(mode msgtypes.InterruptMode) {
 
 func (p *chatPage) SetShowBanner(show bool) {
 	p.banner.setShow(show)
+}
+
+func (p *chatPage) SetShowLinkURLs(enabled bool) {
+	p.messages.SetShowLinkURLs(enabled)
 }
 
 // SetCompactWorkLog groups this tab's agent activity into Work blocks, or restores

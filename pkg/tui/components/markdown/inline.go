@@ -77,6 +77,34 @@ func findClosingBracket(text string) int {
 	return -1
 }
 
+// findClosingParen finds the ')' that closes a Markdown link destination,
+// tracking balanced nested parentheses (e.g. ./report(2026).md:42) and
+// skipping backslash escapes and ANSI sequences.
+func findClosingParen(text string) int {
+	depth := 0
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case '\x1b':
+			end, _ := scanAnsiSequence(text, i)
+			i = end - 1
+		case '\\':
+			if i+1 < len(text) {
+				i++
+			}
+		case '\n', '\r':
+			return -1
+		case '(':
+			depth++
+		case ')':
+			if depth == 0 {
+				return i
+			}
+			depth--
+		}
+	}
+	return -1
+}
+
 // indexOutsideEscapes finds the first byte of chars outside ANSI escape
 // sequences.
 func indexOutsideEscapes(text, chars string) int {

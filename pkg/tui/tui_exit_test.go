@@ -77,6 +77,7 @@ func (m *mockChatPage) SetVisibleReplies(policy messages.VisibleReplies) {}
 func (m *mockChatPage) SetShowBanner(show bool) {
 	m.showBanner = show
 }
+func (m *mockChatPage) SetShowLinkURLs(bool)                            {}
 func (m *mockChatPage) SetRoutingID(string)                             {}
 func (m *mockChatPage) UpdateEffects(tea.Msg) (chat.Page, chat.Effects) { return m, chat.Effects{} }
 func (m *mockChatPage) ActiveContextUsage() (int64, int64, bool)        { return 0, 0, false }

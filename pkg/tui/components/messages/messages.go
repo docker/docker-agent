@@ -55,6 +55,9 @@ type Model interface {
 	SetWorkStatus(active bool, elapsed time.Duration) tea.Cmd
 	// SetVisibleReplies sets how many prose answers per exchange stay visible.
 	SetVisibleReplies(policy messages.VisibleReplies) tea.Cmd
+	// SetShowLinkURLs controls whether Markdown link targets are printed next
+	// to clickable links.
+	SetShowLinkURLs(enabled bool)
 	layout.Model
 	layout.Sizeable
 	layout.Focusable
@@ -215,9 +218,38 @@ type model struct {
 
 	// Hovered URL for underline-on-hover effect (nil = no URL hovered)
 	hoveredURL *hoveredURL
+
+	workingDir   string
+	showLinkURLs bool
 }
 
 type Option func(*model)
+
+// WithWorkingDir sets the base directory used to resolve relative Markdown file links.
+func WithWorkingDir(dir string) Option {
+	return func(m *model) { m.workingDir = dir }
+}
+
+// WithShowLinkURLs controls whether Markdown link targets are printed next to
+// clickable links.
+func WithShowLinkURLs(show bool) Option {
+	return func(m *model) { m.showLinkURLs = show }
+}
+
+// SetShowLinkURLs updates whether Markdown link targets are printed next to
+// clickable links and re-renders existing messages when the value changes.
+func (m *model) SetShowLinkURLs(enabled bool) {
+	if m.showLinkURLs == enabled {
+		return
+	}
+	m.showLinkURLs = enabled
+	for _, v := range m.views {
+		if s, ok := v.(interface{ SetShowLinkURLs(enabled bool) }); ok {
+			s.SetShowLinkURLs(enabled)
+		}
+	}
+	m.invalidateAllItems()
+}
 
 // SetMarkdownDisplay must be called before adding messages.
 func (m *model) SetMarkdownDisplay(display *markdowntransform.Display) {

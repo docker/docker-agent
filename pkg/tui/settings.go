@@ -21,6 +21,7 @@ type uiPreferences struct {
 	sendMode               messages.SendMode
 	interruptMode          messages.InterruptMode
 	showBanner             bool
+	showLinkURLs           bool
 	startupBannerAnimation bool
 	bannerSnow             bool
 	compactWorkLog         bool
@@ -33,6 +34,7 @@ func uiPreferencesFromConfig(s *userconfig.Settings) uiPreferences {
 		sendMode:       messages.ParseSendMode(s.GetBusySendMode()),
 		interruptMode:  messages.ParseInterruptMode(s.GetInterruptConfirmation()),
 		showBanner:     s.GetShowBanner(),
+		showLinkURLs:   s.GetShowLinkURLs(),
 		compactWorkLog: s.GetCompactWorkLog(),
 		visibleReplies: messages.ParseVisibleReplies(s.GetVisibleReplies()),
 	}
@@ -55,6 +57,7 @@ func (m *appModel) handleOpenSettingsDialog() (tea.Model, tea.Cmd) {
 		RenderImages:                  settings.GetRenderImages(),
 		ShowBanner:                    settings.GetShowBanner(),
 		HideSingleTab:                 settings.GetHideSingleTab(),
+		ShowLinkURLs:                  settings.GetShowLinkURLs(),
 		TopMargin:                     m.layout.showTopMargin,
 		FadeScrollEdges:               settings.GetFadeScrollEdges(),
 		YOLO:                          settings.YOLO,
@@ -95,6 +98,7 @@ func (m *appModel) handleApplySettings(msg messages.ApplySettingsMsg) (tea.Model
 	m.prefs.sendMode = messages.ParseSendMode(string(preferences.SendMode))
 	m.prefs.interruptMode = messages.ParseInterruptMode(string(preferences.InterruptConfirmation))
 	m.prefs.showBanner = preferences.ShowBanner
+	m.prefs.showLinkURLs = preferences.ShowLinkURLs
 	scrollview.SetEdgeFadeEnabled(preferences.FadeScrollEdges)
 	messagecomponents.SetStickyUserMessageEnabled(preferences.StickyUserMessage)
 	m.prefs.compactWorkLog = preferences.CompactWorkLog
@@ -107,6 +111,7 @@ func (m *appModel) handleApplySettings(msg messages.ApplySettingsMsg) (tea.Model
 		page.SetSendMode(m.prefs.sendMode)
 		page.SetInterruptMode(m.prefs.interruptMode)
 		page.SetShowBanner(m.prefs.showBanner)
+		page.SetShowLinkURLs(m.prefs.showLinkURLs)
 		cmd = tea.Batch(cmd, page.SetCompactWorkLog(m.prefs.compactWorkLog))
 	}
 	if m.activeTab.sessionState.SplitDiffView() != preferences.SplitDiffView {
@@ -227,6 +232,7 @@ func savePreferences(p messages.Preferences) error {
 		s.RenderImages = boolPreference(p.RenderImages, true)
 		s.ShowBanner = boolPreference(p.ShowBanner, true)
 		s.HideSingleTab = p.HideSingleTab
+		s.ShowLinkURLs = p.ShowLinkURLs
 		s.TopMargin = p.TopMargin
 		s.FadeScrollEdges = boolPreference(p.FadeScrollEdges, true)
 		s.YOLO = p.YOLO
@@ -293,6 +299,7 @@ func saveSettingsToUserConfig(layout messages.LayoutSettings, mode messages.Send
 		StickyUserMessage: settings.GetStickyUserMessage(),
 		RenderImages:      settings.GetRenderImages(), ShowBanner: settings.GetShowBanner(),
 		HideSingleTab:   settings.GetHideSingleTab(),
+		ShowLinkURLs:    settings.GetShowLinkURLs(),
 		TopMargin:       settings.GetTopMargin(),
 		CompactWorkLog:  settings.GetCompactWorkLog(),
 		VisibleReplies:  messages.ParseVisibleReplies(settings.GetVisibleReplies()),

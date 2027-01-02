@@ -21,6 +21,12 @@ type FastRenderer struct {
 
 	// allowSGR keeps embedded SGR styling; untrusted text never carries it.
 	allowSGR bool
+
+	// workingDir is the base directory used to resolve relative local file links.
+	workingDir string
+
+	// showLinkURLs prints link targets next to clickable Markdown links.
+	showLinkURLs bool
 }
 
 // NewFastRenderer creates a new fast markdown renderer with the given width.
@@ -39,6 +45,20 @@ func (r *FastRenderer) HideCopyIcon() *FastRenderer {
 // transformer output. Other escape sequences are always removed.
 func (r *FastRenderer) AllowSGR() *FastRenderer {
 	r.allowSGR = true
+	return r
+}
+
+// WithWorkingDir sets the base directory used to resolve relative file links
+// into file:// OSC 8 hyperlinks and returns the renderer for chaining.
+func (r *FastRenderer) WithWorkingDir(dir string) *FastRenderer {
+	r.workingDir = dir
+	return r
+}
+
+// WithShowLinkURLs controls whether link targets are printed next to clickable
+// Markdown links and returns the renderer for chaining.
+func (r *FastRenderer) WithShowLinkURLs(show bool) *FastRenderer {
+	r.showLinkURLs = show
 	return r
 }
 
@@ -81,6 +101,8 @@ func (r *FastRenderer) RenderWithCodeBlocks(input string) (string, []CodeBlock, 
 	p := parserPool.Get().(*parser)
 	p.reset(input, r.width)
 	p.hideCopyIcon = r.hideCopyIcon
+	p.workingDir = r.workingDir
+	p.showLinkURLs = r.showLinkURLs
 	result := p.parse()
 	var blocks []CodeBlock
 	if len(p.codeBlocks) > 0 {
@@ -108,6 +130,8 @@ func (r *FastRenderer) RenderWithSourceCodeBlocks(input string) (string, []CodeB
 	p := parserPool.Get().(*parser)
 	p.reset(input, r.width)
 	p.hideCopyIcon = r.hideCopyIcon
+	p.workingDir = r.workingDir
+	p.showLinkURLs = r.showLinkURLs
 	rawOutput := finalizeOutput(p.parse(), r.width)
 	rawBlocks := slices.Clone(p.codeBlocks)
 	parserPool.Put(p)
@@ -118,6 +142,8 @@ func (r *FastRenderer) RenderWithSourceCodeBlocks(input string) (string, []CodeB
 		p = parserPool.Get().(*parser)
 		p.reset(strings.ReplaceAll(input, "\r\n", "\n"), r.width)
 		p.hideCopyIcon = r.hideCopyIcon
+		p.workingDir = r.workingDir
+		p.showLinkURLs = r.showLinkURLs
 		rawOutput = finalizeOutput(p.parse(), r.width)
 		normalizedBlocks = slices.Clone(p.codeBlocks)
 		parserPool.Put(p)
