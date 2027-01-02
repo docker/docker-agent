@@ -1,11 +1,11 @@
 package latest
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
 	"regexp"
 	"slices"
@@ -327,6 +327,7 @@ func (r *RAGToolset) UnmarshalYAML(unmarshal func(any) error) error {
 type Agents []AgentConfig
 
 func (c *Agents) UnmarshalYAML(unmarshal func(any) error) error {
+	node := captureYAMLNode(unmarshal)
 	var items yaml.MapSlice
 	if err := unmarshal(&items); err != nil {
 		return err
@@ -338,6 +339,12 @@ func (c *Agents) UnmarshalYAML(unmarshal func(any) error) error {
 		if !ok {
 			return errors.New("agent name must be a string")
 		}
+
+		agentFields, err := preserveEmbeddingStrategyIntegers(item.Value, explicitYAMLValue(node, name))
+		if err != nil {
+			return fmt.Errorf("agent %s: %w", name, err)
+		}
+		item.Value = agentFields
 
 		if err := joinInstructionList(item.Value); err != nil {
 			return fmt.Errorf("agent %s: %w", name, err)
@@ -2286,10 +2293,27 @@ type RAGStrategyConfig struct {
 // This allows strategies to have flexible, strategy-specific configuration parameters
 // without requiring changes to the core config schema
 func (s *RAGStrategyConfig) UnmarshalYAML(unmarshal func(any) error) error {
+	node := captureYAMLNode(unmarshal)
 	// First unmarshal into a map to capture everything
 	var raw map[string]any
 	if err := unmarshal(&raw); err != nil {
 		return err
+	}
+
+	strategyType := s.Type
+	if t, ok := raw["type"].(string); ok {
+		strategyType = t
+	}
+	if (RAGStrategyConfig{Type: strategyType}).isEmbeddingStrategy() {
+		for _, name := range embeddingPositiveIntParams {
+			if value, ok := raw[name]; ok {
+				n, err := normalizeEmbeddingYAMLValue(name, explicitYAMLValue(node, name), value)
+				if err != nil {
+					return err
+				}
+				raw[name] = n
+			}
+		}
 	}
 
 	// Extract known fields
@@ -2334,6 +2358,9 @@ func (s *RAGStrategyConfig) UnmarshalYAML(unmarshal func(any) error) error {
 
 	// Everything else goes into Params for strategy-specific configuration
 	s.Params = raw
+	if s.isEmbeddingStrategy() {
+		return s.ValidateEmbeddingParams()
+	}
 
 	return nil
 }
@@ -2354,9 +2381,27 @@ func (s RAGStrategyConfig) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON implements custom unmarshaling to capture all extra fields into Params
 // This ensures JSON and YAML have the same flattened format for consistency
 func (s *RAGStrategyConfig) UnmarshalJSON(data []byte) error {
-	// First unmarshal into a map to capture everything
+	var tokens map[string]json.RawMessage
+	if err := json.Unmarshal(data, &tokens); err != nil {
+		return err
+	}
+	// Determine the strategy from the same final, case-sensitive "type" entry
+	// used below, before decoding its numeric parameters as float64.
+	strategyType := s.Type
+	if token := tokens["type"]; len(token) > 0 && token[0] == '"' {
+		if err := json.Unmarshal(token, &strategyType); err != nil {
+			return err
+		}
+	}
+
 	var raw map[string]any
-	if err := json.Unmarshal(data, &raw); err != nil {
+	if (RAGStrategyConfig{Type: strategyType}).isEmbeddingStrategy() {
+		var err error
+		raw, err = unmarshalEmbeddingStrategyJSON(data, tokens)
+		if err != nil {
+			return err
+		}
+	} else if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
 
@@ -2395,14 +2440,10 @@ func (s *RAGStrategyConfig) UnmarshalJSON(data []byte) error {
 		delete(raw, "chunking")
 	}
 
-	if _, ok := raw["limit"]; ok {
+	if limit, ok := tokens["limit"]; ok {
 		// Read the limit from its token, as a float64 rounds large numbers
 		// and some fractions.
-		var tokens map[string]json.RawMessage
-		if err := json.Unmarshal(data, &tokens); err != nil {
-			return err
-		}
-		n, err := parseRAGStrategyLimit(tokens["limit"])
+		n, err := parseRAGStrategyLimit(limit)
 		if err != nil {
 			return err
 		}
@@ -2412,8 +2453,109 @@ func (s *RAGStrategyConfig) UnmarshalJSON(data []byte) error {
 
 	// Everything else goes into Params for strategy-specific configuration
 	s.Params = raw
+	if s.isEmbeddingStrategy() {
+		return s.ValidateEmbeddingParams()
+	}
 
 	return nil
+}
+
+// unmarshalEmbeddingStrategyJSON decodes ordinary fields as before, but
+// defers the three integer options until their final raw tokens are known.
+func unmarshalEmbeddingStrategyJSON(data []byte, tokens map[string]json.RawMessage) (map[string]any, error) {
+	if tokens == nil {
+		return nil, nil
+	}
+	raw := make(map[string]any, len(tokens))
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if _, err := decoder.Token(); err != nil { // opening object
+		return nil, err
+	}
+	for decoder.More() {
+		key, err := decoder.Token()
+		if err != nil {
+			return nil, err
+		}
+		name := key.(string) // a validated JSON object's keys are strings
+		if slices.Contains(embeddingPositiveIntParams[:], name) {
+			var ignored json.RawMessage
+			if err := decoder.Decode(&ignored); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		// Decode every ordinary occurrence, including overwritten keys, just
+		// as json.Unmarshal into map[string]any does.
+		var value any
+		if err := decoder.Decode(&value); err != nil {
+			return nil, err
+		}
+		raw[name] = value
+	}
+
+	for _, name := range embeddingPositiveIntParams {
+		token, ok := tokens[name]
+		if !ok {
+			continue
+		}
+		if token[0] != '-' && (token[0] < '0' || token[0] > '9') {
+			var value any
+			if err := json.Unmarshal(token, &value); err != nil {
+				return nil, err
+			}
+			raw[name] = value // nil and non-numeric values are handled by ValidateEmbeddingParams
+			continue
+		}
+		n, ok := parsePositiveDecimalInt(string(token))
+		if !ok {
+			return nil, fmt.Errorf("%s must be an integer of at least 1 and at most %d, got %s", name, math.MaxInt, token)
+		}
+		// Beyond 2^53, even an exact float64 may serialize to a different integer.
+		if int64(n) > 1<<53 {
+			raw[name] = n
+		} else {
+			raw[name] = float64(n)
+		}
+	}
+	return raw, nil
+}
+
+// parsePositiveDecimalInt reads a syntax-validated decimal number exactly,
+// with YAML-specific separators and a leading plus already normalized.
+func parsePositiveDecimalInt(number string) (int, bool) {
+	if strings.HasPrefix(number, "-") || strings.HasPrefix(number, "+") {
+		return 0, false
+	}
+	exponent := 0
+	if i := strings.IndexAny(number, "eE"); i >= 0 {
+		var err error
+		exponent, err = strconv.Atoi(number[i+1:])
+		if err != nil {
+			return 0, false
+		}
+		number = number[:i]
+	}
+	whole, fraction, _ := strings.Cut(number, ".")
+	digits := strings.TrimLeft(whole+fraction, "0")
+	if digits == "" || exponent <= len(fraction)-len(digits) {
+		return 0, false
+	}
+	shift := exponent - len(fraction)
+	if shift < 0 {
+		end := len(digits) + shift
+		if strings.Trim(digits[end:], "0") != "" {
+			return 0, false
+		}
+		digits = digits[:end]
+	} else {
+		// The result cannot have more than 19 decimal digits on any platform.
+		if shift > 19-len(digits) {
+			return 0, false
+		}
+		digits += strings.Repeat("0", shift)
+	}
+	n, err := strconv.ParseInt(digits, 10, strconv.IntSize)
+	return int(n), err == nil && n > 0
 }
 
 // buildFlattenedMap creates a flattened map representation for marshaling
@@ -2440,7 +2582,9 @@ func (s RAGStrategyConfig) buildFlattenedMap() map[string]any {
 	}
 
 	// Flatten Params into the same level
-	maps.Copy(result, s.Params)
+	for name, value := range s.Params {
+		result[name] = types.CanonicalRAGEmbeddingInteger(s.Type, name, value)
+	}
 
 	return result
 }

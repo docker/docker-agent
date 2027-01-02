@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -386,4 +387,46 @@ func TestDocumentsRejectStrategiesThatCannotIndexThem(t *testing.T) {
 	t.Parallel()
 	_, err := newDocumentStrategy(strategy.Config{Name: "static", Strategy: &staticStrategy{}}, "/", testDocuments)
 	require.EqualError(t, err, "strategy static cannot index supplied documents")
+}
+
+// The Go SDK can construct configurations directly, without a YAML/JSON load.
+func TestNewManager_EmbeddingPositiveIntegers(t *testing.T) {
+	t.Parallel()
+	for _, strategyType := range []string{"chunked-embeddings", "semantic-embeddings"} {
+		for _, field := range []string{"embedding_batch_size", "max_embedding_concurrency", "max_indexing_concurrency"} {
+			for _, tc := range []struct {
+				name  string
+				value any
+				bad   bool
+			}{
+				{"omitted", nil, false}, {"one", 1, false}, {"whole float", float64(1), false}, {"zero", 0, true}, {"negative", -1, true}, {"fraction", 0.5, true}, {"overflow", uint64(math.MaxUint64), true},
+			} {
+				t.Run(fmt.Sprintf("%s/%s/%s", strategyType, field, tc.name), func(t *testing.T) {
+					t.Parallel()
+					model := &keywordModel{}
+					registry := provider.NewRegistry(map[string]provider.Factory{"mock": func(context.Context, *latest.ModelConfig, environment.Provider, ...options.Opt) (provider.Provider, error) {
+						return model, nil
+					}})
+					runConfig := &config.RuntimeConfig{EnvProviderOverride: environment.NewMapEnvProvider(nil), ModelsDevStoreOverride: modelsdev.NewDatabaseStore(&modelsdev.Database{}), ProviderRegistry: registry}
+					var cfg latest.RAGConfig
+					source := fmt.Sprintf("docs: [pets]\nstrategies:\n  - type: %s\n    database: %s\n    embedding_model: mock/keyword\n    chat_model: mock/keyword\n    vector_dimensions: 3\n", strategyType, filepath.ToSlash(filepath.Join(t.TempDir(), "test.db")))
+					require.NoError(t, yaml.Unmarshal([]byte(source), &cfg))
+					if tc.value != nil {
+						cfg.Strategies[0].Params[field] = tc.value
+					}
+					mgr, err := NewManager(t.Context(), "pets", &cfg, ManagersBuildConfig{ParentDir: "/", Env: runConfig.EnvProvider(), RuntimeConfig: runConfig, Documents: testDocuments})
+					if mgr != nil {
+						t.Cleanup(func() { require.NoError(t, mgr.Close()) })
+					}
+					if tc.bad {
+						require.ErrorContains(t, err, field)
+						require.Nil(t, mgr)
+					} else {
+						require.NoError(t, err)
+						require.NotNil(t, mgr)
+					}
+				})
+			}
+		}
+	}
 }
