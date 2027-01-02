@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -625,6 +626,19 @@ func TestSanitizeToolName(t *testing.T) {
 		{"with dashes", "get-pet-by-id", "get_pet_by_id"},
 		{"with dots", "api.v1.getPet", "api_v1_getPet"},
 		{"leading slash", "/api/pets", "api_pets"},
+		{"existing underscores preserved", "pokemon_retrieve", "pokemon_retrieve"},
+		{"with spaces", "Get user by ID", "Get_user_by_ID"},
+		{"with colon", "post_/v1/batches/{id}:cancel", "post_v1_batches_id_cancel"},
+		{"with dollar", "get_/users/$count", "get_users_count"},
+		{"with symbols and non-ASCII", "Users#list (v2) café", "Users_list_v2_caf"},
+		{"empty", "", ""},
+		{"only spaces", "   ", ""},
+		{"only punctuation", "...", ""},
+		{"only braces", "{}", ""},
+		{"only non-ASCII", "日本語", ""},
+		{"exceeds 64 bytes", strings.Repeat("a", 80), strings.Repeat("a", 64)},
+		{"truncation at underscore boundary", strings.Repeat("a", 63) + "_bc", strings.Repeat("a", 63)},
+		{"truncation keeps 64th byte after underscore", strings.Repeat("a", 62) + "_bc", strings.Repeat("a", 62) + "_b"},
 	}
 
 	for _, tt := range tests {
@@ -633,6 +647,189 @@ func TestSanitizeToolName(t *testing.T) {
 			assert.Equal(t, tt.want, sanitizeToolName(tt.in))
 		})
 	}
+}
+
+func TestOperationToolName_Fallbacks(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		path   string
+		method string
+		opID   string
+		want   string
+	}{
+		{"default without operationId", "/pets", http.MethodGet, "", "get_pets"},
+		{"non-ASCII operationId falls back to method_path", "/items", http.MethodGet, "日本語", "get_items"},
+		{"whitespace operationId falls back to method on root path", "/", http.MethodPost, "   ", "post"},
+		{"empty method and symbol operationId falls back to operation", "/", "", "...", "operation"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := operationToolName(tt.path, tt.method, &openAPIOperation{OperationID: tt.opID})
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestOpenAPITool_ToolNameSanitizationAndCollisions(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu       sync.Mutex
+		requests []string
+	)
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests = append(requests, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(apiServer.Close)
+
+	longUnderscoreBase := strings.Repeat("a", 61) + "_bc"
+	longPlainBase := strings.Repeat("b", 64)
+
+	spec := `{
+		"openapi": "3.0.0",
+		"info": { "title": "Sanitization Test", "version": "1.0.0" },
+		"servers": [{"url": "` + apiServer.URL + `"}],
+		"paths": {
+			"/users/profile": {
+				"get": {
+					"operationId": "Get user by ID",
+					"responses": { "200": { "description": "ok" } }
+				}
+			},
+			"/v1/batches/{id}:cancel": {
+				"post": {
+					"parameters": [
+						{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+					],
+					"responses": { "200": { "description": "ok" } }
+				}
+			},
+			"/users/$count": {
+				"get": {
+					"responses": { "200": { "description": "ok" } }
+				}
+			},
+			"/items": {
+				"get": {
+					"operationId": "日本語",
+					"responses": { "200": { "description": "ok" } }
+				}
+			},
+			"/": {
+				"post": {
+					"operationId": "   ",
+					"responses": { "200": { "description": "ok" } }
+				}
+			},
+			"/long/one": {
+				"get": {
+					"operationId": "` + longUnderscoreBase + `def",
+					"responses": { "200": { "description": "ok" } }
+				}
+			},
+			"/long/two": {
+				"get": {
+					"operationId": "` + longUnderscoreBase + `xyz",
+					"responses": { "200": { "description": "ok" } }
+				}
+			},
+			"/long/three": {
+				"get": {
+					"operationId": "` + longPlainBase + `one",
+					"responses": { "200": { "description": "ok" } }
+				}
+			},
+			"/long/four": {
+				"get": {
+					"operationId": "` + longPlainBase + `two",
+					"responses": { "200": { "description": "ok" } }
+				}
+			},
+			"/v1/users:list": {
+				"get": {
+					"responses": { "200": { "description": "ok" } }
+				}
+			},
+			"/v1/users/list": {
+				"get": {
+					"responses": { "200": { "description": "ok" } }
+				}
+			},
+			"/skip/one": {
+				"get": {
+					"operationId": "get_item",
+					"responses": { "200": { "description": "ok" } }
+				}
+			},
+			"/skip/two": {
+				"get": {
+					"operationId": "get_item_2",
+					"responses": { "200": { "description": "ok" } }
+				}
+			},
+			"/skip/three": {
+				"get": {
+					"operationId": "get:item",
+					"responses": { "200": { "description": "ok" } }
+				}
+			}
+		}
+	}`
+
+	specServer := serveSpec(t, spec)
+	toolsList, err := newOpenAPIToolForTest(specServer.URL+"/openapi.json", nil).Tools(t.Context())
+	require.NoError(t, err)
+
+	expected := []struct {
+		name string
+		args string
+		req  string
+	}{
+		{"Get_user_by_ID", `{}`, "GET /users/profile"},
+		{"post_v1_batches_id_cancel", `{"id":"b1"}`, "POST /v1/batches/b1:cancel"},
+		{"get_users_count", `{}`, "GET /users/$count"},
+		{"get_items", `{}`, "GET /items"},
+		{"post", `{}`, "POST /"},
+		{longUnderscoreBase, `{}`, "GET /long/one"},
+		{strings.Repeat("a", 61) + "_2", `{}`, "GET /long/two"},
+		{longPlainBase, `{}`, "GET /long/three"},
+		{strings.Repeat("b", 62) + "_2", `{}`, "GET /long/four"},
+		{"get_v1_users_list", `{}`, "GET /v1/users:list"},
+		{"get_v1_users_list_2", `{}`, "GET /v1/users/list"},
+		{"get_item", `{}`, "GET /skip/one"},
+		{"get_item_2", `{}`, "GET /skip/two"},
+		{"get_item_3", `{}`, "GET /skip/three"},
+	}
+
+	require.Len(t, toolsList, len(expected))
+
+	validToolName := regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+	seen := make(map[string]bool, len(toolsList))
+	var wantRequests []string
+	for i, want := range expected {
+		tl := toolsList[i]
+		assert.Equal(t, want.name, tl.Name)
+		assert.Regexp(t, validToolName, tl.Name)
+		assert.NotContains(t, tl.Name, "__")
+		assert.False(t, seen[tl.Name], "duplicate tool name %q", tl.Name)
+		seen[tl.Name] = true
+
+		res := callTool(t, tl, want.args)
+		assert.False(t, res.IsError)
+		wantRequests = append(wantRequests, want.req)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, wantRequests, requests)
 }
 
 func TestOpenAPITool_EnumAndDefaultTypes(t *testing.T) {

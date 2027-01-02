@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -205,10 +206,13 @@ func (t *ToolSet) buildTools(spec *openAPIDocument) ([]tools.Tool, error) {
 		return nil, err
 	}
 
+	used := make(map[string]bool)
 	var result []tools.Tool
 	for _, pathItem := range spec.Paths {
 		for _, op := range pathItem.Operations {
-			result = append(result, t.operationToTool(baseURL, pathItem.Path, op.Method, op.Operation))
+			tool := t.operationToTool(baseURL, pathItem.Path, op.Method, op.Operation)
+			tool.Name = uniqueToolName(tool.Name, used)
+			result = append(result, tool)
 		}
 	}
 
@@ -281,11 +285,15 @@ func (t *ToolSet) operationToTool(baseURL, path, method string, op *openAPIOpera
 
 // operationToolName returns a tool name derived from the operationId or the method+path.
 func operationToolName(path, method string, op *openAPIOperation) string {
-	if op.OperationID != "" {
-		return sanitizeToolName(op.OperationID)
+	if name := sanitizeToolName(op.OperationID); name != "" {
+		return name
 	}
 
-	return sanitizeToolName(strings.ToLower(method) + "_" + path)
+	if name := sanitizeToolName(strings.ToLower(method) + "_" + path); name != "" {
+		return name
+	}
+
+	return "operation"
 }
 
 // operationDescription returns a human-readable description for the operation.
@@ -344,24 +352,60 @@ func operationSchema(op *openAPIOperation) map[string]any {
 	return schema
 }
 
-// sanitizeToolName converts a string into a valid tool name.
+const maxToolNameLen = 64
+
+// sanitizeToolName converts a string into an ASCII tool name matching
+// [a-zA-Z0-9_] and bounded to maxToolNameLen bytes.
 func sanitizeToolName(name string) string {
-	name = strings.NewReplacer(
-		"/", "_",
-		"-", "_",
-		".", "_",
-		"{", "",
-		"}", "",
-	).Replace(name)
-
-	name = strings.Trim(name, "_")
-
-	// Collapse multiple underscores.
-	for strings.Contains(name, "__") {
-		name = strings.ReplaceAll(name, "__", "_")
+	var b strings.Builder
+	b.Grow(min(len(name), maxToolNameLen))
+	pendingSep := false
+	for _, r := range name {
+		if r == '{' || r == '}' {
+			continue
+		}
+		if !isASCIIAlnum(r) {
+			if b.Len() > 0 {
+				pendingSep = true
+			}
+			continue
+		}
+		if pendingSep {
+			if b.Len() >= maxToolNameLen-1 {
+				return b.String()
+			}
+			b.WriteByte('_')
+			pendingSep = false
+		}
+		b.WriteRune(r)
+		if b.Len() >= maxToolNameLen {
+			return b.String()
+		}
 	}
+	return b.String()
+}
 
-	return name
+func isASCIIAlnum(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+}
+
+func uniqueToolName(base string, used map[string]bool) string {
+	if !used[base] {
+		used[base] = true
+		return base
+	}
+	for n := 2; ; n++ {
+		suffix := "_" + strconv.Itoa(n)
+		prefix := base
+		if maxPrefix := maxToolNameLen - len(suffix); len(prefix) > maxPrefix {
+			prefix = strings.TrimRight(prefix[:maxPrefix], "_")
+		}
+		candidate := prefix + suffix
+		if !used[candidate] {
+			used[candidate] = true
+			return candidate
+		}
+	}
 }
 
 // headerClient returns a client that sends the operator-supplied headers to
