@@ -50,6 +50,7 @@ var liveFetchProviders = map[string]bool{
 	"hips":        true,
 	"inference":   true,
 	"lunaroute":   true,
+	"martllm":     true,
 	"opencode":    true,
 	"opencode-go": true,
 }
@@ -436,6 +437,10 @@ func appendLiveModelRows(rows []modelRow, seen map[string]bool, provider string,
 type openAIModelsResponse struct {
 	Data []struct {
 		ID string `json:"id"`
+		// Available is a non-standard field some gateways (e.g. MartLLM) set to
+		// false on rows they currently refuse. A pointer so rows that omit it,
+		// as plain OpenAI-compatible endpoints do, still count as available.
+		Available *bool `json:"available,omitempty"`
 	} `json:"data"`
 }
 
@@ -504,7 +509,8 @@ func fetchModelsFromURL(ctx context.Context, url string, client *http.Client) []
 }
 
 // dispatchModelsRequest sends req via client and parses the OpenAI-style model
-// list returned. Empty IDs are skipped; duplicates are preserved (the caller
+// list returned. Empty IDs and rows explicitly marked "available": false are
+// skipped; duplicates are preserved (the caller
 // — collectModels — already deduplicates by ref). The function logs and
 // returns nil on any failure so the listing command degrades gracefully.
 func dispatchModelsRequest(ctx context.Context, req *http.Request, client *http.Client) []string {
@@ -536,7 +542,7 @@ func dispatchModelsRequest(ctx context.Context, req *http.Request, client *http.
 
 	models := make([]string, 0, len(result.Data))
 	for _, m := range result.Data {
-		if m.ID == "" {
+		if m.ID == "" || (m.Available != nil && !*m.Available) {
 			continue
 		}
 		models = append(models, m.ID)

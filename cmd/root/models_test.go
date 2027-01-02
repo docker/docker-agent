@@ -1216,3 +1216,31 @@ func TestModelsListCommand_InferenceFiltersStaleCatalogModels(t *testing.T) {
 		}
 	})
 }
+
+func TestModelsListCommand_MartLLMLiveDiscovery(t *testing.T) {
+	original, ok := catalog.Find("martllm")
+	require.True(t, ok)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, original.BaseURL, catalog.Lookup("martllm").BaseURL, "live discovery must not mutate the shared provider catalog")
+		assert.Equal(t, "/v1/models", r.URL.Path)
+		assert.Equal(t, "Bearer mart_test", r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"moonshotai/kimi-k2.6"},{"id":"deepseek/deepseek-v4-flash"},{"id":"qwen/qwen3-embedding-8b"},{"id":"arcee-ai/trinity-large-thinking","available":false},{"id":"z-ai/glm-5.3","available":true}]}`))
+	}))
+	defer server.Close()
+
+	var buf bytes.Buffer
+	cmd := newModelsCmdWithProviderLookup(
+		providerLookupWithEndpoint("martllm", server.URL+"/v1"),
+		withTestConfig(map[string]string{"MARTLLM_API_KEY": "mart_test"}),
+	)
+	cmd.SetOut(&buf)
+	cmd.SetErr(&buf)
+	cmd.SetArgs([]string{"--provider", "martllm"})
+	require.NoError(t, cmd.Execute())
+	assert.Contains(t, buf.String(), "moonshotai/kimi-k2.6")
+	assert.Equal(t, 1, strings.Count(buf.String(), "deepseek/deepseek-v4-flash"))
+	assert.NotContains(t, buf.String(), "qwen/qwen3-embedding-8b")
+	assert.NotContains(t, buf.String(), "arcee-ai/trinity-large-thinking", "rows marked available:false must not be listed")
+	assert.Contains(t, buf.String(), "z-ai/glm-5.3")
+}
