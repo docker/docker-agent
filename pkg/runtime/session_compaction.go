@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 	"uuid"
@@ -145,10 +146,23 @@ func (c *compactionCoordinator) effectiveModelID(ctx context.Context, a *agent.A
 // [Input.CompactionReason] set to the canonical reason; they may veto or
 // supply a custom summary.
 func (c *compactionCoordinator) compactWithReason(ctx context.Context, sess *session.Session, additionalPrompt, reason string, events EventSink) error {
+	return c.compact(ctx, sess, additionalPrompt, reason, events, false)
+}
+
+func (c *compactionCoordinator) compact(ctx context.Context, sess *session.Session, additionalPrompt, reason string, events EventSink, excludePendingUser bool) error {
 	if !c.acquire(sess.ID) {
 		return ErrCompactionInProgress
 	}
 	defer c.release(sess.ID)
+
+	var pending pendingUserTurn
+	if excludePendingUser {
+		pending = inspectPendingUserTurn(sess, 0)
+		if !pending.hasPriorHistory {
+			return nil
+		}
+	}
+
 	// Stamp the session ID on ctx so the compaction LLM call carries
 	// `X-Cagent-Session-Id` to the gateway. Manual compaction
 	// (via `Summarize` from the App) bypasses `runStreamLoop`'s seed;
@@ -169,7 +183,19 @@ func (c *compactionCoordinator) compactWithReason(ctx context.Context, sess *ses
 	}
 	additionalPrompt = joinPrompts(additionalPrompt, extraPrompt)
 
-	c.doCompact(ctx, sess, a, additionalPrompt, reason, events)
+	if excludePendingUser && len(pending.pendingIndices) > 0 {
+		result := c.generate(ctx, cloneExcludingConversationItems(sess, pending.pendingIndices), a, additionalPrompt, reason, events, pending.tokens, pending.estimator)
+		if result != nil {
+			if result.FirstKeptEntry <= 0 || result.FirstKeptEntry > pending.startItem {
+				result.FirstKeptEntry = pending.startItem
+			}
+			result.InputTokens += estimateConversationTailTokens(session.ConversationItems(sess.MessagesSnapshot()), result.FirstKeptEntry)
+			outcome := c.applyResult(ctx, sess, a, result, reason, events)
+			events.Emit(SessionCompactionCompleted(sess.ID, outcome, a.Name()))
+		}
+	} else {
+		c.doCompact(ctx, sess, a, additionalPrompt, reason, events)
+	}
 
 	// Emit a TokenUsageEvent so the sidebar immediately reflects the
 	// compaction: tokens drop to the summary size, context % drops, and
@@ -180,6 +206,19 @@ func (c *compactionCoordinator) compactWithReason(ctx context.Context, sess *ses
 	c.deps.storeUsage(ctx, sess)
 	events.Emit(NewTokenUsageEvent(sess.ID, a.Name(), SessionUsage(sess, contextLimit, a.CompactionTrigger().EffectiveFraction(contextLimit))))
 	return nil
+}
+
+func cloneExcludingConversationItems(sess *session.Session, excludeIndices []int) *session.Session {
+	clone := sess.Clone()
+	items := session.ConversationItems(clone.Messages)
+	filtered := make([]session.Item, 0, max(len(items)-len(excludeIndices), 0))
+	for i, item := range items {
+		if !slices.Contains(excludeIndices, i) {
+			filtered = append(filtered, item)
+		}
+	}
+	clone.Messages = filtered
+	return clone
 }
 
 // runLiveRequest performs one queued manual compaction, forwarding all
@@ -251,7 +290,7 @@ func (c *compactionCoordinator) runLiveRequest(ctx context.Context, sess *sessio
 // env / cwd / OS info is automatically present after a compaction without
 // any extra dispatch.
 func (c *compactionCoordinator) doCompact(ctx context.Context, sess *session.Session, a *agent.Agent, additionalPrompt, reason string, events EventSink) {
-	result := c.generate(ctx, sess, a, additionalPrompt, reason, events)
+	result := c.generate(ctx, sess, a, additionalPrompt, reason, events, 0, compaction.Estimator{})
 	if result == nil {
 		return
 	}
@@ -259,9 +298,15 @@ func (c *compactionCoordinator) doCompact(ctx context.Context, sess *session.Ses
 	events.Emit(SessionCompactionCompleted(sess.ID, outcome, a.Name()))
 }
 
-func (c *compactionCoordinator) generate(ctx context.Context, sess *session.Session, a *agent.Agent, additionalPrompt, reason string, events EventSink) (result *compactor.Result) {
+func (c *compactionCoordinator) generate(ctx context.Context, sess *session.Session, a *agent.Agent, additionalPrompt, reason string, events EventSink, reserveTokens int64, estimator compaction.Estimator) (result *compactor.Result) {
 	convModel := c.sessionModel(ctx, sess, a)
 	contextLimit, limitErr := c.contextLimitCheckedFor(ctx, a, convModel)
+	keepLimit := contextLimit
+	if primaryLimit := c.resolveContextLimit(ctx, convModel, c.effectiveModelID(ctx, a, convModel)); primaryLimit > 0 {
+		if keepLimit <= 0 || primaryLimit < keepLimit {
+			keepLimit = primaryLimit
+		}
+	}
 
 	// before_compaction: hooks can veto or supply a custom summary.
 	pre := c.deps.hooks.beforeCompaction(ctx, sess, a, reason, contextLimit, events)
@@ -290,7 +335,7 @@ func (c *compactionCoordinator) generate(ctx context.Context, sess *session.Sess
 	// Choose the strategy: a hook-supplied summary if before_compaction
 	// returned one, then provider-native compaction when the model opts in,
 	// otherwise the default LLM strategy.
-	result = summaryFromHook(sess, a, pre, contextLimit)
+	result = summaryFromHook(sess, a, pre, keepLimit, reserveTokens, estimator)
 	if result == nil {
 		native, err := nativeCompactor(ctx, a, convModel)
 		if err != nil {
@@ -320,6 +365,9 @@ func (c *compactionCoordinator) generate(ctx context.Context, sess *session.Sess
 				Model:            convModel,
 				AdditionalPrompt: additionalPrompt,
 				ContextLimit:     contextLimit,
+				ReserveTokens:    reserveTokens,
+				KeepContextLimit: keepLimit,
+				Estimator:        estimator,
 				RunAgent: func(ctx context.Context, summaryAgent *agent.Agent, summarySession *session.Session) error {
 					return c.runCompactionAgent(ctx, summaryAgent, summarySession, sess, events)
 				},
@@ -411,21 +459,22 @@ func summaryUsage(result *compactor.Result) *chat.Usage {
 // summary's token count for session bookkeeping. The Result.Cost is
 // left at its zero value because no LLM call ran — the hook produced
 // the summary itself, so there's nothing to bill.
-func summaryFromHook(sess *session.Session, a *agent.Agent, pre *hooks.Result, contextLimit int64) *compactor.Result {
+func summaryFromHook(sess *session.Session, a *agent.Agent, pre *hooks.Result, contextLimit, reserveTokens int64, estimator compaction.Estimator) *compactor.Result {
 	if pre == nil || pre.Summary == "" {
 		return nil
 	}
 	slog.Debug("Using compaction summary from before_compaction hook",
 		"session_id", sess.ID, "agent", a.Name(), "summary_length", len(pre.Summary))
+	summaryTokens := estimator.EstimateMessageTokens(&chat.Message{
+		Role:    chat.MessageRoleUser,
+		Content: session.SummaryMessageContent(pre.Summary),
+	})
 	return &compactor.Result{
 		Summary:        pre.Summary,
-		FirstKeptEntry: compactor.ComputeFirstKeptEntry(sess, contextLimit),
+		FirstKeptEntry: compactor.ComputeFirstKeptEntryWithReserve(sess, contextLimit, summaryTokens, reserveTokens, estimator),
 		// Estimate the summary's token count for session bookkeeping;
 		// no LLM was called so Cost stays at the zero value.
-		InputTokens: compaction.EstimateMessageTokens(&chat.Message{
-			Role:    chat.MessageRoleAssistant,
-			Content: pre.Summary,
-		}),
+		InputTokens: summaryTokens,
 	}
 }
 

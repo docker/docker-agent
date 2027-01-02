@@ -51,8 +51,8 @@ func (r *LocalRuntime) addUserMessage(ctx context.Context, sess *session.Session
 // message (steerResult.contextMsgs) that the caller threads into the
 // steered turn only — never persisted, exactly like user_prompt_submit.
 //
-// Returns drained=true with messageCountBefore set when any messages
-// were drained and emitted; otherwise drained=false.
+// Returns drained=true when any messages were drained and emitted;
+// otherwise drained=false.
 func (r *LocalRuntime) drainAndEmitSteered(ctx context.Context, sess *session.Session, a *agent.Agent, events EventSink) steerResult {
 	// A routed invocation keeps later input queued until its boundary, so
 	// the steered text cannot change the assessment already made.
@@ -68,7 +68,6 @@ func (r *LocalRuntime) drainSteeredQueue(ctx context.Context, sess *session.Sess
 	if len(steered) == 0 {
 		return steerResult{}
 	}
-	messageCountBefore := sess.OwnMessageCount()
 	contents := make([]string, 0, len(steered))
 	var attached bool
 	for i, sm := range steered {
@@ -82,11 +81,10 @@ func (r *LocalRuntime) drainSteeredQueue(ctx context.Context, sess *session.Sess
 	}
 	stop, stopMsg, ctxMsgs := r.hooks.userSteeringMessagesSubmit(promptHookContext(ctx, attached), sess, a, contents, events)
 	return steerResult{
-		drained:            true,
-		messageCountBefore: messageCountBefore,
-		stop:               stop,
-		stopMsg:            stopMsg,
-		contextMsgs:        ctxMsgs,
+		drained:     true,
+		stop:        stop,
+		stopMsg:     stopMsg,
+		contextMsgs: ctxMsgs,
 	}
 }
 
@@ -100,16 +98,14 @@ func (r *LocalRuntime) drainSteeredQueueAtBoundary(ctx context.Context, sess *se
 }
 
 // steerResult is the outcome of a drainAndEmitSteered call: whether any
-// messages were drained, the pre-drain message count (for
-// compaction checks), and the user_steering_messages_submit hook verdict
+// messages were drained and the user_steering_messages_submit hook verdict
 // (a terminating stop and/or a transient context message to thread into
 // the steered turn).
 type steerResult struct {
-	drained            bool
-	messageCountBefore int
-	stop               bool
-	stopMsg            string
-	contextMsgs        []chat.Message
+	drained     bool
+	stop        bool
+	stopMsg     string
+	contextMsgs []chat.Message
 }
 
 // appendNewlineToQueuedMessage returns sm with "\n" appended to its text

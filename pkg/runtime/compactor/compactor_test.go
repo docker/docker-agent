@@ -131,7 +131,7 @@ func TestExtractMessages(t *testing.T) {
 			t.Parallel()
 			sess := session.New(session.WithMessages(tt.messages))
 			a := agent.New("test", "test prompt")
-			result, _, _ := extractMessages(sess, a, tt.contextLimit, tt.additionalPrompt, 0)
+			result, _, _ := extractMessages(sess, a, tt.contextLimit, keepTokenBudget(tt.contextLimit, summaryTokenBudget(tt.contextLimit), 0), compaction.Estimator{}, tt.additionalPrompt, 0)
 
 			require.GreaterOrEqual(t, len(result), tt.wantConversationMsgCount+2)
 			assert.Equal(t, chat.MessageRoleSystem, result[0].Role)
@@ -180,7 +180,7 @@ func TestExtractMessages_KeepsRecentMessages(t *testing.T) {
 	sess := session.New(session.WithMessages(items))
 	a := agent.New("test", "test prompt")
 
-	result, firstKeptEntry, _ := extractMessages(sess, a, 200_000, "", 0)
+	result, firstKeptEntry, _ := extractMessages(sess, a, 200_000, keepTokenBudget(200_000, summaryTokenBudget(200_000), 0), compaction.Estimator{}, "", 0)
 
 	// 20 messages × ~5k tokens = ~100k. maxKeepTokens=20k → ~4 messages kept.
 	compactedMsgCount := len(result) - 2 // minus system and user prompt
@@ -189,6 +189,18 @@ func TestExtractMessages_KeepsRecentMessages(t *testing.T) {
 
 	assert.Positive(t, firstKeptEntry, "firstKeptEntry should be > 0")
 	assert.Less(t, firstKeptEntry, len(sess.Messages), "firstKeptEntry should be within bounds")
+}
+
+func TestKeepTokenBudgetWithReserve(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, int64(20_000), keepTokenBudget(100_000, summaryTokenBudget(100_000), 0))
+	assert.Equal(t, int64(20_000), keepTokenBudget(100_000, summaryTokenBudget(100_000), 10_000))
+	assert.Equal(t, int64(2_000), keepTokenBudget(100_000, summaryTokenBudget(100_000), 82_000))
+	assert.Equal(t, int64(0), keepTokenBudget(100_000, summaryTokenBudget(100_000), 85_000))
+	assert.Equal(t, int64(2_000), keepTokenBudget(100_000, summaryTokenBudget(200_000), 82_000))
+	assert.Equal(t, int64(5_000), keepTokenBudget(100_000, 20_000, 75_000))
+	assert.Equal(t, int64(2_000), keepTokenBudget(16_000, summaryTokenBudget(16_000), 10_000))
 }
 
 func TestComputeFirstKeptEntry(t *testing.T) {

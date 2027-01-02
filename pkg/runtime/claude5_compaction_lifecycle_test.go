@@ -182,5 +182,5 @@ func TestClaude5NativeCompactionLifecycle(t *testing.T) {
 	assert.Contains(t, string(first), `"type":"compaction"`, "the conversation resumes from the compaction block")
 	assert.Contains(t, string(first), `"signature":"sig-c"`, "the block is replayed verbatim")
 	assert.Contains(t, string(first), `"encrypted_content":"enc-msg_compact"`)
-	assert.Len(t, messages, 3, "block, a2, u3: the compacted history is not resent")
+	assert.Len(t, messages, 4, "block, u2, a2, u3: the compacted history is not resent")
 }
