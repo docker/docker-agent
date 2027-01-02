@@ -79,16 +79,10 @@ func TestGetHomeDirUsesPlatformNativeHome(t *testing.T) {
 
 	assert.Equal(t, filepath.Clean(userHome), paths.GetHomeDir())
 
-	legacyCache := filepath.Join(userHome, ".cache", "cagent")
-	switch runtime.GOOS {
-	case "darwin":
-		legacyCache = filepath.Join(userHome, "Library", "Caches", "cagent")
-	case "windows":
-		legacyCache = filepath.Join(home, "AppData", "Local", "cagent")
-	}
-	assert.Equal(t, filepath.Join(userHome, ".config", "cagent"), paths.GetConfigDir())
-	assert.Equal(t, filepath.Join(userHome, ".cagent"), paths.GetDataDir())
-	assert.Equal(t, legacyCache, paths.GetCacheDir())
+	config, data, cache := testutil.DefaultDirs(runtime.GOOS, home)
+	assert.Equal(t, config, paths.GetConfigDir())
+	assert.Equal(t, data, paths.GetDataDir())
+	assert.Equal(t, cache, paths.GetCacheDir())
 }
 
 func TestSetRoot(t *testing.T) {

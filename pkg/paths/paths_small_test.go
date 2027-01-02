@@ -27,20 +27,8 @@ func isolateSmallHome(t *testing.T) string {
 	return home
 }
 
-// useSmallXDGTargets points the small profile at the XDG/OS-native targets
-// that the CLI switch selects; the shipped targets are still the legacy
-// defaults.
-func useSmallXDGTargets(t *testing.T) {
-	t.Helper()
-	previous := [3]func() string{configTarget, dataTarget, cacheTarget}
-	configTarget, dataTarget, cacheTarget = xdgConfigDir, xdgDataDir, xdgCacheDir
-	t.Cleanup(func() {
-		configTarget, dataTarget, cacheTarget = previous[0], previous[1], previous[2]
-	})
-}
-
-func TestSmallProfileDefaultsKeepLegacyLocations(t *testing.T) {
-	home := isolateSmallHome(t)
+func TestSmallProfileDefaultsFollowXDG(t *testing.T) {
+	isolateSmallHome(t)
 	previous := currentOS
 	currentOS = "linux"
 	t.Cleanup(func() { currentOS = previous })
@@ -51,13 +39,12 @@ func TestSmallProfileDefaultsKeepLegacyLocations(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", filepath.Join(base, "data"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
 
-	assert.Equal(t, filepath.Join(home, ".config", "cagent"), GetConfigDir())
-	assert.Equal(t, filepath.Join(home, ".cagent"), GetDataDir())
+	assert.Equal(t, filepath.Join(base, "config", "cagent"), GetConfigDir())
+	assert.Equal(t, filepath.Join(base, "data", "cagent"), GetDataDir())
 	assert.Equal(t, filepath.Join(base, "cache", "cagent"), GetCacheDir())
 }
 
 func TestSmallProfileCoincidentXDGBases(t *testing.T) {
-	useSmallXDGTargets(t)
 	isolateSmallHome(t)
 	base := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", base)
@@ -70,7 +57,6 @@ func TestSmallProfileCoincidentXDGBases(t *testing.T) {
 }
 
 func TestSmallProfileOverlapFollowsSymlinks(t *testing.T) {
-	useSmallXDGTargets(t)
 	isolateSmallHome(t)
 	realBase := t.TempDir()
 	alias := filepath.Join(t.TempDir(), "alias")
@@ -90,7 +76,6 @@ func TestSmallProfileOverlapFollowsSymlinks(t *testing.T) {
 // the override must return to that XDG base instead of sticking to the
 // override or falling back to the native default.
 func TestSmallProfileOverrideBeatsXDGDefaultAndClearingFallsBack(t *testing.T) {
-	useSmallXDGTargets(t)
 	isolateSmallHome(t)
 	previous := currentOS
 	currentOS = "linux"
@@ -130,7 +115,6 @@ func TestSmallProfileOverrideBeatsXDGDefaultAndClearingFallsBack(t *testing.T) {
 }
 
 func TestSmallProfileRelativeXDGIsIgnored(t *testing.T) {
-	useSmallXDGTargets(t)
 	home := isolateSmallHome(t)
 	previous := currentOS
 	currentOS = "linux"

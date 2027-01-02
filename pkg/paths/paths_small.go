@@ -64,14 +64,6 @@ func EnsureRoots() ([]string, error) { return nil, nil }
 // ResetRootsForTesting is a no-op in the small profile.
 func ResetRootsForTesting() {}
 
-// The roots target the legacy default directories; the switch to the
-// XDG/OS-native locations lands with the CLI wiring.
-var (
-	cacheTarget  = legacyCacheDir
-	configTarget = legacyDefaultConfigDir
-	dataTarget   = legacyDefaultDataDir
-)
-
-func GetCacheDir() string  { return cacheDirOverride.get(cacheTarget) }
-func GetConfigDir() string { return configDirOverride.get(configTarget) }
-func GetDataDir() string   { return dataDirOverride.get(dataTarget) }
+func GetCacheDir() string  { return cacheDirOverride.get(xdgCacheDir) }
+func GetConfigDir() string { return configDirOverride.get(xdgConfigDir) }
+func GetDataDir() string   { return dataDirOverride.get(xdgDataDir) }

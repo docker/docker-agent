@@ -31,7 +31,8 @@ func TestNew(t *testing.T) {
 	h, err := New("")
 	require.NoError(t, err)
 
-	assert.Equal(t, filepath.Join(home, ".cagent", "history"), h.path)
+	_, data, _ := testutil.DefaultDirs(runtime.GOOS, home)
+	assert.Equal(t, filepath.Join(data, "history"), h.path)
 	assert.Equal(t, 0, h.current)
 	assert.Empty(t, h.Messages)
 }

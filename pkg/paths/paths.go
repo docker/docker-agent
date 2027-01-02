@@ -2,13 +2,11 @@
 
 // Package paths resolves the config, data and cache directories.
 //
-// Each root is, in order: an explicit override, an adopted target root, a
+// Each root is, in order: an explicit override, an adopted XDG/native root, a
 // legacy root (~/.cagent, ~/.config/cagent) that still holds state, else the
-// target root. [EnsureRoots] fixes that choice for the process; callers that
-// never run it get path-only resolution, which re-reads the disk on each
-// call and can change answer mid-process. The targets are still the legacy
-// default locations; the target switch to the XDG/OS-native directories
-// lands with the CLI wiring.
+// XDG/native root. [EnsureRoots] fixes that choice for the process; callers
+// that never run it get path-only resolution, which re-reads the disk on each
+// call and can change answer mid-process.
 package paths
 
 import (
@@ -62,7 +60,7 @@ type root struct {
 	name     string
 	override *overridable
 	mode     *atomic.Int32
-	target   func() string // location the root adopts, still the legacy default
+	target   func() string // XDG value, else the OS-native default
 	native   func() string // OS-native default, ignoring XDG
 	legacy   func() string // where earlier versions kept this root
 }
@@ -92,9 +90,9 @@ func SetReadOnly(v bool) { readOnly.Store(v) }
 func ReadOnly() bool { return readOnly.Load() }
 
 var (
-	configRoot = &root{"config", &configDirOverride, &configMode, legacyDefaultConfigDir, nativeConfigDir, legacyConfigDir}
-	dataRoot   = &root{"data", &dataDirOverride, &dataMode, legacyDefaultDataDir, nativeDataDir, legacyDataDir}
-	cacheRoot  = &root{"cache", &cacheDirOverride, &cacheMode, legacyCacheDir, nativeCacheDir, legacyCacheDir}
+	configRoot = &root{"config", &configDirOverride, &configMode, xdgConfigDir, nativeConfigDir, legacyConfigDir}
+	dataRoot   = &root{"data", &dataDirOverride, &dataMode, xdgDataDir, nativeDataDir, legacyDataDir}
+	cacheRoot  = &root{"cache", &cacheDirOverride, &cacheMode, xdgCacheDir, nativeCacheDir, legacyCacheDir}
 	allRoots   = []*root{configRoot, dataRoot, cacheRoot}
 )
 
@@ -253,30 +251,32 @@ func (r *root) distinctLegacy(target string) string {
 }
 
 // GetCacheDir returns the cache directory: the [SetCacheDir] override, else
-// an adopted marked root, else a legacy root holding state, else the target
-// directory. The target is still the legacy default.
+// an adopted marked root, else a legacy root holding state, else
+// $XDG_CACHE_HOME/cagent when absolute, else the OS-native cache directory.
 func GetCacheDir() string {
 	return cacheDirOverride.get(func() string { return resolve(cacheRoot) })
 }
 
 // GetConfigDir returns the config directory (config.yaml, aliases, user id,
 // MCP OAuth tokens, sandbox tokens): the [SetConfigDir] override, else an
-// adopted marked root, else an existing ~/.config/cagent, else the target
-// directory, which is still the legacy default ~/.config/cagent.
+// adopted marked root, else an existing ~/.config/cagent, else
+// $XDG_CONFIG_HOME/cagent when absolute, else the OS-native config directory.
+// On Windows that is the roaming %AppData%. When the base directory would
+// contain the data root, a "config" subdirectory is used instead.
 func GetConfigDir() string {
 	return configDirOverride.get(func() string { return resolve(configRoot) })
 }
 
 // GetDataDir returns the data directory (sessions, history, installed tools,
 // OCI store, memory, worktrees, snapshots, ...): the [SetDataDir] override,
-// else an adopted marked root, else an existing ~/.cagent, else the target
-// directory, which is still the legacy default ~/.cagent.
+// else an adopted marked root, else an existing ~/.cagent, else
+// $XDG_DATA_HOME/cagent when absolute, else the OS-native data directory.
 func GetDataDir() string {
 	return dataDirOverride.get(func() string { return resolve(dataRoot) })
 }
 
 // resolve applies the root precedence: marked root, then a legacy root
-// holding state, then the target root. Before EnsureRoots has run it reads
+// holding state, then the XDG/native root. Before EnsureRoots has run it reads
 // the disk on every call.
 func resolve(r *root) string {
 	target := filepath.Clean(r.target())

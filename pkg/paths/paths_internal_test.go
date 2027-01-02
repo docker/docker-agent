@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
 
@@ -79,36 +80,6 @@ func freshInstall(t *testing.T, goos string) string {
 	return setTestHome(t)
 }
 
-// useXDGTargets points the roots at the XDG/OS-native targets that the CLI
-// switch selects, so the state machine stays covered while the shipped
-// targets are still the legacy defaults.
-func useXDGTargets(t *testing.T) {
-	t.Helper()
-	targets := map[*root]func() string{
-		configRoot: xdgConfigDir,
-		dataRoot:   xdgDataDir,
-		cacheRoot:  xdgCacheDir,
-	}
-	originals := make(map[*root]func() string, len(targets))
-	for r, target := range targets {
-		originals[r] = r.target
-		r.target = target
-	}
-	t.Cleanup(func() {
-		for r, target := range originals {
-			r.target = target
-		}
-	})
-}
-
-// freshXDGInstall is freshInstall with the XDG/OS-native targets selected.
-func freshXDGInstall(t *testing.T, goos string) string {
-	t.Helper()
-	home := freshInstall(t, goos)
-	useXDGTargets(t)
-	return home
-}
-
 func writeState(t *testing.T, dir string) string {
 	t.Helper()
 	require.NoError(t, os.MkdirAll(dir, 0o700))
@@ -132,63 +103,46 @@ func skipWithoutPermissionChecks(t *testing.T) {
 	}
 }
 
-// The roots still target the legacy default locations, so a fresh install
-// resolves as before and EnsureRoots writes no marker. Only the XDG cache
-// variable was honoured by earlier versions, on every platform but macOS and
-// Windows.
 func TestDefaultsPerPlatform(t *testing.T) {
-	for _, goos := range []string{"linux", "darwin", "windows"} {
+	// Only a root with a distinct legacy location has a choice to record.
+	marked := map[string][]*root{
+		"linux":   {dataRoot},
+		"darwin":  {configRoot, dataRoot},
+		"windows": {configRoot, dataRoot},
+	}
+	for goos, wantMarked := range marked {
 		t.Run(goos, func(t *testing.T) {
 			home := freshInstall(t, goos)
-			legacyCache := filepath.Join(home, ".cache", "cagent")
-			switch goos {
-			case "darwin":
-				legacyCache = filepath.Join(home, "Library", "Caches", "cagent")
-			case "windows":
-				legacyCache = filepath.Join(home, "AppData", "Local", "cagent")
-			}
-			assertLegacy := func(cache string) {
-				t.Helper()
-				assert.Equal(t, filepath.Join(home, ".config", "cagent"), GetConfigDir())
-				assert.Equal(t, filepath.Join(home, ".cagent"), GetDataDir())
-				assert.Equal(t, cache, GetCacheDir())
-			}
+			config, data, cache := defaultDirs(goos, home)
+			dirs := map[*root]string{configRoot: config, dataRoot: data, cacheRoot: cache}
 
-			assertLegacy(legacyCache)
+			assert.Equal(t, config, GetConfigDir())
+			assert.Equal(t, data, GetDataDir())
+			assert.Equal(t, cache, GetCacheDir())
+
 			// Ensuring twice is a no-op.
 			for range 2 {
 				assert.Empty(t, ensureRoots(t))
-				assertLegacy(legacyCache)
-			}
-			// No root has a choice to record, so nothing is marked.
-			for _, r := range allRoots {
-				dir := map[*root]string{
-					configRoot: filepath.Join(home, ".config", "cagent"),
-					dataRoot:   filepath.Join(home, ".cagent"),
-					cacheRoot:  legacyCache,
-				}[r]
-				assert.NoFileExists(t, filepath.Join(dir, r.marker()))
+				assert.Equal(t, config, GetConfigDir())
+				assert.Equal(t, data, GetDataDir())
+				assert.Equal(t, cache, GetCacheDir())
 			}
 
-			base := t.TempDir()
-			t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
-			t.Setenv("XDG_DATA_HOME", filepath.Join(base, "data"))
-			t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
-			wantCache := legacyCache
-			if goos == "linux" {
-				wantCache = filepath.Join(base, "cache", "cagent")
+			for _, r := range allRoots {
+				marker := filepath.Join(dirs[r], r.marker())
+				if slices.Contains(wantMarked, r) {
+					assert.FileExists(t, marker)
+				} else {
+					assert.NoFileExists(t, marker)
+				}
 			}
-			assertLegacy(wantCache)
-			assert.Empty(t, ensureRoots(t))
-			assertLegacy(wantCache)
-			assert.NoDirExists(t, filepath.Join(base, "config", "cagent"))
-			assert.NoDirExists(t, filepath.Join(base, "data", "cagent"))
+			assert.NoDirExists(t, filepath.Join(home, ".cagent"))
 		})
 	}
 }
 
 func TestLegacyRootsWithStateStayInPlace(t *testing.T) {
-	home := freshXDGInstall(t, runtime.GOOS)
+	home := freshInstall(t, runtime.GOOS)
 	base := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
 	t.Setenv("XDG_DATA_HOME", filepath.Join(base, "data"))
@@ -271,7 +225,7 @@ func TestLegacyStateRule(t *testing.T) {
 			if tt.symlink && runtime.GOOS == "windows" {
 				t.Skip("creating symlinks needs a privilege on Windows")
 			}
-			home := freshXDGInstall(t, runtime.GOOS)
+			home := freshInstall(t, runtime.GOOS)
 			legacy := filepath.Join(home, ".cagent")
 			tt.setup(t, legacy)
 			_, target, _ := defaultDirs(runtime.GOOS, home)
@@ -296,7 +250,7 @@ func TestUnreadableLegacyRootIsKept(t *testing.T) {
 	skipWithoutPermissionChecks(t)
 	for _, goos := range []string{"linux", "darwin", "windows"} {
 		t.Run(goos, func(t *testing.T) {
-			home := freshXDGInstall(t, goos)
+			home := freshInstall(t, goos)
 			legacy := filepath.Join(home, ".cagent")
 			state := writeState(t, legacy)
 			require.NoError(t, os.Chmod(legacy, 0))
@@ -319,7 +273,7 @@ func TestUnreadableLegacyRootIsKept(t *testing.T) {
 }
 
 func TestMarkerWinsOverRecreatedLegacyRoot(t *testing.T) {
-	home := freshXDGInstall(t, runtime.GOOS)
+	home := freshInstall(t, runtime.GOOS)
 	_, target, _ := defaultDirs(runtime.GOOS, home)
 	assert.Empty(t, ensureRoots(t))
 	require.FileExists(t, filepath.Join(target, dataRoot.marker()))
@@ -337,7 +291,7 @@ func TestMarkerWinsOverRecreatedLegacyRoot(t *testing.T) {
 }
 
 func TestAbsoluteXDGValuesAreHonoured(t *testing.T) {
-	freshXDGInstall(t, runtime.GOOS)
+	freshInstall(t, runtime.GOOS)
 	base := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
 	t.Setenv("XDG_DATA_HOME", filepath.Join(base, "data"))
@@ -353,7 +307,7 @@ func TestAbsoluteXDGValuesAreHonoured(t *testing.T) {
 }
 
 func TestRelativeXDGValuesAreIgnored(t *testing.T) {
-	home := freshXDGInstall(t, runtime.GOOS)
+	home := freshInstall(t, runtime.GOOS)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join("some", "relative", "config"))
 	t.Setenv("XDG_DATA_HOME", "relative-data")
 	t.Setenv("XDG_CACHE_HOME", ".")
@@ -372,7 +326,7 @@ func TestRelativeXDGValuesAreIgnored(t *testing.T) {
 // XDG_CACHE_HOME everywhere but macOS and Windows.
 func TestExistingCacheIsNotRelocated(t *testing.T) {
 	t.Run("linux keeps a cache under XDG_CACHE_HOME", func(t *testing.T) {
-		home := freshXDGInstall(t, "linux")
+		home := freshInstall(t, "linux")
 		base := t.TempDir()
 		t.Setenv("XDG_CACHE_HOME", base)
 		existing := filepath.Join(base, "cagent")
@@ -384,7 +338,7 @@ func TestExistingCacheIsNotRelocated(t *testing.T) {
 	})
 
 	t.Run("darwin keeps the native cache when XDG_CACHE_HOME appears", func(t *testing.T) {
-		home := freshXDGInstall(t, "darwin")
+		home := freshInstall(t, "darwin")
 		t.Setenv("XDG_CACHE_HOME", t.TempDir())
 		existing := filepath.Join(home, "Library", "Caches", "cagent")
 		writeState(t, existing)
@@ -413,7 +367,7 @@ func TestTargetEqualToLegacyWritesNoMarker(t *testing.T) {
 // Pointing XDG_DATA_HOME elsewhere after adoption selects a fresh root; the
 // user is told once that the adopted one is left behind.
 func TestXDGChangedAfterAdoptionWarnsOnce(t *testing.T) {
-	home := freshXDGInstall(t, runtime.GOOS)
+	home := freshInstall(t, runtime.GOOS)
 	_, adopted, _ := defaultDirs(runtime.GOOS, home)
 	assert.Empty(t, ensureRoots(t))
 	session := writeState(t, adopted)
@@ -449,7 +403,7 @@ func TestPerRootDecisionsAreIndependent(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			home := freshXDGInstall(t, "darwin")
+			home := freshInstall(t, "darwin")
 			wantConfig, wantData, _ := defaultDirs("darwin", home)
 			var files []string
 			if tt.legacyConfig {
@@ -498,7 +452,7 @@ func TestOverlappingXDGConfigAndDataStaySeparate(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			freshXDGInstall(t, runtime.GOOS)
+			freshInstall(t, runtime.GOOS)
 			t.Setenv("XDG_CONFIG_HOME", tt.config)
 			t.Setenv("XDG_DATA_HOME", tt.data)
 
@@ -518,7 +472,7 @@ func TestOverlappingXDGConfigAndDataStaySeparate(t *testing.T) {
 // tree still resolves below the config root, so config moves to its own
 // subdirectory instead of sharing that root with the data.
 func TestOverlapThroughSymlinkedDataDirectory(t *testing.T) {
-	freshXDGInstall(t, runtime.GOOS)
+	freshInstall(t, runtime.GOOS)
 	base := t.TempDir()
 	dataDir := filepath.Join(base, "cagent", "sub", "cagent")
 	require.NoError(t, os.MkdirAll(dataDir, 0o700))
@@ -537,7 +491,7 @@ func TestOverlapThroughSymlinkedDataDirectory(t *testing.T) {
 // Case-insensitive filesystems treat differently-cased XDG bases as the same
 // directory, so the config root still needs its own subdirectory.
 func TestOverlapIgnoresCaseOnDarwin(t *testing.T) {
-	freshXDGInstall(t, "darwin")
+	freshInstall(t, "darwin")
 	base := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", base)
 	t.Setenv("XDG_DATA_HOME", filepath.Join(base, "CAGENT"))
@@ -546,7 +500,7 @@ func TestOverlapIgnoresCaseOnDarwin(t *testing.T) {
 }
 
 func TestConfigOnlyChangeKeepsDataRoot(t *testing.T) {
-	freshXDGInstall(t, runtime.GOOS)
+	freshInstall(t, runtime.GOOS)
 	base := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", base)
 	t.Setenv("XDG_DATA_HOME", base)
@@ -563,7 +517,7 @@ func TestConfigOnlyChangeKeepsDataRoot(t *testing.T) {
 }
 
 func TestIgnoredConfigYAMLAfterDisambiguationWarns(t *testing.T) {
-	freshXDGInstall(t, runtime.GOOS)
+	freshInstall(t, runtime.GOOS)
 	base := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", base)
 	t.Setenv("XDG_DATA_HOME", base)
@@ -591,7 +545,7 @@ func TestIgnoredConfigYAMLWarningStopsOnceNewDirHasConfig(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			freshXDGInstall(t, runtime.GOOS)
+			freshInstall(t, runtime.GOOS)
 			base := t.TempDir()
 			t.Setenv("XDG_CONFIG_HOME", base)
 			t.Setenv("XDG_DATA_HOME", base)
@@ -619,7 +573,7 @@ func TestIgnoredConfigYAMLWarningStopsOnceNewDirHasConfig(t *testing.T) {
 }
 
 func TestXDGConfigCannotContainNativeData(t *testing.T) {
-	home := freshXDGInstall(t, "darwin")
+	home := freshInstall(t, "darwin")
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "Library", "Application Support"))
 	_, data, _ := defaultDirs("darwin", home)
 
@@ -629,7 +583,7 @@ func TestXDGConfigCannotContainNativeData(t *testing.T) {
 // A symlink at the marker path is not a marker; marker creation fails rather
 // than adopting an unmarked target.
 func TestSymlinkAtMarkerPathIsNotAMarker(t *testing.T) {
-	home := freshXDGInstall(t, runtime.GOOS)
+	home := freshInstall(t, runtime.GOOS)
 	_, target, _ := defaultDirs(runtime.GOOS, home)
 	require.NoError(t, os.MkdirAll(target, 0o700))
 	link := filepath.Join(target, dataRoot.marker())
@@ -645,7 +599,7 @@ func TestSymlinkAtMarkerPathIsNotAMarker(t *testing.T) {
 
 func TestMarkerFailureBehavior(t *testing.T) {
 	t.Run("directory squatting on the marker path with empty legacy", func(t *testing.T) {
-		home := freshXDGInstall(t, runtime.GOOS)
+		home := freshInstall(t, runtime.GOOS)
 		_, target, _ := defaultDirs(runtime.GOOS, home)
 		require.NoError(t, os.MkdirAll(filepath.Join(target, dataRoot.marker()), 0o700))
 		// An empty legacy directory is no reason to fall back to it.
@@ -663,7 +617,7 @@ func TestMarkerFailureBehavior(t *testing.T) {
 	})
 
 	t.Run("directory squatting on marker path with non-empty legacy root", func(t *testing.T) {
-		home := freshXDGInstall(t, runtime.GOOS)
+		home := freshInstall(t, runtime.GOOS)
 		_, target, _ := defaultDirs(runtime.GOOS, home)
 		require.NoError(t, os.MkdirAll(filepath.Join(target, dataRoot.marker()), 0o700))
 		// Non-empty legacy root with state
@@ -682,7 +636,7 @@ func TestMarkerFailureBehavior(t *testing.T) {
 
 	t.Run("read-only home on a fresh install fails", func(t *testing.T) {
 		skipWithoutPermissionChecks(t)
-		home := freshXDGInstall(t, runtime.GOOS)
+		home := freshInstall(t, runtime.GOOS)
 		_, _, _ = defaultDirs(runtime.GOOS, home)
 		require.NoError(t, os.Chmod(home, 0o500))
 		t.Cleanup(func() { _ = os.Chmod(home, 0o700) })
