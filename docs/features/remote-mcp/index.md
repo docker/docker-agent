@@ -285,6 +285,7 @@ A per-toolset `callbackRedirectURL` (in the YAML) overrides the runtime-wide `--
 | Jam           | `https://mcp.jam.dev/mcp`          | streamable | Bug reporting and collaboration |
 | Prefectures Japan Trip | `https://www.prefecturestea.com/mcp/japan-trip` | streamable | 23 read-only Japan travel tools: weather, sakura odds, 2027 holidays, customs, visas, transit, hotel tax, and food labels (no auth required; see [official docs](https://www.prefecturestea.com/japan-trip-connector)) |
 | Automatio     | `https://automatio.ai/api/v1/mcp`  | streamable | Web search, page reading, screenshots and a cloud browser (uses account credits; see [official docs](https://automatio.ai/mcp)) |
+| Neolit World  | `https://neolit.ai/world/mcp`      | streamable | 10 read-only tools for searching proof-ranked builders, supervised AI agents, live projects, open tenders, and 72 free AI courses, plus portable `/world/handoff` links (no auth required; see [official docs](https://neolit.ai/world/llms.txt)) |
 
 ## Example: Multi-Service Agent
 
