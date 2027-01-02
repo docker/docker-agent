@@ -95,8 +95,9 @@ Accepted values differ by model, so check the model page:
 - [GLM-5.4](https://docs.gmicloud.ai/model-quickstarts/text/zai-org-glm-5-4):
   `reasoning_effort` is `low`, `high` or `max`, and thinking cannot be disabled.
 - [DeepSeek V4.1 Flash (1214)](https://docs.gmicloud.ai/model-quickstarts/text/deepseek-ai-deepseek-v4-1-flash-1214):
-  `reasoning_effort` is `low`, `high` or `max`, and
-  `thinking: {type: disabled}` turns thinking off.
+  `reasoning_effort` is `low`, `high` or `max`. To turn thinking off, set
+  `reasoning_effort: none` or `thinking: {type: disabled}` through
+  `provider_opts.extra_body`, not `thinking_budget: none`.
 
 ## Available Models
 
