@@ -49,6 +49,39 @@ func xdgConfigDir() string {
 func xdgDataDir() string  { return xdgOr("XDG_DATA_HOME", nativeDataDir) }
 func xdgCacheDir() string { return xdgOr("XDG_CACHE_HOME", nativeCacheDir) }
 
+// --- legacy default locations ---
+//
+// The roots still target the directories earlier versions used; [EnsureRoots]
+// and its markers only become active once the target moves to the
+// XDG/OS-native locations.
+
+// legacyDefaultConfigDir returns the directory earlier versions used for the
+// config root.
+func legacyDefaultConfigDir() string {
+	if home := GetHomeDir(); home != "" {
+		return filepath.Join(home, ".config", "cagent")
+	}
+	return filepath.Join(os.TempDir(), ".cagent-config")
+}
+
+// legacyDefaultDataDir returns the directory earlier versions used for the
+// data root.
+func legacyDefaultDataDir() string {
+	if home := GetHomeDir(); home != "" {
+		return filepath.Join(home, ".cagent")
+	}
+	return filepath.Join(os.TempDir(), ".cagent")
+}
+
+// legacyCacheDir mirrors os.UserCacheDir, which earlier versions used: it
+// honoured XDG_CACHE_HOME everywhere but macOS and Windows.
+func legacyCacheDir() string {
+	if currentOS != "darwin" && currentOS != "windows" {
+		return xdgCacheDir()
+	}
+	return nativeCacheDir()
+}
+
 func xdgOr(env string, native func() string) string {
 	dir := absEnv(env)
 	if dir == "" {

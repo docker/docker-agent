@@ -5,7 +5,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -67,7 +66,7 @@ func TestDataDir_RootCommand(t *testing.T) {
 				paths.SetConfigDir("")
 			})
 
-			_, expected, _ := testutil.DefaultDirs(runtime.GOOS, home)
+			expected := filepath.Join(home, ".cagent")
 			if tt.preset {
 				expected = t.TempDir()
 				paths.SetDataDir(expected)

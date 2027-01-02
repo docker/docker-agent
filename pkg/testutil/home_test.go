@@ -3,7 +3,6 @@ package testutil
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -54,10 +53,8 @@ func TestRunWithTempHome(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, entries)
 
-		wantConfig, wantData, wantCache := DefaultDirs(runtime.GOOS, home)
-		assert.Equal(t, wantConfig, paths.GetConfigDir())
-		assert.Equal(t, wantData, paths.GetDataDir())
-		assert.Equal(t, wantCache, paths.GetCacheDir())
+		assert.Equal(t, filepath.Join(home, ".config", "cagent"), paths.GetConfigDir())
+		assert.Equal(t, filepath.Join(home, ".cagent"), paths.GetDataDir())
 
 		// pkg/path prefers HOME over os.UserHomeDir on every platform.
 		expanded, err := pathx.ExpandHomeDir("~")

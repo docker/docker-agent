@@ -179,75 +179,49 @@ esac
 	}
 }
 
-func TestSandboxConfigMountRejectsLegacyConfigOverlappingData(t *testing.T) {
-	home := t.TempDir()
-	testutil.SetHome(t, home)
-	t.Setenv("XDG_CONFIG_HOME", "")
-	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".config"))
-	paths.SetRoot("")
-	paths.ResetRootsForTesting()
+func TestSandboxConfigMountRejectsConfigOverlappingData(t *testing.T) {
+	configDir := t.TempDir()
+	paths.SetConfigDir(configDir)
+	paths.SetDataDir(filepath.Join(configDir, "data"))
 	t.Cleanup(func() {
-		paths.SetRoot("")
-		paths.ResetRootsForTesting()
+		paths.SetConfigDir("")
+		paths.SetDataDir("")
 	})
 
-	legacyConfig := filepath.Join(home, ".config", "cagent")
-	require.NoError(t, os.MkdirAll(legacyConfig, 0o700))
-	require.NoError(t, os.WriteFile(filepath.Join(legacyConfig, "config.yaml"), []byte("settings: {}\n"), 0o600))
-
-	_, err := paths.EnsureRoots()
-	require.NoError(t, err)
-	assert.Equal(t, legacyConfig, paths.GetConfigDir())
-	assert.Equal(t, legacyConfig, paths.GetDataDir())
-	_, err = sandboxConfigMountDir()
+	_, err := sandboxConfigMountDir()
 	require.ErrorContains(t, err, "would expose the data directory")
 	require.ErrorContains(t, err, "--config-dir and --data-dir")
 }
 
 func TestSandboxConfigMountRejectsSymlinkedConfigRoot(t *testing.T) {
-	home := t.TempDir()
-	testutil.SetHome(t, home)
-	dataBase := filepath.Join(home, "data")
-	t.Setenv("XDG_DATA_HOME", dataBase)
-	paths.SetRoot("")
-	paths.ResetRootsForTesting()
-	t.Cleanup(func() {
-		paths.SetRoot("")
-		paths.ResetRootsForTesting()
-	})
-
-	dataDir := filepath.Join(dataBase, "cagent")
-	require.NoError(t, os.MkdirAll(dataDir, 0o700))
+	dataDir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "session.db"), nil, 0o600))
-	configLink := filepath.Join(home, ".config", "cagent")
-	require.NoError(t, os.MkdirAll(filepath.Dir(configLink), 0o700))
+	configLink := filepath.Join(t.TempDir(), "config")
 	if err := os.Symlink(dataDir, configLink); err != nil {
 		t.Skipf("cannot create symlink: %v", err)
 	}
+	paths.SetConfigDir(configLink)
+	paths.SetDataDir(dataDir)
+	t.Cleanup(func() {
+		paths.SetConfigDir("")
+		paths.SetDataDir("")
+	})
 
-	_, err := paths.EnsureRoots()
-	require.NoError(t, err)
-	require.Equal(t, configLink, paths.GetConfigDir())
-	require.Equal(t, dataDir, paths.GetDataDir())
-	_, err = sandboxConfigMountDir()
+	_, err := sandboxConfigMountDir()
 	require.ErrorContains(t, err, "would expose the data directory")
 	require.ErrorContains(t, err, "--config-dir and --data-dir")
 }
 
 func TestSandboxConfigMountExcludesDataRoot(t *testing.T) {
-	testutil.SetHome(t, t.TempDir())
-	base := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", base+string(filepath.Separator))
-	t.Setenv("XDG_DATA_HOME", base)
-	paths.SetRoot("")
-	paths.ResetRootsForTesting()
+	configDir := t.TempDir()
+	dataDir := t.TempDir()
+	paths.SetConfigDir(configDir)
+	paths.SetDataDir(dataDir)
 	t.Cleanup(func() {
-		paths.SetRoot("")
-		paths.ResetRootsForTesting()
+		paths.SetConfigDir("")
+		paths.SetDataDir("")
 	})
 
-	configDir, dataDir := paths.GetConfigDir(), paths.GetDataDir()
-	require.NotEqual(t, configDir, dataDir)
 	canonicalConfigDir, err := sandbox.CanonicalPath(configDir)
 	require.NoError(t, err)
 	got, err := sandboxConfigMountDir()
