@@ -241,6 +241,9 @@ func (c *Client) buildConverseStreamInput(ctx context.Context, messages []chat.M
 	}
 
 	enableCaching := c.promptCachingEnabled()
+	if len(requestTools) == 0 {
+		messages = withoutToolBlocks(messages)
+	}
 
 	// Convert and set messages (excluding system)
 	input.Messages, input.System = convertMessages(ctx, messages, c.ID(), c.ModelOptions.ModelsDevStore(), c.CapsOverride(), enableCaching, c.requestThinks())

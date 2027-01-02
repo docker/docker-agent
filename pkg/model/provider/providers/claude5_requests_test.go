@@ -19,6 +19,7 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/model/provider/providers"
+	"github.com/docker/docker-agent/pkg/tools"
 )
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)
@@ -43,14 +44,19 @@ func captureFinalRequest(t *testing.T, cfg latest.ModelConfig, env map[string]st
 // captureHistoryRequest is captureFinalRequest for a whole conversation.
 func captureHistoryRequest(t *testing.T, cfg latest.ModelConfig, env map[string]string, history []chat.Message, opts ...options.Opt) recorded {
 	t.Helper()
+	return captureHistoryRequestWithTools(t, cfg, env, history, nil, opts...)
+}
+
+func captureHistoryRequestWithTools(t *testing.T, cfg latest.ModelConfig, env map[string]string, history []chat.Message, requestTools []tools.Tool, opts ...options.Opt) recorded {
+	t.Helper()
 	return captureRequest(t, history, func(wrapper options.Opt) provider.Provider {
 		p, err := providers.NewDefaultRegistry().New(t.Context(), &cfg, environment.NewMapEnvProvider(env), append(opts, wrapper)...)
 		require.NoError(t, err)
 		return p
-	})
+	}, requestTools...)
 }
 
-func captureRequest(t *testing.T, history []chat.Message, build func(wrapper options.Opt) provider.Provider) recorded {
+func captureRequest(t *testing.T, history []chat.Message, build func(wrapper options.Opt) provider.Provider, requestTools ...tools.Tool) recorded {
 	t.Helper()
 	var (
 		mu   sync.Mutex
@@ -73,7 +79,7 @@ func captureRequest(t *testing.T, history []chat.Message, build func(wrapper opt
 		})
 	})
 
-	stream, err := build(wrapper).CreateChatCompletionStream(t.Context(), history, nil)
+	stream, err := build(wrapper).CreateChatCompletionStream(t.Context(), history, requestTools)
 	if err == nil {
 		for {
 			if _, err := stream.Recv(); err != nil {

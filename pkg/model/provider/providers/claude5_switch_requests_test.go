@@ -131,13 +131,95 @@ func TestClaude5SwitchAfterReload(t *testing.T) {
 
 	t.Run("transport switch to bedrock", func(t *testing.T) {
 		t.Parallel()
-		req := captureHistoryRequest(t, latest.ModelConfig{Provider: "amazon-bedrock", Model: "anthropic.claude-sonnet-5-5"}, bedrockEnv, reloadedClaudeAPIHistory(t), embeddedCatalog())
+		cfg := latest.ModelConfig{Provider: "amazon-bedrock", Model: "anthropic.claude-sonnet-5-5"}
+		req := captureHistoryRequestWithTools(t, cfg, bedrockEnv, reloadedClaudeAPIHistory(t), []tools.Tool{{Name: "read", Parameters: map[string]any{"type": "object"}}}, embeddedCatalog())
 
+		assert.Contains(t, req.body, "toolConfig")
 		turn := wireBlocks(t, req, 1)
 		require.Len(t, turn, 2, "the Claude API's redacted block has no Converse form")
 		assert.Equal(t, "plan", field(turn[0], "reasoningContent", "reasoningText", "text"))
 		assert.Equal(t, "sig-1", field(turn[0], "reasoningContent", "reasoningText", "signature"), "recorded thinking is replayed as signed reasoning")
 		assert.Contains(t, turn[1], "toolUse")
+		assert.Contains(t, wireBlocks(t, req, 2)[0], "toolResult")
 		assert.True(t, slices.ContainsFunc(wireBlocks(t, req, 4), func(b map[string]any) bool { return b["document"] != nil }), "the new turn carries the attachment")
 	})
+
+	t.Run("transport switch to bedrock without tools", func(t *testing.T) {
+		t.Parallel()
+		req := captureHistoryRequest(t, latest.ModelConfig{Provider: "amazon-bedrock", Model: "anthropic.claude-sonnet-5-5"}, bedrockEnv, reloadedClaudeAPIHistory(t), embeddedCatalog())
+
+		assert.NotContains(t, req.body, "toolConfig")
+		turn := wireBlocks(t, req, 1)
+		require.Len(t, turn, 1)
+		assert.Equal(t, "[Called tool read with {}]", turn[0]["text"])
+		result := wireBlocks(t, req, 2)
+		require.Len(t, result, 1)
+		assert.Equal(t, "[Result of tool read]\nok", result[0]["text"])
+		assert.True(t, slices.ContainsFunc(wireBlocks(t, req, 4), func(b map[string]any) bool { return b["document"] != nil }), "the new turn carries the attachment")
+	})
+}
+
+func TestBedrockNoToolsMultipartResult(t *testing.T) {
+	t.Parallel()
+
+	cfg := latest.ModelConfig{Provider: "amazon-bedrock", Model: "anthropic.claude-sonnet-5-5"}
+	env := map[string]string{"AWS_BEARER_TOKEN_BEDROCK": "test-token", "AWS_REGION": "us-east-1"}
+	attachment := chat.MessagePart{Type: chat.MessagePartTypeDocument, Document: &chat.Document{
+		Name: "result.pdf", MimeType: "application/pdf",
+		Source: chat.DocumentSource{InlineData: []byte("%PDF-1.4\n%%EOF\n")},
+	}}
+
+	for _, tc := range []struct {
+		name    string
+		content string
+		parts   []chat.MessagePart
+		want    []string
+	}{
+		{
+			name: "multipart text only in parts",
+			parts: []chat.MessagePart{
+				{Type: chat.MessagePartTypeText, Text: "first result"},
+				attachment,
+				{Type: chat.MessagePartTypeText, Text: "second result"},
+			},
+			want: []string{"[Result of tool read]", "first result", "", "second result"},
+		},
+		{
+			name:    "multipart text takes precedence",
+			content: "stale summary",
+			parts: []chat.MessagePart{
+				{Type: chat.MessagePartTypeText, Text: "first result"},
+				attachment,
+				{Type: chat.MessagePartTypeText, Text: "second result"},
+			},
+			want: []string{"[Result of tool read]", "first result", "", "second result"},
+		},
+		{
+			name:    "attachment with plain content fallback",
+			content: "plain result",
+			parts:   []chat.MessagePart{attachment},
+			want:    []string{"[Result of tool read]\nplain result", ""},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			history := reloadedClaudeAPIHistory(t)
+			history[2].Content = tc.content
+			history[2].MultiContent = tc.parts
+
+			req := captureHistoryRequest(t, cfg, env, history, embeddedCatalog())
+			assert.NotContains(t, req.body, "toolConfig")
+			assert.Equal(t, "[Called tool read with {}]", wireBlocks(t, req, 1)[0]["text"])
+
+			result := wireBlocks(t, req, 2)
+			require.Len(t, result, len(tc.want))
+			for i, want := range tc.want {
+				if want == "" {
+					assert.Contains(t, result[i], "document")
+				} else {
+					assert.Equal(t, map[string]any{"text": want}, result[i])
+				}
+			}
+		})
+	}
 }
