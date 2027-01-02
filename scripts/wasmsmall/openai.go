@@ -48,7 +48,39 @@ func makeOpenAIRegistrationsLazy(dir string) error {
 			return err
 		}
 	}
-	return patchOpenAIDecoder(filepath.Join(dir, "internal", "apijson"))
+	if err := patchOpenAIDecoder(filepath.Join(dir, "internal", "apijson")); err != nil {
+		return err
+	}
+	if err := patchParamEncoder(dir); err != nil {
+		return err
+	}
+	return patchOpenAIConstants(dir)
+}
+
+const openAIMarshalString = `func marshalString[T ~string, PT constant[T]](v T) ([]byte, error) {
+	var zero T
+	if v == zero {
+		v = PT(&v).Default()
+	}
+	return shimjson.Marshal(string(v))
+}`
+
+const openAIMarshalStringShared = `func marshalString[T interface {
+	~string
+	Constant[T]
+}](v T) ([]byte, error) {
+	if v == "" {
+		v = v.Default()
+	}
+	return shimjson.Marshal(string(v))
+}`
+
+func patchOpenAIConstants(dir string) error {
+	return replaceOnce(
+		filepath.Join(dir, "shared", "constant", "constants.go"),
+		openAIMarshalString,
+		openAIMarshalStringShared,
+	)
 }
 
 func rewriteOpenAIRegistrations(path, pkg string, variants map[string]map[string]bool) error {
