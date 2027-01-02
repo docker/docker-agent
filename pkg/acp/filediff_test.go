@@ -22,6 +22,7 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
+	"github.com/docker/docker-agent/pkg/testutil"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/filesystem"
 )
@@ -212,8 +213,7 @@ func TestToolLocationsUseSessionWorkspace(t *testing.T) {
 
 func TestToolLocationHomeExpansion(t *testing.T) {
 	wd := t.TempDir()
-	t.Setenv("USERPROFILE", wd)
-	t.Setenv("HOME", wd)
+	testutil.SetHome(t, wd)
 	assert.Equal(t, filepath.Join(wd, "file.txt"), toolLocationPath("~/file.txt", t.TempDir()))
 }
 

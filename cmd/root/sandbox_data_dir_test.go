@@ -15,6 +15,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/paths"
 	"github.com/docker/docker-agent/pkg/sandbox"
+	"github.com/docker/docker-agent/pkg/testutil"
 )
 
 func TestSandboxStateDirs_DataDirEnvironment(t *testing.T) {
@@ -22,8 +23,7 @@ func TestSandboxStateDirs_DataDirEnvironment(t *testing.T) {
 	require.NoError(t, err)
 	outside, err := sandbox.CanonicalPath(t.TempDir())
 	require.NoError(t, err)
-	t.Setenv("HOME", wd)
-	t.Setenv("USERPROFILE", wd)
+	testutil.SetHome(t, wd)
 
 	for _, tt := range []struct {
 		name    string
@@ -109,8 +109,7 @@ func TestSandboxStateDirs_ImplicitRun(t *testing.T) {
 	wd, err := sandbox.CanonicalPath(t.TempDir())
 	require.NoError(t, err)
 	t.Chdir(wd)
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("USERPROFILE", t.TempDir())
+	testutil.SetHome(t, t.TempDir())
 	t.Setenv("SANDBOX_VM_ID", "")
 	t.Setenv(envModelsGateway, "")
 	t.Setenv(cagentEnvModelsGateway, "")
@@ -178,4 +177,54 @@ esac
 			assert.Contains(t, string(data), "--data-dir "+tt.env)
 		})
 	}
+}
+
+func TestSandboxConfigMountRejectsConfigOverlappingData(t *testing.T) {
+	configDir := t.TempDir()
+	paths.SetConfigDir(configDir)
+	paths.SetDataDir(filepath.Join(configDir, "data"))
+	t.Cleanup(func() {
+		paths.SetConfigDir("")
+		paths.SetDataDir("")
+	})
+
+	_, err := sandboxConfigMountDir()
+	require.ErrorContains(t, err, "would expose the data directory")
+	require.ErrorContains(t, err, "--config-dir and --data-dir")
+}
+
+func TestSandboxConfigMountRejectsSymlinkedConfigRoot(t *testing.T) {
+	dataDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "session.db"), nil, 0o600))
+	configLink := filepath.Join(t.TempDir(), "config")
+	if err := os.Symlink(dataDir, configLink); err != nil {
+		t.Skipf("cannot create symlink: %v", err)
+	}
+	paths.SetConfigDir(configLink)
+	paths.SetDataDir(dataDir)
+	t.Cleanup(func() {
+		paths.SetConfigDir("")
+		paths.SetDataDir("")
+	})
+
+	_, err := sandboxConfigMountDir()
+	require.ErrorContains(t, err, "would expose the data directory")
+	require.ErrorContains(t, err, "--config-dir and --data-dir")
+}
+
+func TestSandboxConfigMountExcludesDataRoot(t *testing.T) {
+	configDir := t.TempDir()
+	dataDir := t.TempDir()
+	paths.SetConfigDir(configDir)
+	paths.SetDataDir(dataDir)
+	t.Cleanup(func() {
+		paths.SetConfigDir("")
+		paths.SetDataDir("")
+	})
+
+	canonicalConfigDir, err := sandbox.CanonicalPath(configDir)
+	require.NoError(t, err)
+	got, err := sandboxConfigMountDir()
+	require.NoError(t, err)
+	assert.Equal(t, canonicalConfigDir, got)
 }

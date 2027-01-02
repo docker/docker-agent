@@ -1,3 +1,5 @@
+//go:build !docker_agent_wasm_small
+
 package paths_test
 
 import (
@@ -10,7 +12,14 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/paths"
+	"github.com/docker/docker-agent/pkg/testutil"
 )
+
+func TestMain(m *testing.M) {
+	// Keeps XDG variables from the host from redirecting state outside the
+	// temporary home used by these tests.
+	os.Exit(testutil.RunWithTempHome(m.Run))
+}
 
 func TestOverrides(t *testing.T) {
 	t.Parallel()
@@ -56,15 +65,49 @@ func TestGetHomeDirUsesPlatformNativeHome(t *testing.T) {
 	// HOME and USERPROFILE deliberately differ: if a HOME preference is
 	// ever reintroduced, GetHomeDir diverges from os.UserHomeDir on
 	// Windows and this test fails there.
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", t.TempDir())
+	t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
+	for _, name := range []string{"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"} {
+		t.Setenv(name, "")
+	}
 
-	home, err := os.UserHomeDir()
+	userHome, err := os.UserHomeDir()
 	require.NoError(t, err)
 
-	assert.Equal(t, filepath.Clean(home), paths.GetHomeDir())
-	assert.Equal(t, filepath.Join(home, ".config", "cagent"), paths.GetConfigDir())
-	assert.Equal(t, filepath.Join(home, ".cagent"), paths.GetDataDir())
+	assert.Equal(t, filepath.Clean(userHome), paths.GetHomeDir())
+
+	legacyCache := filepath.Join(userHome, ".cache", "cagent")
+	switch runtime.GOOS {
+	case "darwin":
+		legacyCache = filepath.Join(userHome, "Library", "Caches", "cagent")
+	case "windows":
+		legacyCache = filepath.Join(home, "AppData", "Local", "cagent")
+	}
+	assert.Equal(t, filepath.Join(userHome, ".config", "cagent"), paths.GetConfigDir())
+	assert.Equal(t, filepath.Join(userHome, ".cagent"), paths.GetDataDir())
+	assert.Equal(t, legacyCache, paths.GetCacheDir())
+}
+
+func TestSetRoot(t *testing.T) {
+	t.Cleanup(func() { paths.SetRoot("") })
+
+	defaultData := paths.GetDataDir()
+	defaultConfig := paths.GetConfigDir()
+	defaultCache := paths.GetCacheDir()
+
+	paths.SetRoot("/custom/root")
+	assert.Equal(t, filepath.Clean("/custom/root/data"), paths.GetDataDir())
+	assert.Equal(t, filepath.Clean("/custom/root/config"), paths.GetConfigDir())
+	assert.Equal(t, filepath.Clean("/custom/root/cache"), paths.GetCacheDir())
+
+	// Empty root restores the defaults.
+	paths.SetRoot("")
+	assert.Equal(t, defaultData, paths.GetDataDir())
+	assert.Equal(t, defaultConfig, paths.GetConfigDir())
+	assert.Equal(t, defaultCache, paths.GetCacheDir())
 }
 
 func TestGetCacheDirDefault(t *testing.T) {
@@ -87,6 +130,9 @@ func TestFallbackToTempDir(t *testing.T) {
 	t.Setenv("HOME", "")
 	t.Setenv("USERPROFILE", "")
 	t.Setenv("LocalAppData", "")
+	t.Setenv("APPDATA", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "")
 	t.Setenv("XDG_CACHE_HOME", "")
 	if runtime.GOOS == "plan9" {
 		t.Setenv("home", "")
@@ -98,23 +144,4 @@ func TestFallbackToTempDir(t *testing.T) {
 	assert.Equal(t, filepath.Join(tempDir, ".cagent-cache"), paths.GetCacheDir())
 	assert.Equal(t, filepath.Join(tempDir, ".cagent-config"), paths.GetConfigDir())
 	assert.Equal(t, filepath.Join(tempDir, ".cagent"), paths.GetDataDir())
-}
-
-func TestSetRoot(t *testing.T) {
-	t.Cleanup(func() { paths.SetRoot("") })
-
-	defaultData := paths.GetDataDir()
-	defaultConfig := paths.GetConfigDir()
-	defaultCache := paths.GetCacheDir()
-
-	paths.SetRoot("/custom/root")
-	assert.Equal(t, filepath.Clean("/custom/root/data"), paths.GetDataDir())
-	assert.Equal(t, filepath.Clean("/custom/root/config"), paths.GetConfigDir())
-	assert.Equal(t, filepath.Clean("/custom/root/cache"), paths.GetCacheDir())
-
-	// Empty root restores the defaults.
-	paths.SetRoot("")
-	assert.Equal(t, defaultData, paths.GetDataDir())
-	assert.Equal(t, defaultConfig, paths.GetConfigDir())
-	assert.Equal(t, defaultCache, paths.GetCacheDir())
 }
