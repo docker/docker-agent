@@ -182,8 +182,16 @@ func (a ociSource) read(ctx context.Context) (data []byte, degraded bool, err er
 	// store list to serve the freshly pulled copy ahead of a cached tag.
 	stores = readStores(store)
 
-	// Try loading from store.
-	data, err = a.loadArtifactFrom(stores, storeKey)
+	// A successful pull selected the artifact in the first store (the
+	// scratch store in read-only mode). Load it from there alone: its
+	// validation error, such as an oversized config, must surface instead of
+	// an older cached copy of the tag being served and diagnosed in its
+	// place. The other stores are a fallback only when nothing was pulled.
+	if degraded {
+		data, err = a.loadArtifactFrom(stores, storeKey)
+	} else {
+		data, err = a.loadArtifact(stores[0], storeKey)
+	}
 	if err == nil {
 		return data, degraded, nil
 	}
@@ -198,7 +206,7 @@ func (a ociSource) read(ctx context.Context) (data []byte, degraded bool, err er
 		return nil, false, fmt.Errorf("failed to force re-pull OCI image %s: %w", a.reference, pullErr)
 	}
 
-	data, err = a.loadArtifactFrom(readStores(store), storeKey)
+	data, err = a.loadArtifact(readStores(store)[0], storeKey)
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to load agent from OCI source %s: %w", a.reference, err)
 	}

@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/config"
+	"github.com/docker/docker-agent/pkg/configsize"
 	"github.com/docker/docker-agent/pkg/content"
 	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/history"
@@ -483,6 +484,27 @@ agents:
 	if wantCache != dataDir {
 		assert.NoDirExists(t, wantCache)
 	}
+
+	// An update that moves the tag to an oversized config must surface the
+	// size error: the fresh artifact was selected, so the older cached copy
+	// must not be diagnosed in its place.
+	oversizedRef := strings.TrimPrefix(server.URL, "http://") + "/team/stale-oversized:v1"
+	storeCachedAgent(t, dataDir, oversizedRef, `
+agents:
+  root:
+    model: openai/gpt-5
+    instruction: stale cached agent
+`)
+	oversizedLayer := static.NewLayer(bytes.Repeat([]byte("a"), int(configsize.MaxBytes)+1), types.OCIUncompressedLayer)
+	oversizedImg, err := mutate.AppendLayers(empty.Image, oversizedLayer)
+	require.NoError(t, err)
+	oversizedImg = mutate.Annotations(oversizedImg, map[string]string{"io.docker.agent.version": "test"}).(v1.Image)
+	require.NoError(t, crane.Push(oversizedImg, oversizedRef, crane.Insecure))
+
+	stdout, err = runRootCommandWithOutput(t, "doctor", oversizedRef, "--json")
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "exceeds 32 MiB limit")
+	assert.NotContains(t, stdout, "OPENAI_API_KEY", "the older cached copy must not be diagnosed")
 }
 
 func snapshotTree(t *testing.T, root string) []string {
