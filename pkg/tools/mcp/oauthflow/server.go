@@ -1,3 +1,5 @@
+//go:build !js
+
 package oauthflow
 
 import (
@@ -8,50 +10,28 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"strconv"
-	"strings"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"time"
 )
-
-// CallbackAddress describes the bound loopback endpoint for one authorization.
-// It contains no server resources and may be retained after the flow returns.
-type CallbackAddress struct {
-	port int
-}
-
-func (a CallbackAddress) Port() int { return a.port }
-
-func (a CallbackAddress) RedirectURI() string {
-	return fmt.Sprintf("http://127.0.0.1:%d/callback", a.port)
-}
-
-// ResolveRedirectURI substitutes the bound port without rewriting the override.
-func (a CallbackAddress) ResolveRedirectURI(override string) string {
-	return buildRedirectURI(override, a.RedirectURI(), a.port)
-}
-
-// AuthorizationRequest is prepared after the callback endpoint is bound.
-type AuthorizationRequest struct {
-	URL   string
-	State string
-}
-
-// PrepareAuthorization resolves credentials and builds the authorization URL.
-// It runs synchronously and must honor ctx, including when serving fails.
-type PrepareAuthorization func(ctx context.Context, address CallbackAddress) (AuthorizationRequest, error)
 
 type callbackResult struct {
 	code, state string
 	err         error
 }
 
+type expectedCallback struct {
+	state          string
+	expectedIssuer string
+	requireIssuer  bool
+}
+
 // callbackHandler belongs to one invocation, never to a reusable server object.
 type callbackHandler struct {
-	expectedState atomic.Pointer[string]
-	claimed       atomic.Bool
-	result        chan callbackResult
+	expected atomic.Pointer[expectedCallback]
+	claimed  atomic.Bool
+	result   chan callbackResult
 }
 
 // RequestAuthorizationCode binds the requested loopback port (0 selects a free
@@ -146,7 +126,14 @@ func requestAuthorizationCode(ctx context.Context, port int, prepare PrepareAuth
 	if request.State == "" {
 		return "", "", errors.New("OAuth expected state must not be empty")
 	}
-	handler.expectedState.Store(&request.State)
+	if request.RequireIssuer && request.ExpectedIssuer == "" {
+		return "", "", errors.New("OAuth expected issuer must not be empty when issuer validation is required")
+	}
+	handler.expected.Store(&expectedCallback{
+		state:          request.State,
+		expectedIssuer: request.ExpectedIssuer,
+		requireIssuer:  request.RequireIssuer,
+	})
 	if err := open(runCtx, request.URL); err != nil {
 		if cause := context.Cause(runCtx); cause != nil {
 			return "", "", cause
@@ -164,16 +151,38 @@ func requestAuthorizationCode(ctx context.Context, port int, prepare PrepareAuth
 	}
 }
 
-// buildRedirectURI leaves configured redirect overrides otherwise untouched.
-func buildRedirectURI(override, fallback string, port int) string {
-	if override == "" {
-		return fallback
-	}
-	return strings.ReplaceAll(override, "${callbackPort}", strconv.Itoa(port))
-}
-
 func (cs *callbackHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
-	query := r.URL.Query()
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		if !cs.deliver(callbackResult{err: fmt.Errorf("malformed OAuth callback query: %w", err)}) {
+			writeAlreadyProcessed(w)
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, "Malformed callback query")
+		return
+	}
+
+	expected := cs.expected.Load()
+	if expected == nil {
+		// Don't leak whether a flow is in progress: respond identically
+		// regardless of whether deliver succeeded.
+		cs.deliver(callbackResult{err: errors.New("OAuth state mismatch (possible CSRF attempt or stale callback)")})
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, "Invalid state parameter")
+		return
+	}
+
+	// RFC 9207: validate iss before acting on error or authorization code.
+	if err := ValidateAuthorizationResponseIssuerFromQuery(expected.expectedIssuer, expected.requireIssuer, query); err != nil {
+		if !cs.deliver(callbackResult{err: err}) {
+			writeAlreadyProcessed(w)
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, "Invalid authorization server issuer")
+		return
+	}
 
 	if errMsg := query.Get("error"); errMsg != "" {
 		errDesc := query.Get("error_description")
@@ -219,10 +228,7 @@ func (cs *callbackHandler) handleCallback(w http.ResponseWriter, r *http.Request
 	}
 
 	// Verify state parameter for CSRF protection.
-	// Reject the callback if the expected state has not been set yet
-	// (i.e. the callback arrived before preparation completed).
-	expectedState := cs.expectedState.Load()
-	if expectedState == nil || !constantTimeStateEqual(state, *expectedState) {
+	if !constantTimeStateEqual(state, expected.state) {
 		// Don't leak whether a flow is in progress: respond identically
 		// regardless of whether deliver succeeded.
 		cs.deliver(callbackResult{err: errors.New("OAuth state mismatch (possible CSRF attempt or stale callback)")})

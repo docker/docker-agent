@@ -20,6 +20,7 @@ import (
 	"github.com/docker/docker-agent/pkg/echolog"
 	"github.com/docker/docker-agent/pkg/httpsec"
 	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/tools/mcp"
 	"github.com/docker/docker-agent/pkg/upstream"
 )
 
@@ -32,6 +33,8 @@ type Server struct {
 	// transport. SSE comments are invisible to EventSource clients and carry
 	// no id, so they never interfere with the sequenced stream or its replay.
 	heartbeatInterval time.Duration
+	// deliverOAuthCallback overrides mcp.DeliverPendingOAuthCallback in tests.
+	deliverOAuthCallback func(state string, cb mcp.PendingOAuthCallback) error
 }
 
 func New(ctx context.Context, sessionStore session.Store, runConfig *config.RuntimeConfig, refreshInterval time.Duration, agentSources config.Sources, authToken string, maxRequestBytes int64, opts ...SessionManagerOpt) (*Server, error) {

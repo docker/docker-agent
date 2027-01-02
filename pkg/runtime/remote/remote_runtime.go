@@ -771,6 +771,28 @@ func (r *Runtime) handleOAuthElicitation(ctx context.Context, sessionID string, 
 		return fmt.Errorf("failed to unmarshal auth_server_metadata: %w", err)
 	}
 
+	var verifiedIssuer string
+	if rawAuthServer, hasAuthServer := req.Meta["auth_server"]; hasAuthServer {
+		authServer, ok := rawAuthServer.(string)
+		if !ok || authServer == "" {
+			err := errors.New("auth_server in elicitation metadata must be a non-empty string")
+			slog.ErrorContext(ctx, "Invalid auth_server in elicitation metadata", "error", err)
+			_ = r.client.ResumeElicitation(ctx, sessionID, "decline", nil, req.ElicitationID)
+			return err
+		}
+		if err := oauthflow.ValidateDiscoveryIssuerForURL(authMetadata.Issuer, authServer); err != nil {
+			slog.ErrorContext(ctx, "Invalid authorization server issuer in elicitation metadata", "error", err)
+			_ = r.client.ResumeElicitation(ctx, sessionID, "decline", nil, req.ElicitationID)
+			return err
+		}
+		verifiedIssuer = authMetadata.Issuer
+	} else if authMetadata.AuthorizationResponseIssParameterSupported {
+		err := errors.New("authorization server issuer cannot be verified without auth_server")
+		slog.ErrorContext(ctx, "Cannot verify authorization server issuer in elicitation metadata", "error", err)
+		_ = r.client.ResumeElicitation(ctx, sessionID, "decline", nil, req.ElicitationID)
+		return err
+	}
+
 	resourceIndicator := serverURL
 	if resourceMetadata, ok := req.Meta["resource_metadata"].(map[string]any); ok {
 		if resource, ok := resourceMetadata["resource"].(string); ok && resource != "" {
@@ -822,7 +844,12 @@ func (r *Runtime) handleOAuthElicitation(ctx context.Context, sessionID string, 
 		slog.DebugContext(ctx, "Authorization URL built", "url", authURL)
 
 		prepared = true
-		return oauthflow.AuthorizationRequest{URL: authURL, State: state}, nil
+		return oauthflow.AuthorizationRequest{
+			URL:            authURL,
+			State:          state,
+			ExpectedIssuer: verifiedIssuer,
+			RequireIssuer:  authMetadata.AuthorizationResponseIssParameterSupported,
+		}, nil
 	})
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to get authorization code", "error", err)
