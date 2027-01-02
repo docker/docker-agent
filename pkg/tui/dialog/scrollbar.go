@@ -67,8 +67,6 @@ func (d *readOnlyScrollDialog) activeScrollview() *scrollview.Model { return d.s
 func (d *contextDialog) activeScrollview() *scrollview.Model        { return d.scrollview }
 func (d *costDialog) activeScrollview() *scrollview.Model           { return d.scrollview }
 func (d *planDetailDialog) activeScrollview() *scrollview.Model     { return d.scrollview }
-func (d *planBrowserDialog) activeScrollview() *scrollview.Model    { return d.scrollview }
-func (d *sessionBrowserDialog) activeScrollview() *scrollview.Model { return d.scrollview }
 func (d *ElicitationDialog) activeScrollview() *scrollview.Model    { return d.scrollview }
 func (d *settingsDialog) activeScrollview() *scrollview.Model       { return d.body }
 func (d *loginDialog) activeScrollview() *scrollview.Model {

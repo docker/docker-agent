@@ -12,7 +12,6 @@ import (
 
 	"github.com/docker/docker-agent/pkg/plans"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
-	"github.com/docker/docker-agent/pkg/tui/components/scrollview"
 	"github.com/docker/docker-agent/pkg/tui/components/toolcommon"
 	"github.com/docker/docker-agent/pkg/tui/core"
 	"github.com/docker/docker-agent/pkg/tui/core/input"
@@ -73,10 +72,8 @@ type PlanBrowserViewer interface {
 
 // planBrowserKeyMap defines key bindings for the plan browser.
 type planBrowserKeyMap struct {
-	Up      key.Binding
-	Down    key.Binding
-	Enter   key.Binding
-	Escape  key.Binding
+	pickerKeyMap
+
 	Filter  key.Binding
 	Refresh key.Binding
 	Export  key.Binding
@@ -88,25 +85,16 @@ type planBrowserKeyMap struct {
 
 func defaultPlanBrowserKeyMap() planBrowserKeyMap {
 	return planBrowserKeyMap{
-		Up:      key.NewBinding(key.WithKeys("up", "ctrl+k")),
-		Down:    key.NewBinding(key.WithKeys("down", "ctrl+j")),
-		Enter:   key.NewBinding(key.WithKeys("enter")),
-		Escape:  key.NewBinding(key.WithKeys("esc")),
-		Filter:  key.NewBinding(key.WithKeys("/")),
-		Refresh: key.NewBinding(key.WithKeys("r")),
-		Export:  key.NewBinding(key.WithKeys("x")),
-		Status:  key.NewBinding(key.WithKeys("s")),
-		Delete:  key.NewBinding(key.WithKeys("d")),
-		New:     key.NewBinding(key.WithKeys("n")),
-		Edit:    key.NewBinding(key.WithKeys("e")),
+		pickerKeyMap: defaultPickerKeyMap(),
+		Filter:       key.NewBinding(key.WithKeys("/")),
+		Refresh:      key.NewBinding(key.WithKeys("r")),
+		Export:       key.NewBinding(key.WithKeys("x")),
+		Status:       key.NewBinding(key.WithKeys("s")),
+		Delete:       key.NewBinding(key.WithKeys("d")),
+		New:          key.NewBinding(key.WithKeys("n")),
+		Edit:         key.NewBinding(key.WithKeys("e")),
 	}
 }
-
-// Plan browser dialog dimension constants, mirroring the session browser.
-const (
-	planBrowserListOverhead = 12 // title(1) + space(1) + input(1) + separator(1) + separator(1) + footer(1) + space(1) + help(1) + borders(2) + extra(2)
-	planBrowserListStartY   = 6  // border(1) + padding(1) + title(1) + space(1) + input(1) + separator(1)
-)
 
 // Column widths of a plan row; the title takes the remaining width.
 const (
@@ -119,9 +107,8 @@ const (
 )
 
 type planBrowserDialog struct {
-	BaseDialog
+	pickerCore
 
-	filterInput input.Text
 	// filtering is true while keystrokes go to the filter input; outside
 	// filter mode plain letters are action keys (r/x/s/d/n/e).
 	filtering bool
@@ -129,17 +116,8 @@ type planBrowserDialog struct {
 	all      []plans.Plan
 	warnings []string
 	filtered []plans.Plan
-	selected int
 
-	scrollview *scrollview.Model
-	keyMap     planBrowserKeyMap
-	// now supplies the reference time for relative "updated" ages, so they
-	// advance on every render. Injectable for deterministic tests.
-	now func() time.Time
-
-	// Double-click detection
-	lastClickTime  time.Time
-	lastClickIndex int
+	keyMap planBrowserKeyMap
 }
 
 var (
@@ -152,18 +130,12 @@ var (
 // the pkg/plans service. The dialog never touches plan storage itself: every
 // action is emitted as a message the app model services.
 func NewPlanBrowserDialog(result plans.ListResult) Dialog {
-	ti := input.NewText()
-	ti.Placeholder = "Filter plans…"
-	ti.CharLimit = 100
-	ti.SetWidth(50)
-
 	d := &planBrowserDialog{
-		filterInput:    ti,
-		scrollview:     scrollview.New(scrollview.WithReserveScrollbarSpace(true)),
-		keyMap:         defaultPlanBrowserKeyMap(),
-		now:            time.Now,
-		lastClickIndex: -1,
+		pickerCore: newPickerCore(browserPickerLayout, "Filter plans…"),
+		keyMap:     defaultPlanBrowserKeyMap(),
 	}
+	d.textInput.CharLimit = 100
+	d.textInput.Blur()
 	d.setData(result)
 	return d
 }
@@ -171,10 +143,6 @@ func NewPlanBrowserDialog(result plans.ListResult) Dialog {
 func (d *planBrowserDialog) planDialog() {}
 
 func (d *planBrowserDialog) planBrowserDialog() {}
-
-func (d *planBrowserDialog) Init() tea.Cmd {
-	return nil
-}
 
 // setData replaces the listing and re-applies the filter. When the selected
 // plan still exists the selection follows it and the viewport keeps its
@@ -219,7 +187,7 @@ func planRef(p plans.Plan) plans.Ref {
 }
 
 func (d *planBrowserDialog) applyFilter() {
-	query := strings.ToLower(strings.TrimSpace(d.filterInput.Value()))
+	query := strings.ToLower(strings.TrimSpace(d.textInput.Value()))
 	d.filtered = d.filtered[:0]
 	for _, p := range d.all {
 		if query == "" ||
@@ -243,8 +211,11 @@ func (d *planBrowserDialog) ensureSelectedVisible() {
 	}
 }
 
-func (d *planBrowserDialog) CursorInput() input.Cursor {
-	return &d.filterInput
+func (d *planBrowserDialog) lineToPlanIndex(line int) int {
+	if line < 0 || line >= len(d.filtered) {
+		return -1
+	}
+	return line
 }
 
 func (d *planBrowserDialog) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
@@ -257,47 +228,32 @@ func (d *planBrowserDialog) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		cmd := d.SetSize(msg.Width, msg.Height)
 		return d, cmd
 
+	case messages.ThemeChangedMsg:
+		d.refreshInputStyles()
+		return d, nil
+
 	case PlanBrowserDataMsg:
 		d.setData(msg.Result)
 		return d, nil
 
 	case tea.PasteMsg:
 		if d.filtering {
-			var cmd tea.Cmd
-			d.filterInput, cmd = d.filterInput.Update(msg)
-			d.applyFilter()
+			cmd := d.updateInput(msg, d.applyFilter)
 			return d, cmd
 		}
 		return d, nil
 
 	case tea.MouseClickMsg:
-		return d.handleMouseClick(msg)
+		if doubleClicked, _ := d.handleListClick(msg, d.lineToPlanIndex); doubleClicked {
+			cmd := d.openDetailCmd()
+			return d, cmd
+		}
+		return d, nil
 
 	case tea.KeyPressMsg:
 		return d.handleKeyPress(msg)
 	}
 
-	return d, nil
-}
-
-func (d *planBrowserDialog) handleMouseClick(msg tea.MouseClickMsg) (layout.Model, tea.Cmd) {
-	if msg.Button != tea.MouseLeft {
-		return d, nil
-	}
-	idx := d.mouseYToPlanIndex(msg.Y)
-	if idx < 0 {
-		return d, nil
-	}
-	now := time.Now()
-	if idx == d.lastClickIndex && now.Sub(d.lastClickTime) < styles.DoubleClickThreshold {
-		d.selected = idx
-		d.lastClickTime = time.Time{}
-		cmd := d.openDetailCmd()
-		return d, cmd
-	}
-	d.selected = idx
-	d.lastClickTime = now
-	d.lastClickIndex = idx
 	return d, nil
 }
 
@@ -310,17 +266,11 @@ func (d *planBrowserDialog) handleKeyPress(msg tea.KeyPressMsg) (layout.Model, t
 	// up/down/enter.
 	switch {
 	case key.Matches(msg, d.keyMap.Up):
-		if d.selected > 0 {
-			d.selected--
-			d.ensureSelectedVisible()
-		}
+		d.navigate(-1, len(d.filtered), nil)
 		return d, nil
 
 	case key.Matches(msg, d.keyMap.Down):
-		if d.selected < len(d.filtered)-1 {
-			d.selected++
-			d.ensureSelectedVisible()
-		}
+		d.navigate(1, len(d.filtered), nil)
 		return d, nil
 
 	case key.Matches(msg, d.keyMap.Enter):
@@ -333,20 +283,18 @@ func (d *planBrowserDialog) handleKeyPress(msg tea.KeyPressMsg) (layout.Model, t
 			d.stopFiltering()
 			return d, nil
 		}
-		return d, core.CmdHandler(CloseDialogMsg{})
+		return d, closeDialogCmd()
 	}
 
 	if d.filtering {
-		var cmd tea.Cmd
-		d.filterInput, cmd = d.filterInput.Update(msg)
-		d.applyFilter()
+		cmd := d.updateInput(msg, d.applyFilter)
 		return d, cmd
 	}
 
 	switch {
 	case key.Matches(msg, d.keyMap.Filter):
 		d.filtering = true
-		return d, d.filterInput.Focus()
+		return d, d.textInput.Focus()
 
 	case key.Matches(msg, d.keyMap.Refresh):
 		return d, core.CmdHandler(messages.RefreshPlansMsg{})
@@ -378,7 +326,7 @@ func (d *planBrowserDialog) handleKeyPress(msg tea.KeyPressMsg) (layout.Model, t
 
 func (d *planBrowserDialog) stopFiltering() {
 	d.filtering = false
-	d.filterInput.Blur()
+	d.textInput.Blur()
 }
 
 func (d *planBrowserDialog) openDetailCmd() tea.Cmd {
@@ -437,37 +385,14 @@ func planMutationGuard(p plans.Plan, action string) tea.Cmd {
 	return nil
 }
 
-func (d *planBrowserDialog) mouseYToPlanIndex(y int) int {
-	dialogRow, _ := d.Position()
-	visLines := d.scrollview.VisibleHeight()
-	listStartY := dialogRow + planBrowserListStartY
-
-	if y < listStartY || y >= listStartY+visLines {
-		return -1
-	}
-	idx := d.scrollview.ScrollOffset() + (y - listStartY)
-	if idx < 0 || idx >= len(d.filtered) {
-		return -1
-	}
-	return idx
-}
-
-func (d *planBrowserDialog) dialogSize() (dialogWidth, maxHeight, contentWidth int) {
-	dialogWidth = d.ComputeDialogWidth(85, 60, 120)
-	maxHeight = min(d.Height()*70/100, 30)
-	contentWidth = dialogWidth - 6 - d.scrollview.ReservedCols()
-	return dialogWidth, maxHeight, contentWidth
-}
-
 func (d *planBrowserDialog) View() string {
 	dialogWidth, _, contentWidth := d.dialogSize()
-	d.filterInput.SetWidth(contentWidth)
+	d.textInput.SetWidth(contentWidth)
 
-	regionWidth := contentWidth + d.scrollview.ReservedCols()
+	regionWidth := d.regionWidth(contentWidth)
 	visibleLines := d.scrollview.VisibleHeight()
 
-	dialogRow, dialogCol := d.Position()
-	d.scrollview.SetPosition(dialogCol+3, dialogRow+planBrowserListStartY)
+	d.updateScrollviewPosition()
 
 	total := len(d.filtered)
 	d.scrollview.SetContent(nil, total)
@@ -476,10 +401,10 @@ func (d *planBrowserDialog) View() string {
 	var scrollableContent string
 	if total == 0 {
 		message := "No plans yet — press n to create a shared plan"
-		if strings.TrimSpace(d.filterInput.Value()) != "" {
+		if strings.TrimSpace(d.textInput.Value()) != "" {
 			message = "No plans match the filter"
 		}
-		scrollableContent = d.scrollview.ViewWithLines(browserEmptyLines(message, contentWidth, visibleLines))
+		scrollableContent = d.renderEmptyState(message, contentWidth)
 	} else {
 		offset := d.scrollview.ScrollOffset()
 		end := min(offset+visibleLines, total)
@@ -498,8 +423,8 @@ func (d *planBrowserDialog) View() string {
 	}
 	title := fmt.Sprintf("Plans (%s)", countLabel)
 
-	filterView := d.filterInput.View()
-	if !d.filtering && strings.TrimSpace(d.filterInput.Value()) == "" {
+	filterView := d.textInput.View()
+	if !d.filtering && strings.TrimSpace(d.textInput.Value()) == "" {
 		filterView = styles.MutedStyle.Render("Press / to filter")
 	}
 
@@ -536,16 +461,6 @@ func (d *planBrowserDialog) footerLine(contentWidth int) string {
 	return styles.MutedStyle.Render(label) + styles.SecondaryStyle.Render(toolcommon.TruncateText(p.Name, max(1, contentWidth-lipgloss.Width(label))))
 }
 
-// SetSize sets the dialog dimensions and configures the scrollview region.
-func (d *planBrowserDialog) SetSize(width, height int) tea.Cmd {
-	cmd := d.BaseDialog.SetSize(width, height)
-	_, maxHeight, contentWidth := d.dialogSize()
-	regionWidth := contentWidth + d.scrollview.ReservedCols()
-	visibleLines := max(1, maxHeight-planBrowserListOverhead)
-	d.scrollview.SetSize(regionWidth, visibleLines)
-	return cmd
-}
-
 func (d *planBrowserDialog) renderPlan(p plans.Plan, selected bool, maxWidth int) string {
 	mainStyle, metaStyle := styles.PaletteUnselectedActionStyle, styles.PaletteUnselectedDescStyle
 	scopeStyle := styles.MutedStyle
@@ -562,7 +477,7 @@ func (d *planBrowserDialog) renderPlan(p plans.Plan, selected bool, maxWidth int
 		mainStyle.Render(planCell(p.Name, planColName)) + gap +
 		metaStyle.Render(planCell(planLabel(p.Status), planColStatus)) + gap +
 		metaStyle.Render(planCell(planVersionLabel(p.Version), planColVersion)) + gap +
-		metaStyle.Render(planCell(planTimeAgo(d.now(), p.UpdatedAt), planColUpdated)) + gap +
+		metaStyle.Render(planCell(planTimeAgo(d.currentTime(), p.UpdatedAt), planColUpdated)) + gap +
 		metaStyle.Render(toolcommon.TruncateText(planLabel(p.Title), titleWidth))
 
 	// Hard cap so a pathological row can never overflow the dialog.
@@ -618,11 +533,6 @@ func planTimeAgo(now, t time.Time) string {
 	default:
 		return t.Format("Jan 2")
 	}
-}
-
-func (d *planBrowserDialog) Position() (row, col int) {
-	dialogWidth, maxHeight, _ := d.dialogSize()
-	return CenterPosition(d.Width(), d.Height(), dialogWidth, maxHeight)
 }
 
 // --- Status input dialog ---
